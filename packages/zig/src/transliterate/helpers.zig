@@ -515,10 +515,17 @@ pub const ResultStringBuilder = struct {
     /// Emits `pieces`, or with `should_reorder` puts them before the last character (a
     /// Tamil-Extended superscript); a halant at the start of the first piece goes before it, the
     /// rest after it.
-    pub fn emitPiecesWithReorder(r: *ResultStringBuilder, pieces: []const []const u8, halant: []const u8, should_reorder: bool) Error!void {
+    pub inline fn emitPiecesWithReorder(r: *ResultStringBuilder, pieces: []const []const u8, halant: []const u8, should_reorder: bool) Error!void {
         if (pieces.len == 0) return;
-        if (!should_reorder) return r.emitPieces(pieces);
+        if (!should_reorder) {
+            for (pieces) |p| try r.emit(p);
+            return;
+        }
+        return r.emitPiecesReordered(pieces, halant);
+    }
 
+    /// `emitPiecesWithReorder` before the last character (Tamil-Extended only).
+    noinline fn emitPiecesReordered(r: *ResultStringBuilder, pieces: []const []const u8, halant: []const u8) Error!void {
         const first_piece = pieces[0];
         if (std.mem.startsWith(u8, first_piece, halant)) {
             const rest_first = first_piece[halant.len..];

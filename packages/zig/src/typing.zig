@@ -223,18 +223,16 @@ pub const TypingContext = struct {
         // the new output goes into `spare`
         const context_length = try c.transliterateInput(c.curr_input.items, true, &c.spare);
 
-        // the diff between the previous and the current output, by common prefix
+        // the diff between the previous and the current output, by common prefix: the first
+        // differing byte, back to the start of its codepoint (the bytes before are equal, so a
+        // codepoint started before it has the same length in both)
         const prev = c.curr_output.items;
         const output = c.spare.items;
-        var common: usize = 0;
-        while (common < prev.len and common < output.len) {
-            const l = helpers.seqLen(prev[common]);
-            if (common + l > output.len or !std.mem.eql(u8, prev[common..][0..l], output[common..][0..l])) break;
-            common += l;
-        }
+        var common = std.mem.indexOfDiff(u8, prev, output) orelse prev.len;
+        while (common > 0 and common < prev.len and prev[common] & 0xC0 == 0x80) common -= 1;
         const to_delete_chars_count = helpers.codepointCount(prev[common..]);
         c.diff.clearRetainingCapacity();
-        try c.diff.appendSlice(c.gpa, output[common..]);
+        try helpers.appendSmall(c.gpa, &c.diff, output[common..]);
 
         if (context_length > 0) {
             // keep the new output; the old one becomes the next key's spare buffer
@@ -295,7 +293,7 @@ pub fn emulateTyping(gpa: Allocator, text: []const u8, typing_script: Script, op
     while (i < text.len) : (i += helpers.seqLen(text[i])) {
         const diff = try ctx.takeKeyInputChar(helpers.decodeAt(text[i..]));
         truncateLastChars(&result, diff.to_delete_chars_count);
-        try result.appendSlice(gpa, diff.diff_add_text);
+        try helpers.appendSmall(gpa, &result, diff.diff_add_text);
     }
     return result.toOwnedSlice(gpa);
 }
@@ -547,6 +545,27 @@ test "long context is committed" {
     const direct = try @import("root.zig").transliterate(gpa, text, .normal, .devanagari, null);
     defer gpa.free(direct);
     try testing.expectEqualStrings(direct, out);
+}
+
+test "the diff is by codepoint" {
+    // outputs that share the first bytes of a codepoint: क (E0 A4 95) and ख (E0 A4 96)
+    var ctx: TypingContext = .init(testing.allocator, .devanagari, .{});
+    defer ctx.deinit();
+    try ctx.curr_output.appendSlice(testing.allocator, "कक");
+    try ctx.spare.appendSlice(testing.allocator, "कख");
+    // (as in takeKeyInputCharAt)
+    const prev = ctx.curr_output.items;
+    const output = ctx.spare.items;
+    var common = std.mem.indexOfDiff(u8, prev, output) orelse prev.len;
+    while (common > 0 and common < prev.len and prev[common] & 0xC0 == 0x80) common -= 1;
+    try testing.expectEqual("क".len, common);
+    // every key of a long text: the diffs give the same output as transliterating it at once
+    const text = "kakhagaghaGa chaChajajhaJa TaThaDaDhaNa tathadadhana pa pha ba bha ma kSha j~ja shrI";
+    const typed = try emulateTyping(testing.allocator, text, .devanagari, .{});
+    defer testing.allocator.free(typed);
+    const direct = try @import("root.zig").transliterate(testing.allocator, text, .normal, .devanagari, null);
+    defer testing.allocator.free(direct);
+    try testing.expectEqualStrings(direct, typed);
 }
 
 test "invalid input is an error and changes nothing" {
