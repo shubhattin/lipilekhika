@@ -1,0 +1,13 @@
+.{
+    .name = .lipilekhika,
+    .version = "0.1.0",
+    .fingerprint = 0xdc59d029a620f82a, // Changing this has security and trust implications.
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "LICENCE",
+    },
+}

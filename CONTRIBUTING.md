@@ -54,8 +54,9 @@ The script data that every package uses is defined in [`lipi_script_data`](lipi_
 | Rust | `src/generated/lipi_data.bin` (written by `make-script-data` itself), and the JSON in `packages/rust/data/`, from which `lipilekhika-datagen` writes `src/scripts.rs`, `src/custom_options.rs` | the generated files |
 | Go | the JSON in `packages/go/lipilekhika/data/`, from which `cmd/generate-data` writes `data/gob/*.gob` | the gob files |
 | Python | `packages/python/lipilekhika/types.py` | yes |
+| Zig | the JSON in `packages/zig/data/`, from which `zig build gen-data` writes `src/generated/scripts.zig`, `src/generated/custom_options.zig` and the embedded `data/lipi_data.json` | the `.zig` files |
 
-So it also needs [**Rust**](https://www.rust-lang.org) / [**Cargo**](https://doc.rust-lang.org/cargo/) with the `rustfmt` component (included by default with rustup) and [**Go**](https://go.dev). Without them the rest of the data is still generated, but it warns that the committed Rust (or Go) data was not updated. Run it after changing the script data, and commit the updated files.
+So it also needs [**Rust**](https://www.rust-lang.org) / [**Cargo**](https://doc.rust-lang.org/cargo/) with the `rustfmt` component (included by default with rustup), [**Go**](https://go.dev) and [**Zig**](https://ziglang.org). Without them the rest of the data is still generated, but it warns that the committed Rust (or Go, Zig) data was not updated. Run it after changing the script data, and commit the updated files.
 
 The JS package imports the types and the script list from it (`@lipilekhika/script-data/...`), bundled into its build and its `.d.ts` files.
 
@@ -160,6 +161,24 @@ go run ./bench/benchmark.go                # cold single-pass benchmark (see Ben
 go test -run '^$' -bench . -benchmem       # statistical benchmark suite
 ```
 
+## Zig package (`packages/zig`)
+
+Requires [**Zig**](https://ziglang.org) 0.17.1 (the `minimum_zig_version` of [`build.zig.zon`](packages/zig/build.zig.zon); Zig changes between versions, so use that one) and Bun. Run `bun run make-script-data` (the package embeds `data/lipi_data.json`, which it writes) and `bun run gen:test-data` from the repo root first.
+
+From `packages/zig`:
+
+```sh
+zig build test                             # unit tests and the test_data cases (Debug)
+zig build test -Doptimize=ReleaseSafe      # the same, optimized with the safety checks on (CI runs both)
+zig build bench                            # statistical benchmark suite (see Benchmarks below)
+zig build gen-data                         # the generated files from data/ (make-script-data runs it)
+zig fmt build.zig src datagen tests bench  # format
+```
+
+- The tests read the YAML test data converted to JSON by Bun ([`scripts/yaml_to_json.ts`](packages/zig/scripts/yaml_to_json.ts), run by `zig build test`): Zig's std has no YAML parser.
+- Every test uses `std.testing.allocator`, which fails a test that leaks or frees twice, and the allocation tests (`checkAllAllocationFailures`) make each allocation fail in turn to check that nothing leaks on an error.
+- `src/generated/alphabetic.zig` (the Unicode `Alphabetic` property, which Zig's std does not have) is written by `bun scripts/gen_alphabetic.ts`.
+
 ## Kotlin package (`packages/kotlin`)
 
 Kotlin bindings of the Rust library for the native Android app (JNI, with the [`jni`](https://crates.io/crates/jni) crate). It is internal, not published (like the Dart package). See [its README](packages/kotlin/README.md) for the API.
@@ -241,6 +260,7 @@ Format your changes before committing. Run the formatter for each package you to
 | All Rust crates (one Cargo workspace) | [rustfmt](https://github.com/rust-lang/rustfmt) | repo root | `cargo fmt --all` (check: `cargo fmt --all --check`) |
 | Python package (`packages/python`) | [Ruff](https://docs.astral.sh/ruff/) | `packages/python` | `uvx ruff format .` (check: `uvx ruff format --check .`) |
 | Go package (`packages/go/lipilekhika`) | gofmt | `packages/go/lipilekhika` | `gofmt -w .` (check: `gofmt -l .` lists unformatted files) |
+| Zig package (`packages/zig`) | `zig fmt` | `packages/zig` | `zig fmt build.zig src datagen tests bench` (check: `zig fmt --check build.zig src datagen tests bench`) |
 | Kotlin package (`packages/kotlin`) | [ktfmt](https://github.com/facebook/ktfmt) (kotlinlang style) via [Spotless](https://github.com/diffplug/spotless) | `packages/kotlin` | `./gradlew spotlessApply` (check: `./gradlew spotlessCheck`) |
 | Android app (`mobile-app/android`) | [ktfmt](https://github.com/facebook/ktfmt) (kotlinlang style) via [Spotless](https://github.com/diffplug/spotless) | `mobile-app/android` | `./gradlew spotlessApply` (check: `./gradlew spotlessCheck`) |
 | Dart package & old Flutter app (`packages/dart/lipilekhika`, `mobile-app/flutter`) | [dart format](https://dart.dev/tools/dart-format) (ships with the Dart/Flutter SDK) | that directory | `dart format .` (check: `dart format --output=none --set-exit-if-changed .`) |
@@ -268,6 +288,7 @@ Warm-up, many samples and statistics (spread / percentiles, memory or allocation
 | JS, Bun | `bun run bench:suite:bun` | same suite under Bun |
 | Go | `go test -run '^$' -bench . -benchmem -count 10` | `testing.B`, compare runs with [benchstat](https://pkg.go.dev/golang.org/x/perf/cmd/benchstat) |
 | Python | `uv run pytest benchmarks/bench_lipilekhika.py` | [pytest-benchmark](https://pytest-benchmark.readthedocs.io) |
+| Zig | `zig build bench` | [`bench/suite.zig`](packages/zig/bench/suite.zig) (own harness, ReleaseFast): median / mean / min / p95, allocations per iteration, change vs the previous run |
 | Kotlin | `./gradlew :lipilekhika:testDebugUnitTest --tests '*Benchmark*' -Plipilekhika.bench=true --rerun` | [`Benchmark.kt`](packages/kotlin/lipilekhika/src/test/kotlin/com/shubhattin/lipilekhika/core/Benchmark.kt) (JUnit, skipped in the normal test run), on this machine's JVM |
 
 Comparing two versions (eg. `main` and your branch):
@@ -281,6 +302,7 @@ Comparing two versions (eg. `main` and your branch):
 - **Python**: `--benchmark-autosave` on the first version, `--benchmark-compare` on the second.
 - **JS**: `--json <file>` saves the results (`bun run bench:suite -- --json main.json`); `--filter <regex>` runs some groups only.
 - **Rust**: `cargo bench` compares with the previous run automatically.
+- **Zig**: `zig build bench` compares with the previous run; `zig build bench -- --save main` on the first version, `zig build bench -- --baseline main` on the second.
 
 ### Cold single-pass benchmarks
 

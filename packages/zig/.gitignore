@@ -1,0 +1,6 @@
+.zig-cache/
+zig-out/
+# JSON input of the data generator (`zig build gen-data`), copied by `bun run make-script-data`
+# (lipi_script_data). The files generated from it (src/generated/*.zig) are committed.
+/data/
+bench-results/
