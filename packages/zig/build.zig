@@ -32,7 +32,11 @@ pub fn build(b: *std.Build) void {
     // ---- zig build test ----
     const test_step = b.step("test", "Run the unit tests and the test_data cases");
     const unit_tests = b.addTest(.{ .root_module = mod });
-    test_step.dependOn(&b.addRunArtifact(unit_tests).step);
+    const run_unit_tests = b.addRunArtifact(unit_tests);
+    test_step.dependOn(&run_unit_tests.step);
+    // only the unit tests (no Bun, no test data): `zig build test-unit --fuzz` fuzzes them
+    const unit_step = b.step("test-unit", "Run the unit tests only (with --fuzz: fuzz them)");
+    unit_step.dependOn(&run_unit_tests.step);
 
     // The test data (`test_data/`, `bun run gen:test-data` from the repo root) is YAML, which
     // Zig's std can not read: Bun converts it to JSON first.

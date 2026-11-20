@@ -2,7 +2,11 @@
 //! updates, and script typing-data helpers.
 //!
 //! The idle auto-clear needs the time of each key: pass it with `takeKeyInputAt` (the core does
-//! no I/O, so it has no clock of its own). Without it, call `clearContext` yourself.
+//! no I/O, so it has no clock of its own; `nowMs` reads one from a `std.Io`). Without it, call
+//! `clearContext` yourself.
+//!
+//! Errors: a call that fails (out of memory, invalid input) leaves the context as it was, so the
+//! same key can be given again.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -15,7 +19,17 @@ const helpers = @import("transliterate/helpers.zig");
 const Script = @import("scripts.zig").Script;
 const CustomOptions = @import("custom_options.zig").CustomOptions;
 
-pub const Error = Allocator.Error;
+pub const Error = Allocator.Error || error{
+    /// A key or text is not valid UTF-8.
+    InvalidUtf8,
+    /// A codepoint is a surrogate (U+D800 - U+DFFF) or above U+10FFFF.
+    InvalidCodepoint,
+};
+
+/// The time in milliseconds of the monotonic clock of `io`, for `takeKeyInputAt`.
+pub fn nowMs(io: std.Io) i64 {
+    return @intCast(@divFloor(std.Io.Timestamp.now(io, .awake).nanoseconds, std.time.ns_per_ms));
+}
 
 /// Default time in milliseconds after which the context will be cleared automatically.
 pub const default_auto_context_clear_time_ms: u64 = 4500;
@@ -168,10 +182,17 @@ pub const TypingContext = struct {
     }
 
     /// Accepts one key (its first codepoint; `key` must be valid UTF-8) and returns the diff
-    /// relative to the previous output. An empty key changes nothing.
+    /// relative to the previous output. An empty key changes nothing. No idle auto-clear, see
+    /// `takeKeyInputAt`.
     pub fn takeKeyInput(c: *TypingContext, key: []const u8) Error!TypingDiff {
+        return c.takeKeyInputAt(key, null);
+    }
+
+    /// `takeKeyInput` for a key typed at `now_ms` (see `takeKeyInputCharAt`).
+    pub fn takeKeyInputAt(c: *TypingContext, key: []const u8, now_ms: ?i64) Error!TypingDiff {
+        if (!std.unicode.utf8ValidateSlice(key)) return error.InvalidUtf8;
         if (key.len == 0) return .{ .to_delete_chars_count = 0, .diff_add_text = "", .context_length = c.curr_context_length };
-        return c.takeKeyInputChar(helpers.decodeAt(key));
+        return c.takeKeyInputCharAt(helpers.decodeAt(key), now_ms);
     }
 
     /// Processes one codepoint of typing input (no idle auto-clear, see `takeKeyInputCharAt`).
@@ -179,17 +200,26 @@ pub const TypingContext = struct {
         return c.takeKeyInputCharAt(ch, null);
     }
 
-    /// Processes one codepoint of typing input typed at `now_ms` (milliseconds, any clock): the
-    /// context is cleared first when more than `auto_context_clear_time_ms` passed since the
-    /// previous key. `null`: no time, no auto-clear.
+    /// Processes one codepoint of typing input typed at `now_ms` (milliseconds, any monotonic
+    /// clock, eg. `nowMs(io)`): the context is cleared first when more than
+    /// `auto_context_clear_time_ms` passed since the previous key. `null`: no time, no auto-clear.
+    ///
+    /// The returned `diff_add_text` is valid until the next call on the context.
     pub fn takeKeyInputCharAt(c: *TypingContext, ch: u21, now_ms: ?i64) Error!TypingDiff {
+        const cs = helpers.CharStr.initChecked(ch) orelse return error.InvalidCodepoint;
+
+        // Everything that can fail comes before the first change of the context, which is then
+        // left as it was on an error. (The auto-clear only clears it, its buffers are kept.)
+        try c.curr_input.ensureUnusedCapacity(c.gpa, cs.len);
         if (now_ms) |now| if (c.last_time_ms) |last| {
             if (now - last > @as(i64, @intCast(@min(c.auto_context_clear_time_ms, std.math.maxInt(i64))))) c.clearContext();
         };
-
-        const cs: helpers.CharStr = .init(ch);
-        try c.curr_input.appendSlice(c.gpa, cs.slice());
+        c.curr_input.appendSliceAssumeCapacity(cs.slice());
         c.curr_input_length += 1;
+        errdefer {
+            c.curr_input.items.len -= cs.len;
+            c.curr_input_length -= 1;
+        }
         // the new output goes into `spare`
         const context_length = try c.transliterateInput(c.curr_input.items, true, &c.spare);
 
@@ -210,7 +240,13 @@ pub const TypingContext = struct {
             // keep the new output; the old one becomes the next key's spare buffer
             std.mem.swap(std.ArrayList(u8), &c.curr_output, &c.spare);
             c.curr_context_length = context_length;
-            if (c.curr_input_length >= c.next_trim_length) try c.commitContextStart();
+            if (c.curr_input_length >= c.next_trim_length) {
+                // only saves time later: out of memory here keeps the long context instead (the key
+                // itself is done, so the error is not returned)
+                c.commitContextStart() catch {
+                    c.next_trim_length = c.curr_input_length + context_keep_length;
+                };
+            }
         } else {
             c.clearContext();
         }
@@ -249,8 +285,8 @@ fn prevBoundary(s: []const u8, i: usize) usize {
 }
 
 /// Emulates typing `text` key by key and returns the final output (owned by the caller).
-/// `text` must be valid UTF-8.
 pub fn emulateTyping(gpa: Allocator, text: []const u8, typing_script: Script, options: TypingContextOptions) Error![]u8 {
+    if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidUtf8;
     var ctx: TypingContext = .init(gpa, typing_script, options);
     defer ctx.deinit();
     var result: std.ArrayList(u8) = .empty;
@@ -511,6 +547,66 @@ test "long context is committed" {
     const direct = try @import("root.zig").transliterate(gpa, text, .normal, .devanagari, null);
     defer gpa.free(direct);
     try testing.expectEqualStrings(direct, out);
+}
+
+test "invalid input is an error and changes nothing" {
+    var ctx: TypingContext = .init(testing.allocator, .devanagari, .{});
+    defer ctx.deinit();
+    _ = try ctx.takeKeyInput("k");
+    // a truncated sequence, an overlong encoding, a surrogate, a lone continuation byte
+    for ([_][]const u8{ "\xE0", "\xE0\xA4", "\xC0\xAF", "\xED\xA0\x80", "\x80", "a\xff" }) |key| {
+        try testing.expectError(error.InvalidUtf8, ctx.takeKeyInput(key));
+    }
+    try testing.expectError(error.InvalidCodepoint, ctx.takeKeyInputChar(0xD800));
+    try testing.expectError(error.InvalidCodepoint, ctx.takeKeyInputChar(0x110000));
+    try testing.expectEqualStrings("k", ctx.curr_input.items);
+    // the context goes on as if the bad keys were not there: क् + a -> क
+    const d = try ctx.takeKeyInput("a");
+    try testing.expectEqual(1, d.to_delete_chars_count);
+    try testing.expectError(error.InvalidUtf8, emulateTyping(testing.allocator, "ka\xE0", .devanagari, .{}));
+}
+
+test "a key that failed (out of memory) can be given again" {
+    const text = "namaste kRShNa kakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakaka";
+    const expected = try emulateTyping(testing.allocator, text, .devanagari, .{});
+    defer testing.allocator.free(expected);
+
+    // fail allocation number `fail_index` (once), retry that key, and get the same output
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = fail_index });
+        const gpa = failing.allocator();
+        var ctx: TypingContext = .init(gpa, .devanagari, .{});
+        defer ctx.deinit();
+        var result: std.ArrayList(u8) = .empty;
+        defer result.deinit(testing.allocator);
+        var i: usize = 0;
+        while (i < text.len) : (i += helpers.seqLen(text[i])) {
+            const ch = helpers.decodeAt(text[i..]);
+            const diff = ctx.takeKeyInputChar(ch) catch |err| switch (err) {
+                error.OutOfMemory => retry: {
+                    // the allocator fails from then on: let it succeed for the retry
+                    failing.fail_index = std.math.maxInt(usize);
+                    break :retry try ctx.takeKeyInputChar(ch);
+                },
+                else => return err,
+            };
+            truncateLastChars(&result, diff.to_delete_chars_count);
+            try result.appendSlice(testing.allocator, diff.diff_add_text);
+        }
+        try testing.expectEqualStrings(expected, result.items);
+        if (!failing.has_induced_failure) break; // every allocation was made to fail once
+    }
+}
+
+test "the time helper" {
+    const a = nowMs(testing.io);
+    const b = nowMs(testing.io);
+    try testing.expect(b >= a);
+    var ctx: TypingContext = .init(testing.allocator, .devanagari, .{});
+    defer ctx.deinit();
+    _ = try ctx.takeKeyInputAt("k", b);
+    try testing.expectEqual(b, ctx.last_time_ms);
 }
 
 test "typing frees everything when an allocation fails" {

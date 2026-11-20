@@ -8,11 +8,23 @@
 //! ```
 //!
 //! Scripts are `Script` values; `Script.fromName` resolves a name, a language (`Hindi`) or an
-//! alias (`dev`). The input must be valid UTF-8 (`error.InvalidUtf8` otherwise).
+//! alias (`dev`).
 //!
-//! Memory: every function that allocates takes the allocator. `transliterate` returns memory the
-//! caller owns; a `Transliterator` reuses its buffers between calls and returns text borrowed from
-//! them (valid until its next call). The script data is embedded and loaded once, on first use.
+//! Input: text must be valid UTF-8, else `error.InvalidUtf8` (nothing is read past the end of
+//! broken text). A typing key given as a codepoint must be a valid one (`error.InvalidCodepoint`).
+//!
+//! Memory: every function that allocates takes the allocator.
+//! - `transliterate` and `emulateTyping` return memory the caller owns (free it with the same
+//!   allocator).
+//! - `Transliterator` and `TypingContext` reuse their buffers between calls and return text
+//!   borrowed from them: valid until their next call (copy it to keep it). `deinit` frees them.
+//! - The script data is embedded and loaded once, on first use (thread safe).
+//!
+//! Errors leave things as they were: a `Transliterator` is usable after one, and a
+//! `TypingContext` is in the state before the key, so the key can be given again.
+//!
+//! Time: the typing idle auto-clear takes the time of each key from the caller
+//! (`TypingContext.takeKeyInputAt`, `typing.nowMs(io)`), the library itself does no I/O.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -27,6 +39,7 @@ pub const TypingContext = typing.TypingContext;
 pub const TypingContextOptions = typing.TypingContextOptions;
 pub const TypingDiff = typing.TypingDiff;
 pub const emulateTyping = typing.emulateTyping;
+pub const nowMs = typing.nowMs;
 
 const schema = @import("script_data/schema.zig");
 const loader = @import("script_data/loader.zig");
@@ -207,4 +220,112 @@ test "get all options" {
     try testing.expect(getAllOptions(.devanagari, .telugu).len > 0);
     try testing.expectEqual(false, getSchwaStatusForScript(.devanagari));
     try testing.expectEqual(null, getSchwaStatusForScript(.normal));
+}
+
+test "invalid UTF-8 is an error, and the transliterator works after it" {
+    const gpa = testing.allocator;
+    var t: Transliterator = .init(gpa);
+    defer t.deinit();
+    // a truncated sequence, an overlong encoding, a surrogate, a lone continuation byte, a byte
+    // that is never in UTF-8, a codepoint above U+10FFFF
+    for ([_][]const u8{ "\xE0\xA4", "ka\xE0", "\xC0\xAF", "\xED\xA0\x80", "\x80", "a\xffb", "\xF4\x90\x80\x80" }) |text| {
+        try testing.expectError(error.InvalidUtf8, t.transliterate(text, .normal, .devanagari, null));
+        // also for the same script on both sides (the text itself would be returned)
+        try testing.expectError(error.InvalidUtf8, t.transliterate(text, .devanagari, .devanagari, null));
+    }
+    try testing.expectEqualStrings("नमस्ते", try t.transliterate("namaste", .normal, .devanagari, null));
+}
+
+test "ownership: owned results and borrowed ones" {
+    const gpa = testing.allocator;
+    var t: Transliterator = .init(gpa);
+    defer t.deinit();
+    // the same script returns the input itself (borrowed), other scripts the transliterator's buffer
+    const input = "नमस्ते";
+    try testing.expectEqual(input.ptr, (try t.transliterate(input, .devanagari, .devanagari, null)).ptr);
+    const a = try t.transliterate("ka", .normal, .devanagari, null);
+    try testing.expectEqual(t.out.items.ptr, a.ptr);
+    // `transliterate` always returns memory the caller owns, a copy for the same script
+    const owned = try transliterate(gpa, input, .devanagari, .devanagari, null);
+    defer gpa.free(owned);
+    try testing.expect(owned.ptr != input.ptr);
+}
+
+/// Checks one transliteration (and typing) of `text`: no crash, no leak, valid UTF-8 out, or
+/// `error.InvalidUtf8` for an input that is not valid UTF-8.
+fn checkAnyInput(text: []const u8, from: Script, to: Script, options: ?CustomOptions) !void {
+    const gpa = testing.allocator;
+    const valid = std.unicode.utf8ValidateSlice(text);
+    const out = transliterate(gpa, text, from, to, options) catch |err| {
+        if (err == error.InvalidUtf8 and !valid) return;
+        return err;
+    };
+    defer gpa.free(out);
+    try testing.expect(valid);
+    try testing.expect(std.unicode.utf8ValidateSlice(out));
+
+    const typed = try typing.emulateTyping(gpa, text, to, .{});
+    defer gpa.free(typed);
+    try testing.expect(std.unicode.utf8ValidateSlice(typed));
+}
+
+fn fuzzOne(_: void, smith: *testing.Smith) anyerror!void {
+    const from: Script = @fromBackingInt(smith.valueRangeLessThan(u8, 0, scripts.count));
+    const to: Script = @fromBackingInt(smith.valueRangeLessThan(u8, 0, scripts.count));
+    var options: CustomOptions = .{};
+    for (0..CustomOptions.keys.len) |i| options.set(@fromBackingInt(@intCast(i)), smith.value(bool));
+    var buf: [256]u8 = undefined;
+    const text = buf[0..smith.slice(&buf)];
+    try checkAnyInput(text, from, to, options);
+}
+
+// `zig build test --fuzz` fuzzes it; a plain run checks the corpus and an empty input
+test "fuzz: any bytes, any script pair, any options" {
+    try testing.fuzz({}, fuzzOne, .{ .corpus = &.{
+        "namaste kRShNa",
+        "क्ष क्‍ष ॐ",
+        "க்²ரு॑² ம்",
+        "\xE0\xA4",
+        "ka\u{200D}Sha 10 23",
+    } });
+}
+
+test "random text of every script, between every pair" {
+    const lipi_data = loader.get();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // the pieces: every text of the script data, and characters that take special paths
+    var pool: std.ArrayList([]const u8) = .empty;
+    for (&lipi_data.script_data) |*d| {
+        for (d.krama_text_arr) |k| if (k.text.len != 0) try pool.append(arena, k.text);
+        for (d.text_to_krama_map) |e| if (e.text.len != 0) try pool.append(arena, e.text);
+        for (d.typing_text_to_krama_map) |e| if (e.text.len != 0) try pool.append(arena, e.text);
+        for (d.custom_script_chars_arr) |e| if (e.text.len != 0) try pool.append(arena, e.text);
+    }
+    for ([_][]const u8{ " ", "\n", "0", "7", "~", ".", "\u{200D}", "\u{200C}", "²", "³", "⁴", "॒", "॑", "᳚", "\u{0301}", "\u{0304}", "'", "_", "x", "𑀓" }) |s| {
+        try pool.append(arena, s);
+    }
+
+    var prng: std.Random.DefaultPrng = .init(0x11b1_1e4b_1ca0);
+    const rand = prng.random();
+    var text: std.ArrayList(u8) = .empty;
+    for (0..3000) |_| {
+        text.clearRetainingCapacity();
+        const pieces = rand.intRangeAtMost(usize, 1, 12);
+        for (0..pieces) |_| try text.appendSlice(arena, pool.items[rand.uintLessThan(usize, pool.items.len)]);
+        const from: Script = @fromBackingInt(rand.uintLessThan(u8, scripts.count));
+        const to: Script = @fromBackingInt(rand.uintLessThan(u8, scripts.count));
+        var options: ?CustomOptions = null;
+        if (rand.boolean()) {
+            var o: CustomOptions = .{};
+            for (0..CustomOptions.keys.len) |i| o.set(@fromBackingInt(@intCast(i)), rand.boolean());
+            options = o;
+        }
+        checkAnyInput(text.items, from, to, options) catch |err| {
+            std.debug.print("\nfailed: {s} -> {s}: \"{s}\"\n", .{ from.name(), to.name(), text.items });
+            return err;
+        };
+    }
 }

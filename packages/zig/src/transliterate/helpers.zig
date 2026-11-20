@@ -62,9 +62,15 @@ pub const CharStr = struct {
     buf: [4]u8,
     len: u3,
 
+    /// `c` must be a valid codepoint (not a surrogate, at most U+10FFFF): the codepoints of the
+    /// library come from valid UTF-8 or the script data.
     pub inline fn init(c: u21) CharStr {
+        return initChecked(c) orelse unreachable;
+    }
+    /// `null` for a surrogate or a value above U+10FFFF.
+    pub inline fn initChecked(c: u21) ?CharStr {
         var s: CharStr = .{ .buf = undefined, .len = 0 };
-        s.len = std.unicode.utf8Encode(c, &s.buf) catch unreachable;
+        s.len = std.unicode.utf8Encode(c, &s.buf) catch return null;
         return s;
     }
     pub inline fn slice(s: *const CharStr) []const u8 {

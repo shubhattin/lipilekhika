@@ -170,6 +170,7 @@ From `packages/zig`:
 ```sh
 zig build test                             # unit tests and the test_data cases (Debug)
 zig build test -Doptimize=ReleaseSafe      # the same, optimized with the safety checks on (CI runs both)
+zig build test-unit -Doptimize=ReleaseSafe --fuzz=300K   # fuzz (300K inputs; without a limit until stopped)
 zig build bench                            # statistical benchmark suite (see Benchmarks below)
 zig build gen-data                         # the generated files from data/ (make-script-data runs it)
 zig fmt build.zig src datagen tests bench  # format
@@ -177,6 +178,7 @@ zig fmt build.zig src datagen tests bench  # format
 
 - The tests read the YAML test data converted to JSON by Bun ([`scripts/yaml_to_json.ts`](packages/zig/scripts/yaml_to_json.ts), run by `zig build test`): Zig's std has no YAML parser.
 - Every test uses `std.testing.allocator`, which fails a test that leaks or frees twice, and the allocation tests (`checkAllAllocationFailures`) make each allocation fail in turn to check that nothing leaks on an error.
+- Fuzzing needs `-Doptimize=ReleaseSafe` (or ReleaseFast): a Debug build on x86_64 is compiled by Zig's own backend, which does not add the coverage the fuzzer needs (it fails with `corrupted coverage file ... pcs_len was zero`). The fuzz test (`fuzz: any bytes ...` in `src/root.zig`) checks random bytes, script pairs and options: no crash or leak, `error.InvalidUtf8` or valid UTF-8 out. A plain `zig build test` runs it on its seed inputs only.
 - `src/generated/alphabetic.zig` (the Unicode `Alphabetic` property, which Zig's std does not have) is written by `bun scripts/gen_alphabetic.ts`.
 
 ## Kotlin package (`packages/kotlin`)

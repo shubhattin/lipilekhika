@@ -44,3 +44,7 @@ jobs:
       - name: Test (ReleaseSafe)
         working-directory: packages/zig
         run: zig build test -Doptimize=ReleaseSafe --summary all
+      # a short fuzzing run (needs an LLVM build: ReleaseSafe, see CONTRIBUTING.md)
+      - name: Fuzz
+        working-directory: packages/zig
+        run: zig build test-unit -Doptimize=ReleaseSafe --fuzz=100K
