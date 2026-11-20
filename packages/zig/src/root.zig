@@ -61,13 +61,18 @@ fn checkLength(text: []const u8) Error!void {
 /// Returns the text in memory owned by the caller (free it with `gpa.free`). The same script on
 /// both sides (Hindi -> Sanskrit) returns a copy of `text`.
 pub fn transliterate(gpa: Allocator, text: []const u8, from: Script, to: Script, options: ?CustomOptions) Error![]u8 {
-    var t: Transliterator = .init(gpa);
+    // The working buffers come from the stack for a short text (`gpa` for a longer one), so the
+    // only allocation is the result, of its exact size.
+    var stack_buf: [one_shot_stack_bytes]u8 = undefined;
+    var buffer_first: std.heap.BufferFirstAllocator = .init(&stack_buf, gpa);
+    var t: Transliterator = .init(buffer_first.allocator());
     defer t.deinit();
     const out = try t.transliterate(text, from, to, options);
-    if (from == to) return gpa.dupe(u8, out);
-    // the output buffer itself becomes the result (no copy)
-    return t.out.toOwnedSlice(gpa);
+    return gpa.dupe(u8, out);
 }
+
+/// Stack used by `transliterate` for its working buffers: a text of a few hundred characters.
+const one_shot_stack_bytes = 4096;
 
 /// Transliterates many texts, reusing its buffers between the calls (no allocation once they
 /// are large enough). Not thread safe: use one per thread.
