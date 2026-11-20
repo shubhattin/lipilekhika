@@ -77,6 +77,7 @@ pub fn bench(
     // warm-up
     const warm_start = now(io);
     var warm_iters: usize = 0;
+    // at least 3 runs (exactly 3 with no warm-up time: a fixed amount of work)
     while (warm_iters < 3 or now(io) - warm_start < config.warmup_ns) : (warm_iters += 1) {
         try @call(.auto, func, .{gpa} ++ args);
     }

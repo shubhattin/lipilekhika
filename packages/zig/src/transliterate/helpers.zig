@@ -37,6 +37,58 @@ pub inline fn decodeAt(s: []const u8) u21 {
     };
 }
 
+/// Decodes the codepoint at `text[i]`, checking it is valid UTF-8 (no overlong encoding, no
+/// surrogate, at most U+10FFFF, not cut off).
+pub inline fn decodeChecked(text: []const u8, i: usize) error{InvalidUtf8}!struct { cp: u21, len: u3 } {
+    const b0 = text[i];
+    if (b0 < 0x80) return .{ .cp = b0, .len = 1 };
+    const rest = text.len - i;
+    const isCont = struct {
+        inline fn f(b: u8) bool {
+            return b & 0xC0 == 0x80;
+        }
+    }.f;
+    if (b0 >= 0xC2 and b0 <= 0xDF) {
+        if (rest < 2 or !isCont(text[i + 1])) return error.InvalidUtf8;
+        return .{ .cp = (@as(u21, b0 & 0x1F) << 6) | (text[i + 1] & 0x3F), .len = 2 };
+    }
+    if (b0 >= 0xE0 and b0 <= 0xEF) {
+        if (rest < 3) return error.InvalidUtf8;
+        const b1 = text[i + 1];
+        const lo: u8 = if (b0 == 0xE0) 0xA0 else 0x80; // no overlong
+        const hi: u8 = if (b0 == 0xED) 0x9F else 0xBF; // no surrogate
+        if (b1 < lo or b1 > hi or !isCont(text[i + 2])) return error.InvalidUtf8;
+        return .{ .cp = (@as(u21, b0 & 0x0F) << 12) | (@as(u21, b1 & 0x3F) << 6) | (text[i + 2] & 0x3F), .len = 3 };
+    }
+    if (b0 >= 0xF0 and b0 <= 0xF4) {
+        if (rest < 4) return error.InvalidUtf8;
+        const b1 = text[i + 1];
+        const lo: u8 = if (b0 == 0xF0) 0x90 else 0x80; // no overlong
+        const hi: u8 = if (b0 == 0xF4) 0x8F else 0xBF; // at most U+10FFFF
+        if (b1 < lo or b1 > hi or !isCont(text[i + 2]) or !isCont(text[i + 3])) return error.InvalidUtf8;
+        return .{ .cp = (@as(u21, b0 & 0x07) << 18) | (@as(u21, b1 & 0x3F) << 12) | (@as(u21, text[i + 2] & 0x3F) << 6) | (text[i + 3] & 0x3F), .len = 4 };
+    }
+    return error.InvalidUtf8;
+}
+
+test "decodeChecked agrees with std.unicode on every 1 to 4 byte sequence start" {
+    // every first byte with continuation bytes around the edges of the valid ranges
+    const seconds = [_]u8{ 0x00, 0x7F, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF, 0xC0, 0xFF };
+    for (0..256) |b0| for (seconds) |b1| for ([_]u8{ 0x80, 0xBF, 0x41 }) |b2| for ([_]u8{ 0x80, 0xBF, 0x41 }) |b3| {
+        const bytes = [_]u8{ @intCast(b0), b1, b2, b3 };
+        for (1..5) |len| {
+            const s = bytes[0..len];
+            const want: ?u21 = blk: {
+                const l = std.unicode.utf8ByteSequenceLength(s[0]) catch break :blk null;
+                if (l > s.len) break :blk null;
+                break :blk std.unicode.utf8Decode(s[0..l]) catch null;
+            };
+            const got: ?u21 = if (decodeChecked(s, 0)) |d| d.cp else |_| null;
+            try std.testing.expectEqual(want, got);
+        }
+    };
+}
+
 /// The last codepoint of valid UTF-8 `s`, and its byte length.
 pub fn lastCodepoint(s: []const u8) ?struct { cp: u21, len: usize } {
     if (s.len == 0) return null;
@@ -81,7 +133,7 @@ pub const CharStr = struct {
 /// Compare a codepoint with a string.
 pub inline fn charEqStr(c: u21, s: []const u8) bool {
     const cs: CharStr = .init(c);
-    return std.mem.eql(u8, cs.slice(), s);
+    return schema.eqlStr(cs.slice(), s);
 }
 
 /// A short text built on the stack (match texts: a few map keys long). Lookups of a text that did
@@ -274,6 +326,52 @@ pub fn replaceAll(gpa: Allocator, out: *std.ArrayList(u8), text: []const u8, nee
     try out.appendSlice(gpa, text[start..]);
 }
 
+/// `list.appendSlice(gpa, s)` for the 1 to 16 byte pieces that make up almost all of the output:
+/// two overlapping fixed-size copies (a couple of unaligned moves) instead of a call to `memcpy`
+/// (the Rust crate's `push_str_small`).
+pub inline fn appendSmall(gpa: Allocator, list: *std.ArrayList(u8), s: []const u8) Error!void {
+    const len = s.len;
+    if (len == 0 or len > 16) return list.appendSlice(gpa, s);
+    try list.ensureUnusedCapacity(gpa, len);
+    const dst = list.items.ptr + list.items.len;
+    const src = s.ptr;
+    // each window starts at 0 or ends at `len`, and is only used when `len` covers it
+    if (len >= 8) {
+        const head = std.mem.readInt(u64, src[0..8], .little);
+        const tail = std.mem.readInt(u64, src[len - 8 ..][0..8], .little);
+        std.mem.writeInt(u64, dst[0..8], head, .little);
+        std.mem.writeInt(u64, dst[len - 8 ..][0..8], tail, .little);
+    } else if (len >= 4) {
+        const head = std.mem.readInt(u32, src[0..4], .little);
+        const tail = std.mem.readInt(u32, src[len - 4 ..][0..4], .little);
+        std.mem.writeInt(u32, dst[0..4], head, .little);
+        std.mem.writeInt(u32, dst[len - 4 ..][0..4], tail, .little);
+    } else {
+        dst[0] = src[0];
+        dst[len / 2] = src[len / 2];
+        dst[len - 1] = src[len - 1];
+    }
+    list.items.len += len;
+}
+
+test "appendSmall is appendSlice for every length" {
+    const gpa = std.testing.allocator;
+    const source = "aक𑀓bखc²de॑fgहijklmnopqrstuvwxyz";
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(gpa);
+    var actual: std.ArrayList(u8) = .empty;
+    defer actual.deinit(gpa);
+    for (0..source.len) |start| for (start..source.len + 1) |end| for ([_][]const u8{ "", "x", "नम" }) |prefix| {
+        expected.clearRetainingCapacity();
+        try expected.appendSlice(gpa, prefix);
+        try expected.appendSlice(gpa, source[start..end]);
+        actual.clearAndFree(gpa); // no spare capacity: `appendSmall` has to grow the list
+        try actual.appendSlice(gpa, prefix);
+        try appendSmall(gpa, &actual, source[start..end]);
+        try std.testing.expectEqualSlices(u8, expected.items, actual.items);
+    };
+}
+
 // ---- ResultStringBuilder ----
 
 /// The output: a contiguous buffer, with the start of each "piece" (each emitted text) when a
@@ -305,13 +403,13 @@ pub const ResultStringBuilder = struct {
     pub inline fn emit(r: *ResultStringBuilder, text: []const u8) Error!void {
         if (text.len == 0) return;
         try r.pushOffset();
-        try r.buf.appendSlice(r.gpa, text);
+        try appendSmall(r.gpa, r.buf, text);
     }
 
     pub fn emitChar(r: *ResultStringBuilder, c: u21) Error!void {
         try r.pushOffset();
         const cs: CharStr = .init(c);
-        try r.buf.appendSlice(r.gpa, cs.slice());
+        try appendSmall(r.gpa, r.buf, cs.slice());
     }
 
     pub fn emitPieces(r: *ResultStringBuilder, pieces: []const []const u8) Error!void {
@@ -439,9 +537,15 @@ pub const ResultStringBuilder = struct {
 
 pub const prev_context_max_len = 3;
 
+/// A context item: its text (never empty: `push` skips those) and its type. 16 bytes, so the
+/// window shifts cheaply.
 pub const PrevContextEntry = struct {
-    text: ?[]const u8 = null,
-    kind: ?List.Kind = null,
+    text_ptr: [*]const u8 = undefined,
+    text_len: u32 = 0,
+    /// `none_kind`: no type
+    kind: u8 = none_kind,
+
+    const none_kind = std.math.maxInt(u8);
 };
 
 /// The last `prev_context_max_len` items read (their text and type), on the stack.
@@ -468,23 +572,28 @@ pub const PrevContextBuilder = struct {
 
     pub inline fn typeAt(p: *const PrevContextBuilder, i: isize) ?List.Kind {
         const e = p.at(i) orelse return null;
-        return e.kind;
+        return if (e.kind == PrevContextEntry.none_kind) null else @fromBackingInt(@intCast(e.kind));
     }
 
     pub inline fn textAt(p: *const PrevContextBuilder, i: isize) ?[]const u8 {
         const e = p.at(i) orelse return null;
-        return e.text;
+        return e.text_ptr[0..e.text_len];
     }
 
     pub inline fn isTypeAt(p: *const PrevContextBuilder, i: isize, kind: List.Kind) bool {
-        return p.typeAt(i) == kind;
+        const e = p.at(i) orelse return false;
+        return e.kind == @backingInt(kind);
     }
 
     /// Push a new context item, enforcing the max length and skipping empty/`null` text.
     pub inline fn push(p: *PrevContextBuilder, text: ?[]const u8, list: ?*const List) void {
         const t = text orelse return;
         if (t.len == 0) return;
-        const entry: PrevContextEntry = .{ .text = t, .kind = if (list) |l| l.kind() else null };
+        const entry: PrevContextEntry = .{
+            .text_ptr = t.ptr,
+            .text_len = @intCast(t.len),
+            .kind = if (list) |l| @backingInt(l.kind()) else PrevContextEntry.none_kind,
+        };
         if (p.len == prev_context_max_len) {
             p.arr[0] = p.arr[1];
             p.arr[1] = p.arr[2];
@@ -500,7 +609,7 @@ pub const PrevContextBuilder = struct {
 pub inline fn optEql(a: ?[]const u8, b: ?[]const u8) bool {
     if (a) |x| {
         const y = b orelse return false;
-        return std.mem.eql(u8, x, y);
+        return schema.eqlStr(x, y);
     }
     return b == null;
 }
@@ -521,18 +630,43 @@ pub const InputTextCursor = struct {
     text: []const u8,
     pos: usize = 0,
 
-    /// Fills `buf` (its contents are discarded) with the char table of `text` (valid UTF-8,
-    /// shorter than 4 GiB).
-    pub fn init(gpa: Allocator, text: []const u8, buf: *std.ArrayList(CharEntry)) Error!InputTextCursor {
+    /// Fills `buf` (its contents are discarded) with the char table of `text` (shorter than
+    /// 4 GiB), checking that it is valid UTF-8 on the way (one pass over the text).
+    pub fn init(gpa: Allocator, text: []const u8, buf: *std.ArrayList(CharEntry)) (Error || error{InvalidUtf8})!InputTextCursor {
         buf.clearRetainingCapacity();
         // text.len is an upper bound of the codepoint count
         try buf.ensureTotalCapacity(gpa, text.len + 1);
+        // written through a raw pointer: the capacity is reserved above, and `len` is set once
+        const out = buf.items.ptr;
+        var n: usize = 0;
         var i: usize = 0;
+        const chunk = 16;
         while (i < text.len) {
-            buf.appendAssumeCapacity(.{ .ch = decodeAt(text[i..]), .off = @intCast(i) });
-            i += seqLen(text[i]);
+            const b0 = text[i];
+            if (b0 >= 0x80) {
+                // (most of a Brahmic text: no ASCII check before each of its characters)
+                const d = try decodeChecked(text, i);
+                out[n] = .{ .ch = d.cp, .off = @intCast(i) };
+                n += 1;
+                i += d.len;
+                continue;
+            }
+            // an ASCII byte: 16 at a time while they are all ASCII
+            while (i + chunk <= text.len) {
+                const v: @Vector(chunk, u8) = text[i..][0..chunk].*;
+                if (@reduce(.Or, v >= @as(@Vector(chunk, u8), @splat(0x80)))) break;
+                inline for (0..chunk) |k| out[n + k] = .{ .ch = text[i + k], .off = @intCast(i + k) };
+                n += chunk;
+                i += chunk;
+            }
+            if (i < text.len and text[i] < 0x80) {
+                out[n] = .{ .ch = text[i], .off = @intCast(i) };
+                n += 1;
+                i += 1;
+            }
         }
-        buf.appendAssumeCapacity(.{ .ch = 0, .off = @intCast(text.len) });
+        out[n] = .{ .ch = 0, .off = @intCast(text.len) };
+        buf.items.len = n + 1;
         return .{ .chars = buf.items, .text = text };
     }
 

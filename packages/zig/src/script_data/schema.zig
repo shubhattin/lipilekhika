@@ -73,7 +73,45 @@ inline fn widen(v: ?u32) ?usize {
 }
 
 /// String -> first index with it.
-pub const StringIndexMap = std.StringHashMapUnmanaged(u32);
+pub const StringIndexMap = std.HashMapUnmanaged([]const u8, u32, StringContext, std.hash_map.default_max_load_percentage);
+
+/// `std.hash_map.StringContext` (Wyhash) with an inlined compare for the short keys.
+pub const StringContext = struct {
+    pub fn hash(_: StringContext, s: []const u8) u64 {
+        return std.hash.Wyhash.hash(0, s);
+    }
+    pub fn eql(_: StringContext, a: []const u8, b: []const u8) bool {
+        return eqlStr(a, b);
+    }
+};
+
+/// `std.mem.eql(u8, a, b)`, inlined, for the short texts of the script data (a few
+/// codepoints): the same slice is equal at once, up to 16 bytes are compared with two
+/// overlapping loads.
+pub inline fn eqlStr(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    const len = a.len;
+    if (a.ptr == b.ptr or len == 0) return true;
+    if (len >= 8 and len <= 16) {
+        const x = std.mem.readInt(u64, a[0..8], .little) ^ std.mem.readInt(u64, b[0..8], .little);
+        const y = std.mem.readInt(u64, a[len - 8 ..][0..8], .little) ^ std.mem.readInt(u64, b[len - 8 ..][0..8], .little);
+        return x | y == 0;
+    }
+    if (len >= 4 and len < 8) {
+        const x = std.mem.readInt(u32, a[0..4], .little) ^ std.mem.readInt(u32, b[0..4], .little);
+        const y = std.mem.readInt(u32, a[len - 4 ..][0..4], .little) ^ std.mem.readInt(u32, b[len - 4 ..][0..4], .little);
+        return x | y == 0;
+    }
+    if (len < 4) return (a[0] ^ b[0]) | (a[len / 2] ^ b[len / 2]) | (a[len - 1] ^ b[len - 1]) == 0;
+    return std.mem.eql(u8, a, b);
+}
+
+test "eqlStr is std.mem.eql" {
+    const words = [_][]const u8{ "", "a", "b", "ab", "ba", "abc", "abd", "क", "ख", "क्ष", "क्श", "abcdefgh", "abcdefgi", "bbcdefgh", "abcdefghijklmnop", "abcdefghijklmnoq", "abcdefghijklmnopq", "abcdefghijklmnopr" };
+    for (words) |x| for (words) |y| {
+        try std.testing.expectEqual(std.mem.eql(u8, x, y), eqlStr(x, y));
+    };
+}
 
 pub const ScriptData = struct {
     script_name: []const u8,

@@ -35,6 +35,9 @@ const Error = helpers.Error;
 
 pub const TransliterationFnOptions = ctx_mod.TransliterationFnOptions;
 
+/// Out of memory, or the input is not valid UTF-8 (checked while it is read).
+pub const CoreError = Error || error{InvalidUtf8};
+
 /// The working buffers of the core, reused between calls (typing mode re-transliterates the
 /// context on every key). Free them with `deinit`.
 pub const Scratch = struct {
@@ -357,8 +360,8 @@ inline fn emitKramaChar(ctx: *Ctx, ch: u21, match_index: ?usize) Error!void {
 
 // ---- the core ----
 
-/// Transliterates `text` (valid UTF-8, shorter than 4 GiB) into `out` (its contents are
-/// replaced). Returns the length of the previous context at the end (typing mode).
+/// Transliterates `text` (shorter than 4 GiB; `error.InvalidUtf8` when it is not valid UTF-8)
+/// into `out` (its contents are replaced). Returns the length of the previous context at the end (typing mode).
 ///
 /// `trans_options` and `custom_rules` are the active options and their rules
 /// (`resolveTransliterationRules`).
@@ -374,7 +377,10 @@ pub fn transliterateTextCore(
     trans_options: *const CustomOptions,
     rules: []const *const Rule,
     options: TransliterationFnOptions,
-) Error!usize {
+) CoreError!usize {
+    // the steps are `inline fn`s (one loop, as the Rust crate's `#[inline(always)]`): each inline
+    // call counts against the compile-time branch quota of this function
+    @setEvalBranchQuota(20_000);
     var opts = options;
     // the custom options turn these on too (the typing context passes them as `opts`)
     opts.use_native_numerals = opts.use_native_numerals and !trans_options.normal_to_brahmic_keep_ascii_numerals;

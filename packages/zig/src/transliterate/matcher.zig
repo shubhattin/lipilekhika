@@ -80,14 +80,20 @@ pub const TextMatch = struct {
     }
 };
 
-/// The text from `text_index` to `end_index` that is searched in the map. While a
-/// Tamil-Extended superscript is being skipped (`ta_ext_skip_index`) it is left out of it.
-noinline fn scanText(ctx: *const Ctx, text_index: usize, end_index: usize) SmallText {
-    if (ctx.ta_ext_skip_index == -1) return .init(&.{ctx.cursor.slice(text_index, end_index) orelse ""});
+/// The text from `text_index` to `end_index` that is searched in the map: a slice of the input.
+/// While a Tamil-Extended superscript is being skipped (`ta_ext_skip_index`) it is left out of it:
+/// then the text is built in `buf` (`null` if it does not fit: it is no key).
+inline fn scanText(ctx: *const Ctx, text_index: usize, end_index: usize, buf: *SmallText) ?[]const u8 {
+    if (ctx.ta_ext_skip_index == -1) return ctx.cursor.slice(text_index, end_index) orelse "";
+    return scanTextSkipping(ctx, text_index, end_index, buf);
+}
+
+noinline fn scanTextSkipping(ctx: *const Ctx, text_index: usize, end_index: usize, buf: *SmallText) ?[]const u8 {
     const skip_index: usize = @intCast(ctx.ta_ext_skip_index);
     const a = ctx.cursor.slice(text_index, skip_index) orelse "";
     const b = if (end_index > skip_index) ctx.cursor.slice(skip_index + 1, end_index) orelse "" else "";
-    return .init(&.{ a, b });
+    buf.* = .init(&.{ a, b });
+    return buf.get();
 }
 
 /// Decomposed (NFD) text: a letter is its base + combining marks (ī is i + U+0304), and the base
@@ -132,13 +138,14 @@ inline fn scanLongestMatch(ctx: *const Ctx, ch: u21, text_index: usize) TextMatc
         const end_index = text_index + scan_units + 1;
         const single_char_lookup = scan_units == 0 and ctx.ta_ext_skip_index == -1;
         // The single-char fast path never reads `char_to_search` unless the match has a `next`
-        // list, so it is built lazily.
-        var char_to_search: SmallText = .{};
+        // list, so it is built lazily. It is a slice of the input, or of `buf` (Tamil-Extended).
+        var buf: SmallText = undefined;
+        var char_to_search: []const u8 = "";
         const found: ?usize = if (single_char_lookup)
             lookup_data.textToKramaMapCharIndex(ch, use_typing_map)
         else blk: {
-            char_to_search = scanText(ctx, text_index, end_index);
-            break :blk lookup_data.textToKramaMapIndex(char_to_search.get() orelse break :blk null, use_typing_map);
+            char_to_search = scanText(ctx, text_index, end_index, &buf) orelse break :blk null;
+            break :blk lookup_data.textToKramaMapIndex(char_to_search, use_typing_map);
         };
         const match_index = found orelse return .none;
         const potential_match = &text_to_krama_map[match_index].map;
@@ -168,8 +175,8 @@ inline fn scanLongestMatch(ctx: *const Ctx, ch: u21, text_index: usize) TextMatc
 
             // Tamil-Extended special handling (superscript numbers after matra/halant/svara)
             if (ctx.is_from_tamil_ext) if (ctx.from_script_data.halant()) |halant| {
-                if (single_char_lookup) char_to_search = .init(&.{ctx.cursor.slice(text_index, end_index) orelse ""});
-                const search = char_to_search.get() orelse "";
+                if (single_char_lookup) char_to_search = ctx.cursor.slice(text_index, end_index) orelse "";
+                const search = char_to_search;
                 if (ctx.taExtMatchWithSuperscript(halant, next_chars, search, end_index, nth_next_character)) |m| {
                     return .{ .index = m.index, .superscript = m.superscript };
                 }

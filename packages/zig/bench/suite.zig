@@ -6,6 +6,7 @@
 //!   zig build bench -- --save main           # also save the results as `main`
 //!   zig build bench -- --baseline main       # compare with the saved `main`
 //!   zig build bench -- --filter typing --samples 50
+//!   zig build bench -- --warmup-ms 0 --samples 20   # a fixed amount of work (for `perf stat`)
 //!
 //! The results are saved in `bench-results/` (gitignored): `last.json` and the named ones.
 
@@ -126,11 +127,14 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, a, "--baseline") and i + 1 < args.len) {
             i += 1;
             baseline_name = args[i];
+        } else if (std.mem.eql(u8, a, "--warmup-ms") and i + 1 < args.len) {
+            i += 1;
+            config.warmup_ns = try std.fmt.parseInt(u64, args[i], 10) * std.time.ns_per_ms;
         } else if (std.mem.eql(u8, a, "--samples") and i + 1 < args.len) {
             i += 1;
             config.samples = try std.fmt.parseInt(usize, args[i], 10);
         } else {
-            std.log.err("unknown argument {s} (--filter <text>, --save <name>, --baseline <name>, --samples <n>)", .{a});
+            std.log.err("unknown argument {s} (--filter <text>, --save <name>, --baseline <name>, --samples <n>, --warmup-ms <n>)", .{a});
             std.process.exit(2);
         }
     }

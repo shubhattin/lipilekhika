@@ -52,9 +52,8 @@ pub const Error = Allocator.Error || error{
     InputTooLong,
 };
 
-fn checkInput(text: []const u8) Error!void {
+fn checkLength(text: []const u8) Error!void {
     if (text.len >= std.math.maxInt(u32)) return error.InputTooLong;
-    if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidUtf8;
 }
 
 /// Transliterates `text` from `from` to `to` with the custom transliteration `options`.
@@ -92,8 +91,12 @@ pub const Transliterator = struct {
     /// Returns text borrowed from the transliterator: valid until its next call (copy it to keep
     /// it). The same script on both sides returns `text` itself.
     pub fn transliterate(t: *Transliterator, text: []const u8, from: Script, to: Script, options: ?CustomOptions) Error![]const u8 {
-        try checkInput(text);
-        if (from == to) return text;
+        try checkLength(text);
+        if (from == to) {
+            // returned as it is: checked here (else the core checks it while reading it)
+            if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidUtf8;
+            return text;
+        }
         const data = loader.get();
         const from_data = data.get(from);
         const to_data = data.get(to);

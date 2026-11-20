@@ -338,7 +338,7 @@ inline fn optFirstCodepoint(s: ?[]const u8) ?u21 {
 /// variant matched as a whole, or the halant typed by its own key) is stored as the halant itself
 pub inline fn contextTextOfMatch(script_data: *const ScriptData, krama: []const i16, matched_text: []const u8, halant: ?[]const u8) []const u8 {
     if (halant) |h| {
-        if (krama.len == 1 and std.mem.eql(u8, script_data.kramaTextOrEmpty(krama[0]), h)) return h;
+        if (krama.len == 1 and schema.eqlStr(script_data.kramaTextOrEmpty(krama[0]), h)) return h;
     }
     return matched_text;
 }
