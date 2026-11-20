@@ -88,6 +88,34 @@ pub fn build(b: *std.Build) void {
     run_bench.setCwd(b.path("."));
     run_bench.has_side_effects = true;
     run_bench.addPassthruArgs();
+    // ---- zig build wasm ----
+    // wasm32-freestanding builds of `wasm/exports.zig` (a C ABI, no generated JS glue), small and
+    // fast: zig-out/wasm/lipilekhika-{small,fast}.wasm. (With SIMD (`simd128`) it was 1% faster
+    // and 16 KB bigger: not used.)
+    const wasm_step = b.step("wasm", "WebAssembly builds (zig-out/wasm/lipilekhika-small.wasm and -fast.wasm)");
+    const wasm_target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding });
+    for ([_]struct { []const u8, std.builtin.Optimize }{ .{ "small", .ReleaseSmall }, .{ "fast", .ReleaseFast } }) |v| {
+        const wasm_lib = b.createModule(.{
+            .root_source_file = b.path("src/root.zig"),
+            .target = wasm_target,
+            .optimize = v[1],
+        });
+        wasm_lib.addAnonymousImport("lipi_data.json", .{ .root_source_file = b.path("data/lipi_data.json") });
+        const wasm = b.addExecutable(.{
+            .name = b.fmt("lipilekhika-{s}", .{v[0]}),
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("wasm/exports.zig"),
+                .target = wasm_target,
+                .optimize = v[1],
+                .strip = true,
+                .imports = &.{.{ .name = "lipilekhika", .module = wasm_lib }},
+            }),
+        });
+        wasm.entry = .disabled;
+        wasm.rdynamic = true;
+        wasm_step.dependOn(&b.addInstallArtifact(wasm, .{ .dest_dir = .{ .override = .{ .custom = "wasm" } } }).step);
+    }
+
     const bench_step = b.step("bench", "Statistical benchmark suite over test_data (args after --: --filter, --save, --baseline, --samples)");
     bench_step.dependOn(&run_bench.step);
 }

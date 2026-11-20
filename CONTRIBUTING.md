@@ -173,12 +173,15 @@ zig build test -Doptimize=ReleaseSafe      # the same, optimized with the safety
 zig build test-unit -Doptimize=ReleaseSafe --fuzz=300K   # fuzz (300K inputs; without a limit until stopped)
 zig build bench                            # statistical benchmark suite (see Benchmarks below)
 zig build gen-data                         # the generated files from data/ (make-script-data runs it)
+zig build wasm                             # WebAssembly: zig-out/wasm/lipilekhika-{small,fast}.wasm
+node bench/wasm_compare.mjs                # Zig vs Rust WebAssembly: size, startup, speed (or bun)
 zig fmt build.zig src datagen tests bench  # format
 ```
 
 - Zig's std has no YAML parser: the tests and the benchmarks read the test data with their own small one, [`tests/yaml.zig`](packages/zig/tests/yaml.zig) (not part of the library). It reads the part of YAML the test data uses and fails with the file and line on anything else (flow collections, anchors, folded blocks, ...), so keep new test data to that part. The test_data tests always run (no cached result), as Zig does not see changes in those files.
 - Every test uses `std.testing.allocator`, which fails a test that leaks or frees twice, and the allocation tests (`checkAllAllocationFailures`) make each allocation fail in turn to check that nothing leaks on an error.
 - Fuzzing needs `-Doptimize=ReleaseSafe` (or ReleaseFast): a Debug build on x86_64 is compiled by Zig's own backend, which does not add the coverage the fuzzer needs (it fails with `corrupted coverage file ... pcs_len was zero`). The fuzz test (`fuzz: any bytes ...` in `src/root.zig`) checks random bytes, script pairs and options: no crash or leak, `error.InvalidUtf8` or valid UTF-8 out. A plain `zig build test` runs it on its seed inputs only.
+- The WebAssembly build is [`wasm/exports.zig`](packages/zig/wasm/exports.zig), a C ABI with a small JS loader ([`wasm/lipi.mjs`](packages/zig/wasm/lipi.mjs)) instead of generated glue. `bench/wasm_compare.mjs` compares it with the Rust one (`./gen_wasm.sh` in `packages/js/wasm` first): the same output on every case, then size, startup, speed and memory.
 - `src/generated/alphabetic.zig` (the Unicode `Alphabetic` property, which Zig's std does not have) is written by `bun scripts/gen_alphabetic.ts`.
 
 ## Kotlin package (`packages/kotlin`)
