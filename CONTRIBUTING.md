@@ -163,7 +163,7 @@ go test -run '^$' -bench . -benchmem       # statistical benchmark suite
 
 ## Zig package (`packages/zig`)
 
-Requires [**Zig**](https://ziglang.org) 0.17.1 (the `minimum_zig_version` of [`build.zig.zon`](packages/zig/build.zig.zon); Zig changes between versions, so use that one) and Bun. Run `bun run make-script-data` (the package embeds `data/lipi_data.json`, which it writes) and `bun run gen:test-data` from the repo root first.
+Requires [**Zig**](https://ziglang.org) 0.17.1 (the `minimum_zig_version` of [`build.zig.zon`](packages/zig/build.zig.zon); Zig changes between versions, so use that one). Run `bun run make-script-data` (the package embeds `data/lipi_data.json`, which it writes) and `bun run gen:test-data` from the repo root first; the Zig build itself does not run Bun.
 
 From `packages/zig`:
 
@@ -176,7 +176,7 @@ zig build gen-data                         # the generated files from data/ (mak
 zig fmt build.zig src datagen tests bench  # format
 ```
 
-- The tests read the YAML test data converted to JSON by Bun ([`scripts/yaml_to_json.ts`](packages/zig/scripts/yaml_to_json.ts), run by `zig build test`): Zig's std has no YAML parser.
+- Zig's std has no YAML parser: the tests and the benchmarks read the test data with their own small one, [`tests/yaml.zig`](packages/zig/tests/yaml.zig) (not part of the library). It reads the part of YAML the test data uses and fails with the file and line on anything else (flow collections, anchors, folded blocks, ...), so keep new test data to that part. The test_data tests always run (no cached result), as Zig does not see changes in those files.
 - Every test uses `std.testing.allocator`, which fails a test that leaks or frees twice, and the allocation tests (`checkAllAllocationFailures`) make each allocation fail in turn to check that nothing leaks on an error.
 - Fuzzing needs `-Doptimize=ReleaseSafe` (or ReleaseFast): a Debug build on x86_64 is compiled by Zig's own backend, which does not add the coverage the fuzzer needs (it fails with `corrupted coverage file ... pcs_len was zero`). The fuzz test (`fuzz: any bytes ...` in `src/root.zig`) checks random bytes, script pairs and options: no crash or leak, `error.InvalidUtf8` or valid UTF-8 out. A plain `zig build test` runs it on its seed inputs only.
 - `src/generated/alphabetic.zig` (the Unicode `Alphabetic` property, which Zig's std does not have) is written by `bun scripts/gen_alphabetic.ts`.

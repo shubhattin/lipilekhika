@@ -1,44 +1,26 @@
-//! The `test_data/` cases (converted to JSON by `scripts/yaml_to_json.ts`, see `build.zig`).
+//! The `test_data/` cases (read with the YAML reader of `yaml.zig`, see `cases.zig`).
 //!
 //! Like the Rust tests: every transliteration case forward (and back for `reversible` ones), with
 //! the same skips. Every failure is listed (up to a limit) before the test fails.
 
 const std = @import("std");
 const lipi = @import("lipilekhika");
+const cases = @import("test_cases");
 const build_options = @import("build_options");
 
 const testing = std.testing;
 const gpa = testing.allocator;
 
-const Options = std.json.ArrayHashMap(bool);
-
-pub const TransliterationCase = struct {
-    index: []const u8,
-    from: []const u8,
-    to: []const u8,
-    input: []const u8,
-    output: []const u8,
-    options: ?Options = null,
-    reversible: ?bool = null,
-    todo: ?bool = null,
-};
-
-pub fn Suite(comptime Case: type) type {
-    return struct { file: []const u8, cases: []const Case };
+/// The suites of `test_data/<sub_dir>` (not its folder `skip_dir`).
+fn load(comptime Case: type, arena: std.mem.Allocator, sub_dir: []const u8, skip_dir: ?[]const u8) ![]const cases.Suite(Case) {
+    const dir = try std.fs.path.join(arena, &.{ build_options.test_data, sub_dir });
+    return cases.loadSuites(Case, testing.io, arena, dir, skip_dir);
 }
 
-/// Reads `<test data json dir>/<name>` into `arena`.
-pub fn readSuites(comptime Case: type, arena: std.mem.Allocator, name: []const u8) ![]const Suite(Case) {
-    var dir = try std.Io.Dir.cwd().openDir(testing.io, build_options.test_data_json, .{});
-    defer dir.close(testing.io);
-    const text = try dir.readFileAlloc(testing.io, name, arena, .limited(256 * 1024 * 1024));
-    return std.json.parseFromSliceLeaky([]const Suite(Case), arena, text, .{});
-}
-
-pub fn customOptions(options: ?Options) !?lipi.CustomOptions {
+pub fn customOptions(options: ?cases.yaml.Map(bool)) !?lipi.CustomOptions {
     const map = options orelse return null;
     var out: lipi.CustomOptions = .{};
-    for (map.map.keys(), map.map.values()) |k, v| try out.setByKey(k, v);
+    for (map.keys, map.values) |k, v| try out.setByKey(k, v);
     return out;
 }
 
@@ -61,7 +43,7 @@ const max_failures_shown = 40;
 test "transliteration test data" {
     var arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     defer arena_state.deinit();
-    const suites = try readSuites(TransliterationCase, arena_state.allocator(), "transliteration.json");
+    const suites = try load(cases.TransliterationCase, arena_state.allocator(), "transliteration", null);
 
     var t: lipi.Transliterator = .init(gpa);
     defer t.deinit();
@@ -130,7 +112,7 @@ const max_typing_failures_shown = 20;
 test "typing emulation of the Normal transliteration cases" {
     var arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     defer arena_state.deinit();
-    const suites = try readSuites(TransliterationCase, arena_state.allocator(), "transliteration.json");
+    const suites = try load(cases.TransliterationCase, arena_state.allocator(), "transliteration", null);
 
     var total: usize = 0;
     var skipped: usize = 0;
@@ -160,24 +142,10 @@ test "typing emulation of the Normal transliteration cases" {
     try testing.expectEqual(0, failures);
 }
 
-const TypingCase = struct {
-    index: []const u8,
-    text: []const u8,
-    output: []const u8,
-    script: []const u8,
-    preserve_check: bool = false,
-    todo: bool = false,
-    options: ?struct {
-        useNativeNumerals: ?bool = null,
-        includeInherentVowel: ?bool = null,
-        autoContextTClearTimeMs: ?u64 = null,
-    } = null,
-};
-
 test "typing test data" {
     var arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     defer arena_state.deinit();
-    const suites = try readSuites(TypingCase, arena_state.allocator(), "typing.json");
+    const suites = try load(cases.TypingCase, arena_state.allocator(), "typing", "context");
 
     var total: usize = 0;
     var failures: usize = 0;
@@ -214,12 +182,10 @@ test "typing test data" {
     try testing.expectEqual(0, failures);
 }
 
-const ContextCase = struct { index: []const u8, text: []const u8, context: usize };
-
 test "typing context length test data" {
     var arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     defer arena_state.deinit();
-    const suites = try readSuites(ContextCase, arena_state.allocator(), "typing_context.json");
+    const suites = try load(cases.ContextCase, arena_state.allocator(), "typing/context", null);
 
     var total: usize = 0;
     for (suites) |suite| {

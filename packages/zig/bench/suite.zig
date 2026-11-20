@@ -1,5 +1,6 @@
 //! The statistical benchmark suite (`zig build bench`), with the workloads of the Rust criterion
-//! bench (`packages/rust/src/benches/benchmark.rs`) over the `test_data/` cases.
+//! bench (`packages/rust/src/benches/benchmark.rs`) over the `test_data/` cases (read with the YAML
+//! reader of `tests/yaml.zig`, outside the timed runs).
 //!
 //!   zig build bench                          # run, compare with the previous run
 //!   zig build bench -- --save main           # also save the results as `main`
@@ -13,6 +14,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const lipi = @import("lipilekhika");
 const build_options = @import("build_options");
+const test_cases = @import("test_cases");
 const harness = @import("harness.zig");
 
 const n_threads = 10;
@@ -93,40 +95,10 @@ fn typingOthersToNormal(gpa: Allocator, cases: []const TypingCase) !void {
 
 // ---- test data ----
 
-const JsonTransliterationCase = struct {
-    index: []const u8,
-    from: []const u8,
-    to: []const u8,
-    input: []const u8,
-    output: []const u8,
-    options: ?std.json.ArrayHashMap(bool) = null,
-    reversible: ?bool = null,
-    todo: ?bool = null,
-};
-
-const JsonTypingCase = struct {
-    index: []const u8,
-    text: []const u8,
-    output: []const u8,
-    script: []const u8,
-    preserve_check: bool = false,
-    todo: bool = false,
-    options: ?struct {
-        useNativeNumerals: ?bool = null,
-        includeInherentVowel: ?bool = null,
-        autoContextTClearTimeMs: ?u64 = null,
-    } = null,
-};
-
-fn Suite(comptime C: type) type {
-    return struct { file: []const u8, cases: []const C };
-}
-
-fn readSuites(comptime C: type, io: Io, arena: Allocator, name: []const u8) ![]const Suite(C) {
-    var dir = try Io.Dir.cwd().openDir(io, build_options.test_data_json, .{});
-    defer dir.close(io);
-    const text = try dir.readFileAlloc(io, name, arena, .limited(256 * 1024 * 1024));
-    return std.json.parseFromSliceLeaky([]const Suite(C), arena, text, .{});
+/// The suites of `test_data/<sub_dir>` (not its folder `skip_dir`).
+fn load(comptime C: type, io: Io, arena: Allocator, sub_dir: []const u8, skip_dir: ?[]const u8) ![]const test_cases.Suite(C) {
+    const dir = try std.fs.path.join(arena, &.{ build_options.test_data, sub_dir });
+    return test_cases.loadSuites(C, io, arena, dir, skip_dir);
 }
 
 fn script(name: []const u8) !lipi.Script {
@@ -165,20 +137,20 @@ pub fn main(init: std.process.Init) !void {
 
     // the cases, parsed once (outside the timed runs)
     var cases: std.ArrayList(Case) = .empty;
-    for (try readSuites(JsonTransliterationCase, io, arena, "transliteration.json")) |suite| {
+    for (try load(test_cases.TransliterationCase, io, arena, "transliteration", null)) |suite| {
         for (suite.cases) |c| {
             if (c.todo orelse false) continue;
             var options: ?lipi.CustomOptions = null;
             if (c.options) |m| {
                 var o: lipi.CustomOptions = .{};
-                for (m.map.keys(), m.map.values()) |k, v| try o.setByKey(k, v);
+                for (m.keys, m.values) |k, v| try o.setByKey(k, v);
                 options = o;
             }
             try cases.append(arena, .{ .input = c.input, .from_name = c.from, .from = try script(c.from), .to = try script(c.to), .options = options });
         }
     }
     var typing_cases: std.ArrayList(TypingCase) = .empty;
-    for (try readSuites(JsonTypingCase, io, arena, "typing.json")) |suite| {
+    for (try load(test_cases.TypingCase, io, arena, "typing", "context")) |suite| {
         for (suite.cases) |c| {
             if (c.todo) continue;
             var opts: lipi.TypingContextOptions = .{};

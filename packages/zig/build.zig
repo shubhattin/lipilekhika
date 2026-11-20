@@ -38,11 +38,11 @@ pub fn build(b: *std.Build) void {
     const unit_step = b.step("test-unit", "Run the unit tests only (with --fuzz: fuzz them)");
     unit_step.dependOn(&run_unit_tests.step);
 
-    // The test data (`test_data/`, `bun run gen:test-data` from the repo root) is YAML, which
-    // Zig's std can not read: Bun converts it to JSON first.
-    const test_data_json = testDataJson(b);
+    // The test data (`test_data/`, `bun run gen:test-data` from the repo root) is YAML: the tests
+    // read it with their own YAML reader (`tests/yaml.zig`, not part of the library) when they
+    // run. Zig does not see a change in those files, so these tests always run (no cached result).
     const test_options = b.addOptions();
-    test_options.addOptionPathDirectory("test_data_json", test_data_json);
+    test_options.addOptionPathUntracked("test_data", b.path("../../test_data"));
     const data_tests = b.addTest(.{
         .name = "test_data",
         .root_module = b.createModule(.{
@@ -51,11 +51,17 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "lipilekhika", .module = mod },
+                .{ .name = "test_cases", .module = testCases(b, target, optimize) },
                 .{ .name = "build_options", .module = test_options.createModule() },
             },
         }),
     });
-    test_step.dependOn(&b.addRunArtifact(data_tests).step);
+    const run_data_tests = b.addRunArtifact(data_tests);
+    run_data_tests.has_side_effects = true;
+    test_step.dependOn(&run_data_tests.step);
+    // the tests of the YAML reader itself
+    const yaml_tests = b.addTest(.{ .name = "yaml", .root_module = testCases(b, target, optimize) });
+    test_step.dependOn(&b.addRunArtifact(yaml_tests).step);
 
     // ---- zig build bench ----
     // Always optimized (ReleaseFast), whatever `-Doptimize` is.
@@ -73,6 +79,7 @@ pub fn build(b: *std.Build) void {
             .optimize = .ReleaseFast,
             .imports = &.{
                 .{ .name = "lipilekhika", .module = bench_mod },
+                .{ .name = "test_cases", .module = testCases(b, target, .ReleaseFast) },
                 .{ .name = "build_options", .module = test_options.createModule() },
             },
         }),
@@ -85,12 +92,11 @@ pub fn build(b: *std.Build) void {
     bench_step.dependOn(&run_bench.step);
 }
 
-/// `bun scripts/yaml_to_json.ts ../../test_data <dir>`: the test data as JSON.
-fn testDataJson(b: *std.Build) std.Build.LazyPath {
-    const run = b.addSystemCommand(&.{ "bun", "scripts/yaml_to_json.ts" });
-    run.setCwd(b.path("."));
-    run.addDirectoryArg(b.path("../../test_data"));
-    // the YAML files are not tracked as inputs: convert them on every run (it takes ~0.1 s)
-    run.has_side_effects = true;
-    return run.addOutputDirectoryArg("test_data_json");
+/// The test data loader and YAML reader of the tests and benchmarks (`tests/cases.zig`).
+fn testCases(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.Optimize) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("tests/cases.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
 }
