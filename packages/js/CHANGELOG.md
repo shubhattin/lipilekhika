@@ -5,6 +5,8 @@
 <!-- TODO before release: document `getScriptInputTexts(script)` in the README and on the docs site (Realtime Typing page) -->
 
 - New `getScriptInputTexts(script)`: every text a script reads, with the other spellings of its letters (ITRANS `R^i` for `RRi`)
+- Fix: the native binaries of `lipilekhika/node` are found by file tracers again (`@vercel/nft`: Vercel, SvelteKit's `adapter-vercel`, Next.js), for `import` and, for the first time, `require`. Since 1.0.14 the path of `dist/native` was computed on first use, which they can not evaluate, so deployments had no binary and `transliterate_node` threw `Missing native Lipilekhika binary`. Each build now has it as a plain expression (ESM `new URL('../native/', import.meta.url)`, CommonJS `path.join(__dirname, '..', 'native')`); importing either build still never throws
+- New opt-in JS fallback for `transliterate_node` (`lipilekhika/node`): `setNativeFallback('js')` or `LIPILEKHIKA_NATIVE_FALLBACK=js` uses the pure JS engine (slower, one `console.warn`) when the native binary can not be loaded, the default still throws. New `isNativeAvailable()`. README: a section on bundlers and serverless
 
 ## js-lib@1.1.0
 

@@ -56,6 +56,20 @@ function moduleUrl(): string {
   if (typeof __filename === 'string') return pathToFileURL(__filename).href;
   throw new Error('Lipilekhika native binding: can not tell where the module is loaded from.');
 }
+
+/**
+ * `dist/native`, where the package ships the binaries. The build (`nativeDirPlugin` in
+ * `vite.config.ts`) writes it per output format as a plain top-level expression that file tracers
+ * (`@vercel/nft`, used by Vercel, Next.js, SvelteKit's adapter-vercel) can evaluate, so that they
+ * copy the binaries into a deployment:
+ * - ESM: `new URL('../native/', import.meta.url)` (a URL, made a path on first use)
+ * - CommonJS: `require('node:path').join(__dirname, '..', 'native')`
+ *
+ * Both never throw as the module is loaded. Run from source (tests) it is `null`, the directories
+ * are then found from {@link moduleUrl}.
+ */
+const PACKAGED_NATIVE_DIR: string | URL | null = null;
+
 const OVERRIDE_ENV_VARS = [
   'LIPILEKHIKA_NATIVE_LIBRARY_PATH',
   'NAPI_RS_NATIVE_LIBRARY_PATH'
@@ -154,7 +168,9 @@ export function loadNativeBinding(): NativeModule {
   if (!existsSync(nativeBinaryPath)) {
     throw new Error(
       `Missing native Lipilekhika binary at ${nativeBinaryPath}. ` +
-        'The package may be incomplete, or a bundler may have omitted the native asset files.'
+        'The package may be incomplete, or a bundler may have omitted the native asset files ' +
+        '(see "Bundlers and serverless" in the README: LIPILEKHIKA_NATIVE_LIBRARY_PATH, or the ' +
+        "opt-in JS fallback, setNativeFallback('js'))."
     );
   }
 
@@ -224,5 +240,12 @@ function getSupportedTargetList() {
 
 function getNativeDirCandidates() {
   const currentDir = path.dirname(fileURLToPath(moduleUrl()));
-  return [path.join(currentDir, '..', 'native'), path.join(currentDir, '..', 'binding', 'pkg')];
+  const packagedDir =
+    PACKAGED_NATIVE_DIR === null
+      ? path.join(currentDir, '..', 'native')
+      : typeof PACKAGED_NATIVE_DIR === 'string'
+        ? PACKAGED_NATIVE_DIR
+        : fileURLToPath(PACKAGED_NATIVE_DIR);
+  // `binding/pkg`: the binding built in the repo (`./get_bindings.sh`), for tests run from source
+  return [packagedDir, path.join(currentDir, '..', 'binding', 'pkg')];
 }

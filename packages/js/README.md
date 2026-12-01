@@ -157,6 +157,33 @@ Available via `lipilekhika/node`.
 
 </details>
 
+<details>
+<summary><strong><code>isNativeAvailable()</code></strong> / <strong><code>setNativeFallback(fallback)</code></strong> — Check the native module, opt-in JS fallback</summary>
+
+Available via `lipilekhika/node`.
+
+- `isNativeAvailable(): Promise<boolean>` — whether the native binary can be loaded (never throws)
+- `setNativeFallback('js' | 'none')` — with `'js'`, `transliterate_node` and `preloadNode` use the pure JS engine (same output as `transliterate`, slower) when the native binary can not be loaded, with a one-time `console.warn`. The default is `'none'`: they throw, so a missing binary is never a silent slowdown. The env var `LIPILEKHIKA_NATIVE_FALLBACK=js` does the same (`setNativeFallback` takes precedence). The N-API `createTypingContext` has no fallback (use the one from `lipilekhika/typing`)
+
+```typescript
+import { setNativeFallback, transliterate_node } from 'lipilekhika/node';
+
+setNativeFallback('js');
+await transliterate_node('namaskAra', 'Normal', 'Telugu');
+```
+
+</details>
+
+### Bundlers and serverless (`lipilekhika/node`)
+
+The native binaries are in the package at `dist/native/index.<platform>.node` (eg. `index.linux-x64-gnu.node`), next to `dist/esm` and `dist/cjs`, and are loaded at runtime. A deployment needs the binary of the platform it runs on.
+
+- **File tracers** — Vercel (`@vercel/nft`), SvelteKit's `adapter-vercel` and Next.js (`output: 'standalone'`, Vercel) find the binaries from the package's code and copy them into the deployment, for `import` and `require` alike. 1.0.14 – 1.1.0 were not traced (the deployment threw `Missing native Lipilekhika binary`), update to a newer version.
+- **Next.js** — if a binary is still missing, keep the package out of the server bundle with [`serverExternalPackages: ['lipilekhika']`](https://nextjs.org/docs/app/api-reference/config/next-config-js/serverExternalPackages) and/or add the files with [`outputFileTracingIncludes`](https://nextjs.org/docs/app/api-reference/config/next-config-js/output), eg. `{ '/**': ['./node_modules/lipilekhika/dist/native/**'] }`.
+- **Other bundlers** (esbuild, Rollup, webpack bundling the package into one file) — mark `lipilekhika` as external, or copy `dist/native` next to the bundle and point `LIPILEKHIKA_NATIVE_LIBRARY_PATH` to the binary.
+- **`LIPILEKHIKA_NATIVE_LIBRARY_PATH`** (or `NAPI_RS_NATIVE_LIBRARY_PATH`) — the full path of the `.node` file to load, in place of the one in the package.
+- **Fallback** — `setNativeFallback('js')` / `LIPILEKHIKA_NATIVE_FALLBACK=js` keeps `transliterate_node` working (slower) where the binary is missing; `isNativeAvailable()` tells whether it is there. Where native code can not run at all (Edge, Cloudflare Workers), use `transliterate_wasm` from `lipilekhika/wasm`.
+
 ### Constants & Types
 
 ```typescript

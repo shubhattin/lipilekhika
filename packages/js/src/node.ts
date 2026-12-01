@@ -1,4 +1,4 @@
-import { getNormalizedScriptName, type ScriptLangType } from './index_main';
+import { getNormalizedScriptName, transliterate, type ScriptLangType } from './index_main';
 import { loadNativeBinding, type NativeModule } from './native_binding';
 import type { CustomOptionType } from './transliteration/transliterate';
 import { validate_trans_options } from './utils/validate_trans_options';
@@ -17,8 +17,82 @@ const loadNativeModule = () => {
   return nativeModulePromise;
 };
 
+/**
+ * What `transliterate_node` does when the native binding can not be loaded (eg. a deployment
+ * without the binary, an unsupported platform):
+ * - `'none'` (default): it throws
+ * - `'js'`: it uses the pure JS engine (`transliterate` from `lipilekhika`, same output, slower),
+ *   with a one-time `console.warn`
+ */
+export type NativeFallback = 'none' | 'js';
+
+/** The env var that sets the fallback (`LIPILEKHIKA_NATIVE_FALLBACK=js`), see {@link setNativeFallback} */
+const FALLBACK_ENV_VAR = 'LIPILEKHIKA_NATIVE_FALLBACK';
+let nativeFallback: NativeFallback | null = null;
+let fallbackWarned = false;
+
+/**
+ * Sets what `transliterate_node` (and `preloadNode`) do when the native binding can not be loaded.
+ * Off by default (`'none'`: they throw), so that a missing binary fails loudly instead of being a
+ * silent slowdown. Overrides the `LIPILEKHIKA_NATIVE_FALLBACK` env var (`js` / `none`).
+ *
+ * The N-API `createTypingContext` has no fallback: use the one from `lipilekhika/typing`.
+ *
+ * @param fallback - `'js'` to fall back to the pure JS engine, `'none'` to throw
+ * @throws TypeError if the value is not `'js'` or `'none'`
+ */
+export function setNativeFallback(fallback: NativeFallback) {
+  if (fallback !== 'js' && fallback !== 'none') {
+    throw new TypeError(`Invalid native fallback: ${String(fallback)}, expected 'js' or 'none'`);
+  }
+  nativeFallback = fallback;
+}
+
+function getNativeFallback(): NativeFallback {
+  if (nativeFallback !== null) return nativeFallback;
+  const fromEnv = typeof process !== 'undefined' ? process.env?.[FALLBACK_ENV_VAR] : undefined;
+  return fromEnv?.trim().toLowerCase() === 'js' ? 'js' : 'none';
+}
+
+/**
+ * The native module, or `null` when it can not be loaded and the JS fallback is on (warned once).
+ * @throws the load error when the fallback is off
+ */
+async function loadNativeOrFallback(): Promise<NativeModule | null> {
+  try {
+    return await loadNativeModule();
+  } catch (error) {
+    if (getNativeFallback() !== 'js') throw error;
+    if (!fallbackWarned) {
+      fallbackWarned = true;
+      console.warn(
+        'lipilekhika: the native binding could not be loaded, transliterate_node uses the pure JS ' +
+          `engine (slower). ${error instanceof Error ? error.message : String(error)}`
+      );
+    }
+    return null;
+  }
+}
+
+/**
+ * Loads the native binding. With the JS fallback on ({@link setNativeFallback}) it does not throw
+ * when the binding can not be loaded.
+ */
 export async function preloadNode() {
-  await loadNativeModule();
+  await loadNativeOrFallback();
+}
+
+/**
+ * Whether the native binding can be loaded (loads it). Never throws, and does not warn: eg. to
+ * check a deployment, or to choose the engine yourself.
+ */
+export async function isNativeAvailable(): Promise<boolean> {
+  try {
+    await loadNativeModule();
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -111,6 +185,9 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
 /**
  * Node.js native(Rust + N-API) based transliteration.
  *
+ * Throws when the native binding can not be loaded, unless the JS fallback is on
+ * ({@link setNativeFallback} / `LIPILEKHIKA_NATIVE_FALLBACK=js`).
+ *
  * Transliterates `text` from `from` to `to`.
  * @param text - `string | string[]` — text to transliterate (same options for all items in an array)
  * @param from - The script/language to transliterate from
@@ -139,7 +216,10 @@ export async function transliterate_node<T extends TransliterateInput>(
     return (typeof text === 'string' ? text : [...text]) as TransliterateOutput<T>;
   }
 
-  const nativeMod = await loadNativeModule();
+  const nativeMod = await loadNativeOrFallback();
+  if (!nativeMod) {
+    return transliterate(text, normalized_from, normalized_to, trans_options);
+  }
 
   if (typeof text === 'string') {
     return (await nativeMod.transliterate(

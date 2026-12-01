@@ -32,7 +32,7 @@ export default defineConfig({
     MacroPlugin(),
     ...(IS_UMD_BUILD_MODE
       ? [copyAndMinifyJsonPlugin()]
-      : [copyNativeBinariesPlugin(), wasmModuleImportsPlugin()])
+      : [copyNativeBinariesPlugin(), nativeDirPlugin(), wasmModuleImportsPlugin()])
   ],
   build: {
     lib: {
@@ -110,6 +110,63 @@ function copyNativeBinariesPlugin(): Plugin {
       fs.mkdirSync(destDir, { recursive: true });
       for (const nativeBinaryFile of nativeBinaryFiles) {
         fs.copyFileSync(path.join(srcDir, nativeBinaryFile), path.join(destDir, nativeBinaryFile));
+      }
+    }
+  };
+}
+
+/**
+ * Writes `PACKAGED_NATIVE_DIR` of `src/native_binding.ts` (`dist/native`) as a plain expression per
+ * output format, which file tracers (`@vercel/nft`: Vercel, Next.js, SvelteKit's adapter-vercel)
+ * evaluate to copy the native binaries into a deployment. A path computed on first use (from
+ * `import.meta.url` or `__filename`, as the module is shared by both builds) or behind a condition is
+ * not evaluated by them, the deployment then has no binary. `scripts/package_check.mjs` checks it
+ * with `@vercel/nft`.
+ * - ESM: `new URL('../native/', import.meta.url)`
+ * - CommonJS: `require('node:path').join(__dirname, '..', 'native')` (no `import.meta` there)
+ *
+ * Every entry is in `dist/esm` or `dist/cjs`, one level below `dist/native`.
+ */
+function nativeDirPlugin(): Plugin {
+  const NATIVE_BINDING_PATH = normalizePath(path.resolve(__dirname, 'src/native_binding.ts'));
+  const SOURCE = 'const PACKAGED_NATIVE_DIR: string | URL | null = null;';
+  // an undeclared global: kept as it is by the bundler and the minifier until the chunk is written
+  const PLACEHOLDER = '__LIPILEKHIKA_PACKAGED_NATIVE_DIR__';
+  const EXPRESSIONS: Record<string, string> = {
+    es: "new URL('../native/', import.meta.url)",
+    cjs: "require('node:path').join(__dirname, '..', 'native')"
+  };
+  let transformed = false;
+  const written = new Set<string>();
+  return {
+    name: 'lipilekhika-native-dir',
+    enforce: 'pre',
+    apply: 'build',
+    transform(code, rawId) {
+      if (normalizePath(path.resolve(rawId.split('?')[0])) !== NATIVE_BINDING_PATH) return null;
+      if (!code.includes(SOURCE)) this.error(`\`${SOURCE}\` not found in ${rawId}`);
+      transformed = true;
+      return code.replace(
+        SOURCE,
+        `const PACKAGED_NATIVE_DIR: string | URL | null = ${PLACEHOLDER};`
+      );
+    },
+    buildEnd(error) {
+      if (!error && !transformed)
+        this.error(`native dir: ${NATIVE_BINDING_PATH} was not rewritten`);
+    },
+    renderChunk(code, _chunk, outputOptions) {
+      if (!code.includes(PLACEHOLDER)) return null;
+      const expression = EXPRESSIONS[outputOptions.format];
+      if (!expression)
+        this.error(`native dir: no expression for the ${outputOptions.format} format`);
+      written.add(outputOptions.format);
+      return code.replaceAll(PLACEHOLDER, expression);
+    },
+    generateBundle(outputOptions) {
+      // a rewrite that silently did not apply would ship a package whose binaries are not traced
+      if (!written.has(outputOptions.format)) {
+        this.error(`native dir: not written in the ${outputOptions.format} build`);
       }
     }
   };

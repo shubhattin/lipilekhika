@@ -6,18 +6,34 @@
 //   N-API (native binary of this platform) transliteration and typing agree with the expected text
 // - type-checks a consumer of every entry with TypeScript, as an ES module and as CommonJS
 //   (`moduleResolution` `nodenext`) and for a bundler (`moduleResolution` `bundler`)
+// - traces `lipilekhika/node` (`import` and `require`) with `@vercel/nft`, the file tracer of
+//   Vercel, Next.js and SvelteKit's adapter-vercel: the native binary of this platform and every
+//   other one in the package (all of them in a release build) must be in the traced files, or a
+//   deployment made by those tools has no binary
 //
 //   bun run build && bun run test:package
 //   node scripts/package_check.mjs --tarball lipilekhika-1.1.0.tgz   (a tarball packed before)
 //   node scripts/package_check.mjs --runtimes node                     (only Node)
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const PACKAGE_ROOT = fileURLToPath(new URL('..', import.meta.url));
 const TYPESCRIPT_VERSION = '5.9.3';
+/** installed in the consumer (the release checks run without the repo's dependencies) */
+const NFT_VERSION = JSON.parse(readFileSync(path.join(PACKAGE_ROOT, 'package.json'), 'utf8'))
+  .devDependencies['@vercel/nft'];
 const IS_WINDOWS = process.platform === 'win32';
 
 const arg = (name) => {
@@ -110,6 +126,66 @@ export async function use(source: WasmSource) {
   return [a, b, c, d, options, diff, native];
 }
 `;
+/** Consumers of `lipilekhika/node` traced with `@vercel/nft`, as a server bundle has them */
+const TRACE_ENTRIES = {
+  'import (static)': [
+    'trace_static.mjs',
+    `import { transliterate_node } from 'lipilekhika/node';\nexport const t = transliterate_node;\n`
+  ],
+  'import()': ['trace_dynamic.mjs', `export const load = () => import('lipilekhika/node');\n`],
+  require: [
+    'trace_require.cjs',
+    `module.exports = require('lipilekhika/node').transliterate_node;\n`
+  ]
+};
+
+/** The binary that `lipilekhika/node` loads on this platform (see `src/native_binding.ts`) */
+function hostBinaryName() {
+  const { platform, arch } = process;
+  if (platform === 'linux') {
+    const musl = !process.report?.getReport?.()?.header?.glibcVersionRuntime;
+    return `index.linux-${arch}-${musl ? 'musl' : 'gnu'}.node`;
+  }
+  if (platform === 'win32') return `index.win32-${arch}-msvc.node`;
+  return `index.${platform}-${arch}.node`;
+}
+
+/** @returns the number of failed checks */
+async function traceNativeBinaries(app) {
+  const nativeDir = path.join(app, 'node_modules', 'lipilekhika', 'dist', 'native');
+  const shipped = existsSync(nativeDir)
+    ? readdirSync(nativeDir).filter((file) => file.endsWith('.node'))
+    : [];
+  const host = hostBinaryName();
+  if (!shipped.includes(host)) {
+    console.log(`  FAIL nft: the package has no ${host} (has ${shipped.join(', ') || 'none'})`);
+    return 1;
+  }
+  const nftPath = createRequire(path.join(app, 'package.json')).resolve('@vercel/nft');
+  const { nodeFileTrace } = await import(pathToFileURL(nftPath).href);
+  let failures = 0;
+  for (const [label, [file, code]] of Object.entries(TRACE_ENTRIES)) {
+    writeFileSync(path.join(app, file), code);
+    const { fileList } = await nodeFileTrace([path.join(app, file)], { base: app });
+    const traced = new Set(
+      [...fileList]
+        .filter((f) => f.endsWith('.node'))
+        .map((f) => path.relative(nativeDir, path.join(app, f)))
+    );
+    const missing = shipped.filter((binary) => !traced.has(binary));
+    const summary = `${traced.size} of ${shipped.length} binaries, ${host} ${traced.has(host) ? 'traced' : 'NOT traced'}`;
+    if (missing.length === 0) {
+      console.log(`  ok  nft ${label} lipilekhika/node: ${summary}`);
+    } else {
+      failures++;
+      console.log(
+        `  FAIL nft ${label} lipilekhika/node: ${summary}, not traced: ${missing.join(', ')}`
+      );
+    }
+  }
+  return failures;
+}
+
 const WASM_MODULE_CONSUMER = `import wasmModule from 'lipilekhika/lipilekhika.wasm';
 import { initWasm } from 'lipilekhika/wasm/slim';
 
@@ -154,7 +230,14 @@ try {
   writeFileSync(path.join(app, 'package.json'), '{ "private": true }\n');
   runOrThrow(
     'npm',
-    ['install', '--no-audit', '--no-fund', tarball, `typescript@${TYPESCRIPT_VERSION}`],
+    [
+      'install',
+      '--no-audit',
+      '--no-fund',
+      tarball,
+      `typescript@${TYPESCRIPT_VERSION}`,
+      `@vercel/nft@${NFT_VERSION}`
+    ],
     app
   );
 
@@ -207,6 +290,9 @@ try {
       console.log(`  FAIL types ${label}\n${res.output.replace(/^/gm, '        ')}`);
     }
   }
+
+  // file tracing (Vercel, Next.js, SvelteKit's adapter-vercel): the native binaries are deployed
+  failed += await traceNativeBinaries(app);
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }
