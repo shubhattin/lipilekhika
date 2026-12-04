@@ -56,6 +56,25 @@ function moduleUrl(): string {
   if (typeof __filename === 'string') return pathToFileURL(__filename).href;
   throw new Error('Lipilekhika native binding: can not tell where the module is loaded from.');
 }
+
+/**
+ * `dist/native`, where the package ships the binaries. The build (`nativeDirPlugin` in
+ * `vite.config.ts`) writes it per output format as a plain top-level expression that file tracers
+ * (`@vercel/nft`, used by Vercel, Next.js, SvelteKit's adapter-vercel) can evaluate, so that they
+ * copy the binaries into a deployment:
+ * - ESM: `new URL(/* webpackIgnore: true *\/ /* turbopackIgnore: true *\/ '../native/',
+ *   import.meta.url || 'file:///')`, a URL made a path on first use. The comments keep webpack and
+ *   Turbopack from bundling the directory as an asset (the build failed), the base keeps it from
+ *   throwing where a bundler writes the module as CommonJS (`import.meta` is then `{}`)
+ * - CommonJS: `require('node:path').join(__dirname, '..', 'native')` in a `try` (`null` where a
+ *   bundler wrote the package as an ES module: no `__dirname`)
+ *
+ * Both never throw as the module is loaded. No condition around them: nft does not evaluate one.
+ * Run from source (tests) it is `null`. When the package was bundled, the directory is wrong: the
+ * other candidates (next to this module, {@link moduleUrl}) and the env vars are tried.
+ */
+const PACKAGED_NATIVE_DIR: string | URL | null = null;
+
 const OVERRIDE_ENV_VARS = [
   'LIPILEKHIKA_NATIVE_LIBRARY_PATH',
   'NAPI_RS_NATIVE_LIBRARY_PATH'
@@ -143,6 +162,41 @@ function isMusl(): boolean {
 
 // --- End musl detection ---
 
+/** Where the docs explain how to deploy the native binary (bundlers, serverless) */
+export const NATIVE_DEPLOY_DOCS_URL =
+  'https://lipilekhika.in/getting-started/javascript/#bundlers-and-serverless';
+
+/**
+ * An env var, `undefined` where there is no `process.env` (browsers, edge runtimes) or reading it
+ * is not allowed (Deno without `--allow-env` throws)
+ */
+export function readEnv(name: string): string | undefined {
+  try {
+    return typeof process !== 'undefined' ? process.env?.[name] || undefined : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Why the native binding could not be loaded, short, for the one-time fallback warning */
+export type NativeLoadFailure = {
+  reason: 'missing' | 'load-failed' | 'unsupported-platform' | 'unsupported-runtime';
+  /** The binary looked for: `lipilekhika/dist/native/<file>`, or `<ENV_VAR>=<path>` */
+  binary: string | null;
+};
+
+/** An error of {@link loadNativeBinding}, with the {@link NativeLoadFailure} details */
+function loadError(message: string, failure: NativeLoadFailure, cause?: unknown) {
+  const error = new Error(message, cause === undefined ? undefined : { cause });
+  return Object.assign(error, { nativeLoadFailure: failure });
+}
+
+/** The {@link NativeLoadFailure} of an error thrown by {@link loadNativeBinding}, if it is one */
+export function getNativeLoadFailure(error: unknown): NativeLoadFailure | null {
+  const failure = (error as { nativeLoadFailure?: NativeLoadFailure } | null)?.nativeLoadFailure;
+  return failure ?? null;
+}
+
 let nativeBinding: NativeModule | null = null;
 
 export function loadNativeBinding(): NativeModule {
@@ -150,41 +204,88 @@ export function loadNativeBinding(): NativeModule {
     return nativeBinding;
   }
 
-  const nativeBinaryPath = resolveNativeBinaryPath();
+  if (typeof process === 'undefined' || typeof process.platform !== 'string') {
+    throw loadError(
+      'The native Lipilekhika binary needs Node.js, Bun or Deno (no `process` here). ' +
+        "Use transliterate_wasm from 'lipilekhika/wasm', or opt in to the JS fallback: " +
+        "setNativeFallback('js').",
+      { reason: 'unsupported-runtime', binary: null }
+    );
+  }
+
+  const { path: nativeBinaryPath, display } = resolveNativeBinaryPath();
   if (!existsSync(nativeBinaryPath)) {
-    throw new Error(
+    throw loadError(
       `Missing native Lipilekhika binary at ${nativeBinaryPath}. ` +
-        'The package may be incomplete, or a bundler may have omitted the native asset files.'
+        'The package may be incomplete, or a bundler may have left out the native files. ' +
+        `See ${NATIVE_DEPLOY_DOCS_URL} (LIPILEKHIKA_NATIVE_LIBRARY_PATH, or the opt-in JS ` +
+        "fallback: setNativeFallback('js')).",
+      { reason: 'missing', binary: display }
     );
   }
 
   try {
-    nativeBinding = createRequire(moduleUrl())(nativeBinaryPath) as NativeModule;
+    nativeBinding = requireNativeBinary(nativeBinaryPath);
     return nativeBinding;
   } catch (cause) {
-    throw new Error(`Failed to load native Lipilekhika binary from ${nativeBinaryPath}.`, {
+    throw loadError(
+      `Failed to load native Lipilekhika binary from ${nativeBinaryPath}.`,
+      { reason: 'load-failed', binary: display },
       cause
-    });
+    );
   }
 }
 
-function resolveNativeBinaryPath() {
+/**
+ * Loads the `.node` file with `require`. Where there is no working `createRequire` it loads it as
+ * Node's `require` does (`process.dlopen`): webpack replaces a `createRequire(...)` call that does
+ * not take `import.meta.url` with `undefined`, so the package bundled by webpack could not load
+ * the binary at all.
+ */
+function requireNativeBinary(nativeBinaryPath: string): NativeModule {
+  let requireFromHere: NodeJS.Require | undefined;
+  try {
+    requireFromHere = createRequire(moduleUrl());
+  } catch {
+    // no module path, or no `createRequire` (bundled)
+  }
+  if (typeof requireFromHere === 'function') {
+    return requireFromHere(nativeBinaryPath) as NativeModule;
+  }
+  const nativeModule = { exports: {} };
+  process.dlopen(nativeModule, path.resolve(nativeBinaryPath));
+  return nativeModule.exports as NativeModule;
+}
+
+/**
+ * The binary to load (`path`), and how to name it in a short message (`display`): the package
+ * location `lipilekhika/dist/native/<file>`, or the env var that set it
+ */
+function resolveNativeBinaryPath(): { path: string; display: string } {
   for (const envVarName of OVERRIDE_ENV_VARS) {
-    const overridePath = process.env[envVarName];
+    const overridePath = readEnv(envVarName);
     if (overridePath) {
-      return overridePath;
+      return { path: overridePath, display: `${envVarName}=${overridePath}` };
     }
   }
 
   const nativeBinaryFileName = getNativeBinaryFileName();
-  for (const nativeDir of getNativeDirCandidates()) {
+  const display = `lipilekhika/dist/native/${nativeBinaryFileName}`;
+  const nativeDirs = getNativeDirCandidates();
+  for (const nativeDir of nativeDirs) {
     const nativeBinaryPath = path.join(nativeDir, nativeBinaryFileName);
     if (existsSync(nativeBinaryPath)) {
-      return nativeBinaryPath;
+      return { path: nativeBinaryPath, display };
     }
   }
 
-  return path.join(getNativeDirCandidates()[0], nativeBinaryFileName);
+  return {
+    path:
+      nativeDirs.length > 0
+        ? path.join(nativeDirs[0], nativeBinaryFileName)
+        : `dist/native/${nativeBinaryFileName} (the module path is unknown)`,
+    display
+  };
 }
 
 function getNativeBinaryFileName(): string {
@@ -193,18 +294,20 @@ function getNativeBinaryFileName(): string {
   const platformBinaries = SUPPORTED_BINARY_FILES[platform];
 
   if (!platformBinaries) {
-    throw new Error(
+    throw loadError(
       `Unsupported platform for Lipilekhika native binding: ${process.platform}-${process.arch}. ` +
-        `Supported targets: ${getSupportedTargetList()}.`
+        `Supported targets: ${getSupportedTargetList()}.`,
+      { reason: 'unsupported-platform', binary: `${process.platform}-${process.arch}` }
     );
   }
 
   const archEntry = (platformBinaries as Record<string, string | LinuxBinaryEntry>)[arch];
 
   if (!archEntry) {
-    throw new Error(
+    throw loadError(
       `Unsupported platform for Lipilekhika native binding: ${process.platform}-${process.arch}. ` +
-        `Supported targets: ${getSupportedTargetList()}.`
+        `Supported targets: ${getSupportedTargetList()}.`,
+      { reason: 'unsupported-platform', binary: `${process.platform}-${process.arch}` }
     );
   }
 
@@ -222,7 +325,27 @@ function getSupportedTargetList() {
     .join(', ');
 }
 
-function getNativeDirCandidates() {
-  const currentDir = path.dirname(fileURLToPath(moduleUrl()));
-  return [path.join(currentDir, '..', 'native'), path.join(currentDir, '..', 'binding', 'pkg')];
+/**
+ * The directories that may have the binary, in order. Each is skipped if it can not be worked out
+ * (eg. the package bundled by a consumer: no `import.meta.url`, a `file:///` base on Windows).
+ */
+function getNativeDirCandidates(): string[] {
+  const dirs: string[] = [];
+  const add = (getDir: () => string) => {
+    try {
+      const dir = getDir();
+      if (!dirs.includes(dir)) dirs.push(dir);
+    } catch {
+      // not known here, the other candidates are tried
+    }
+  };
+  const packaged: string | URL | null = PACKAGED_NATIVE_DIR;
+  if (packaged !== null) {
+    add(() => (typeof packaged === 'string' ? packaged : fileURLToPath(packaged)));
+  }
+  const moduleDir = () => path.dirname(fileURLToPath(moduleUrl()));
+  add(() => path.join(moduleDir(), '..', 'native'));
+  // `binding/pkg`: the binding built in the repo (`./get_bindings.sh`), for tests run from source
+  add(() => path.join(moduleDir(), '..', 'binding', 'pkg'));
+  return dirs;
 }

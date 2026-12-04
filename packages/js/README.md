@@ -157,6 +157,19 @@ Available via `lipilekhika/node`.
 
 </details>
 
+<details>
+<summary><strong><code>isNativeAvailable()</code></strong> / <strong><code>setNativeFallback(fallback)</code></strong> — Check the native module, opt-in JS fallback</summary>
+
+<!-- TODO before release: remove this note -->
+
+_Available from the next release (after 1.1.0)._
+
+Available via `lipilekhika/node`. `isNativeAvailable()` tells whether the native binary can be loaded (never throws). `setNativeFallback('js')` (or `LIPILEKHIKA_NATIVE_FALLBACK=js`) makes `transliterate_node` use the pure JS engine when it can not, with one warning; by default it throws. [More →](https://lipilekhika.in/getting-started/javascript/#js-fallback)
+
+</details>
+
+**Deploying `lipilekhika/node`** (Vercel, Next.js, Nitro, Netlify, bundlers, Cloudflare): see [Bundlers and Serverless](https://lipilekhika.in/getting-started/javascript/#bundlers-and-serverless).
+
 ### Constants & Types
 
 ```typescript

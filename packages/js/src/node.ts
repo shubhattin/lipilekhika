@@ -1,9 +1,15 @@
-import { getNormalizedScriptName, type ScriptLangType } from './index_main';
-import { loadNativeBinding, type NativeModule } from './native_binding';
+import { getNormalizedScriptName } from './utils/lang_list/script_normalization';
+import {
+  getNativeLoadFailure,
+  loadNativeBinding,
+  NATIVE_DEPLOY_DOCS_URL,
+  readEnv,
+  type NativeModule
+} from './native_binding';
 import type { CustomOptionType } from './transliteration/transliterate';
 import { validate_trans_options } from './utils/validate_trans_options';
 import { validate_text } from './utils/validate_input';
-import type { TransliterateInput, TransliterateOutput } from './types';
+import type { ScriptLangType, TransliterateInput, TransliterateOutput } from './types';
 import type { TypingContextOptions, TypingDiff } from './typing';
 import { checkBooleanOption, resolveTypingContextOptions } from './utils/typing_options';
 
@@ -17,8 +23,112 @@ const loadNativeModule = () => {
   return nativeModulePromise;
 };
 
+/**
+ * What `transliterate_node` does when the native binding can not be loaded (eg. a deployment
+ * without the binary, an unsupported platform):
+ * - `'none'` (default): it throws
+ * - `'js'`: it uses the pure JS engine (`transliterate` from `lipilekhika`, same output, slower),
+ *   with one `console.warn` per process
+ */
+export type NativeFallback = 'none' | 'js';
+
+/** The env var that sets the fallback (`LIPILEKHIKA_NATIVE_FALLBACK=js`), see {@link setNativeFallback} */
+const FALLBACK_ENV_VAR = 'LIPILEKHIKA_NATIVE_FALLBACK';
+let nativeFallback: NativeFallback | null = null;
+/**
+ * Set once the fallback warning was logged: on `globalThis`, so that it is logged once per process
+ * even where both the ESM and the CommonJS build of the package are loaded
+ */
+const FALLBACK_WARNED = Symbol.for('lipilekhika.nativeFallbackWarned');
+
+/**
+ * Sets what `transliterate_node` (and `preloadNode`) do when the native binding can not be loaded.
+ * Off by default (`'none'`: they throw), so that a missing binary fails loudly instead of being a
+ * silent slowdown. Overrides the `LIPILEKHIKA_NATIVE_FALLBACK` env var (`js` / `none`).
+ *
+ * The N-API `createTypingContext` has no fallback: use the one from `lipilekhika/typing`.
+ *
+ * @param fallback - `'js'` to fall back to the pure JS engine, `'none'` to throw
+ * @throws TypeError if the value is not `'js'` or `'none'`
+ */
+export function setNativeFallback(fallback: NativeFallback) {
+  if (fallback !== 'js' && fallback !== 'none') {
+    throw new TypeError(`Invalid native fallback: ${String(fallback)}, expected 'js' or 'none'`);
+  }
+  nativeFallback = fallback;
+}
+
+function getNativeFallback(): NativeFallback {
+  if (nativeFallback !== null) return nativeFallback;
+  return readEnv(FALLBACK_ENV_VAR)?.trim().toLowerCase() === 'js' ? 'js' : 'none';
+}
+
+/** The one-time warning when the fallback is used: what failed (the binary), and where the fix is */
+function fallbackWarning(error: unknown): string {
+  const failure = getNativeLoadFailure(error);
+  const what =
+    failure?.reason === 'missing'
+      ? `native binary not found: ${failure.binary}`
+      : failure?.reason === 'load-failed'
+        ? `native binary failed to load: ${failure.binary}`
+        : failure?.reason === 'unsupported-platform'
+          ? `no native binary for this platform (${failure.binary})`
+          : failure?.reason === 'unsupported-runtime'
+            ? 'native binaries need Node.js, Bun or Deno'
+            : `native binding failed: ${error instanceof Error ? error.message : String(error)}`;
+  return (
+    `lipilekhika: ${what}\n` +
+    `  transliterate_node uses the slower JS engine (the JS fallback is on). ` +
+    `Fix: ${NATIVE_DEPLOY_DOCS_URL}`
+  );
+}
+
+/** The native binding could not be loaded and the JS fallback was used */
+let fellBack = false;
+/** The pure JS `transliterate` of the fallback, imported on first use */
+let jsTransliterate: typeof import('./index_main').transliterate | null = null;
+
+/**
+ * The native module, or `null` when it can not be loaded and the JS fallback is on (warned once).
+ * @throws the load error when the fallback is off
+ */
+async function loadNativeOrFallback(): Promise<NativeModule | null> {
+  // the load failed before and the fallback is still on: not tried again on every call (it reads
+  // the file system, synchronously)
+  if (fellBack && getNativeFallback() === 'js') return null;
+  try {
+    return await loadNativeModule();
+  } catch (error) {
+    if (getNativeFallback() !== 'js') throw error;
+    fellBack = true;
+    const flags = globalThis as { [FALLBACK_WARNED]?: boolean };
+    if (!flags[FALLBACK_WARNED]) {
+      flags[FALLBACK_WARNED] = true;
+      console.warn(fallbackWarning(error));
+    }
+    return null;
+  }
+}
+
+/**
+ * Loads the native binding. With the JS fallback on ({@link setNativeFallback}) it does not throw
+ * when the binding can not be loaded.
+ */
 export async function preloadNode() {
-  await loadNativeModule();
+  await loadNativeOrFallback();
+}
+
+/**
+ * Whether the native binding can be loaded (loads it). Never throws, and does not warn: eg. to
+ * check a deployment, or to choose the engine yourself.
+ */
+export async function isNativeAvailable(): Promise<boolean> {
+  try {
+    await loadNativeModule();
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -111,6 +221,9 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
 /**
  * Node.js native(Rust + N-API) based transliteration.
  *
+ * Throws when the native binding can not be loaded, unless the JS fallback is on
+ * ({@link setNativeFallback} / `LIPILEKHIKA_NATIVE_FALLBACK=js`).
+ *
  * Transliterates `text` from `from` to `to`.
  * @param text - `string | string[]` — text to transliterate (same options for all items in an array)
  * @param from - The script/language to transliterate from
@@ -139,7 +252,13 @@ export async function transliterate_node<T extends TransliterateInput>(
     return (typeof text === 'string' ? text : [...text]) as TransliterateOutput<T>;
   }
 
-  const nativeMod = await loadNativeModule();
+  const nativeMod = await loadNativeOrFallback();
+  if (!nativeMod) {
+    // loaded only when used: the pure JS engine and its script data are not part of what
+    // `lipilekhika/node` loads (or a bundler / file tracer pulls in) otherwise
+    jsTransliterate ??= (await import('./index_main')).transliterate;
+    return jsTransliterate(text, normalized_from, normalized_to, trans_options);
+  }
 
   if (typeof text === 'string') {
     return (await nativeMod.transliterate(

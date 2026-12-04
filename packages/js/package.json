@@ -123,6 +123,7 @@
     "test:runtime:dist": "node scripts/runtime_check.mjs --dist && bun scripts/runtime_check.mjs --dist",
     "test:workerd": "node scripts/workerd_check.mjs",
     "test:package": "node scripts/package_check.mjs",
+    "test:bundlers": "node scripts/bundler_check.mjs",
     "complexity": "bun run build:lib && node scripts/complexity.mjs"
   },
   "devDependencies": {
@@ -130,6 +131,7 @@
     "@microsoft/api-extractor": "^7.58.6",
     "@types/bun": "^1.3.12",
     "@types/node": "^24.12.2",
+    "@vercel/nft": "^1.11.18",
     "@vitest/coverage-v8": "^4.1.4",
     "@vitest/ui": "^4.1.4",
     "chalk": "^5.6.2",

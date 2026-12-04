@@ -32,7 +32,7 @@ export default defineConfig({
     MacroPlugin(),
     ...(IS_UMD_BUILD_MODE
       ? [copyAndMinifyJsonPlugin()]
-      : [copyNativeBinariesPlugin(), wasmModuleImportsPlugin()])
+      : [copyNativeBinariesPlugin(), nativeDirPlugin(), wasmModuleImportsPlugin()])
   ],
   build: {
     lib: {
@@ -110,6 +110,71 @@ function copyNativeBinariesPlugin(): Plugin {
       fs.mkdirSync(destDir, { recursive: true });
       for (const nativeBinaryFile of nativeBinaryFiles) {
         fs.copyFileSync(path.join(srcDir, nativeBinaryFile), path.join(destDir, nativeBinaryFile));
+      }
+    }
+  };
+}
+
+/**
+ * Writes `PACKAGED_NATIVE_DIR` of `src/native_binding.ts` (`dist/native`) as a plain expression per
+ * output format, which file tracers (`@vercel/nft`: Vercel, Next.js, SvelteKit's adapter-vercel)
+ * evaluate to copy the native binaries into a deployment. A path computed on first use (from
+ * `import.meta.url` or `__filename`, as the module is shared by both builds) or behind a condition is
+ * not evaluated by them, the deployment then has no binary. `scripts/package_check.mjs` checks it
+ * with `@vercel/nft`.
+ * - ESM: `new URL(/* webpackIgnore: true *\/ /* turbopackIgnore: true *\/ '../native/',
+ *   import.meta.url || 'file:///')`: without the comments webpack and Turbopack (Next.js) take the
+ *   URL as an asset and fail on the directory, without the base the module throws as it is loaded
+ *   when a bundler writes it as CommonJS (esbuild `--format=cjs`: `import.meta` is `{}`)
+ * - CommonJS: `require('node:path').join(__dirname, '..', 'native')` (no `import.meta` there), in a
+ *   `try`: a bundler writing the package as an ES module has no `__dirname`, the module would
+ *   throw as it is loaded (nft evaluates the expression inside the `try`)
+ *
+ * No condition around the expressions (`typeof ... ?`): nft does not evaluate one. `scripts/bundler_check.mjs`
+ * checks the package with the common bundlers and frameworks.
+ *
+ * Every entry is in `dist/esm` or `dist/cjs`, one level below `dist/native`.
+ */
+function nativeDirPlugin(): Plugin {
+  const NATIVE_BINDING_PATH = normalizePath(path.resolve(__dirname, 'src/native_binding.ts'));
+  const SOURCE = 'const PACKAGED_NATIVE_DIR: string | URL | null = null;';
+  // an undeclared global: kept as it is by the bundler and the minifier until the chunk is written
+  const PLACEHOLDER = '__LIPILEKHIKA_PACKAGED_NATIVE_DIR__';
+  const EXPRESSIONS: Record<string, string> = {
+    es: "new URL(/* webpackIgnore: true */ /* turbopackIgnore: true */ '../native/', import.meta.url || 'file:///')",
+    cjs: "(() => { try { return require('node:path').join(__dirname, '..', 'native'); } catch { return null; } })()"
+  };
+  let transformed = false;
+  const written = new Set<string>();
+  return {
+    name: 'lipilekhika-native-dir',
+    enforce: 'pre',
+    apply: 'build',
+    transform(code, rawId) {
+      if (normalizePath(path.resolve(rawId.split('?')[0])) !== NATIVE_BINDING_PATH) return null;
+      if (!code.includes(SOURCE)) this.error(`\`${SOURCE}\` not found in ${rawId}`);
+      transformed = true;
+      return code.replace(
+        SOURCE,
+        `const PACKAGED_NATIVE_DIR: string | URL | null = ${PLACEHOLDER};`
+      );
+    },
+    buildEnd(error) {
+      if (!error && !transformed)
+        this.error(`native dir: ${NATIVE_BINDING_PATH} was not rewritten`);
+    },
+    renderChunk(code, _chunk, outputOptions) {
+      if (!code.includes(PLACEHOLDER)) return null;
+      const expression = EXPRESSIONS[outputOptions.format];
+      if (!expression)
+        this.error(`native dir: no expression for the ${outputOptions.format} format`);
+      written.add(outputOptions.format);
+      return code.replaceAll(PLACEHOLDER, expression);
+    },
+    generateBundle(outputOptions) {
+      // a rewrite that silently did not apply would ship a package whose binaries are not traced
+      if (!written.has(outputOptions.format)) {
+        this.error(`native dir: not written in the ${outputOptions.format} build`);
       }
     }
   };

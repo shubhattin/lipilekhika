@@ -12,6 +12,7 @@ target
 **/tmp/
 **/a.dart
 
+build
 .codex
 
 # Script Data Ignore (Built Output)
