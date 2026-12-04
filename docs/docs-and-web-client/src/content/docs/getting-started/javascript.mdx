@@ -198,7 +198,7 @@ The native binaries are in the package at `dist/native/index.<platform>.node` (e
 | Vercel, SvelteKit `adapter-vercel`, any tool using [`@vercel/nft`](https://github.com/vercel/nft) | ✅ | nothing |
 | Next.js (webpack or Turbopack, the default since Next.js 16; `output: 'standalone'` or Vercel) | only webpack in a single-package app | add the config below to `next.config` (works with both, also in a monorepo) |
 | Nitro / Nuxt (`node-server`) | ✅ | nothing |
-| Vite SSR (dependencies external, the default) | ✅ | nothing |
+| Vite SSR (dependencies external, the default), SvelteKit `adapter-node` | ✅ | nothing |
 | Netlify Functions (`export default`, or `handler` with the default bundler) | ✅ | nothing |
 | Netlify Functions with `node_bundler = "esbuild"` | ❌ | `external_node_modules = ["lipilekhika"]` (`included_files` alone does not do it) |
 | Bundling the package into the output (esbuild, Rollup, Rolldown, webpack, Vite SSR `noExternal`, `bun build`, AWS CDK `NodejsFunction`) | ❌ | keep `lipilekhika` external (eg. CDK `bundling.nodeModules: ['lipilekhika']`), or deploy `node_modules/lipilekhika` with the bundle (found from the working directory), or ship `dist/native` and set `LIPILEKHIKA_NATIVE_LIBRARY_PATH` |

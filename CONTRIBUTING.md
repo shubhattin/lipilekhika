@@ -84,7 +84,7 @@ bun run test:runtime       # JS, WASM and N-API under vite-node and bun (needs b
 bun run test:runtime:dist  # same against the built package, under node and bun (after `bun run build`)
 bun run test:workerd       # `lipilekhika/wasm` in the Cloudflare Workers runtime (workerd, after `bun run build`)
 bun run test:package       # the packed tarball: every entry with import / require, types, @vercel/nft tracing
-bun run test:bundlers      # `lipilekhika/node` through bundlers and Next.js / Nitro deployments (after `bun run build`)
+bun run test:bundlers      # `lipilekhika/node` through bundlers and Next.js / SvelteKit / Nitro / Netlify deployments (after `bun run build`; `--pm npm|pnpm`)
 ```
 
 Tests need native bindings — run once (or after binding changes in rust package):
