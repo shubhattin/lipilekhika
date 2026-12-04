@@ -212,6 +212,21 @@ cargo run -p lipilekhika-ui --no-default-features   # Lipi Parivartaka on its ow
 - The script fonts are bundled in the binary (`desktop-client/assets/fonts`).
 - Releases: Windows gets the MSI and the portable zip (`bundle.ps1`; a `portable` file next to the exe makes it portable, see `src/portable.rs`, and `desktop-client/launcher` is its `Lipi Parivartaka.exe`). Linux and macOS get Lipi Parivartaka on its own, built without the default `typing-tool` feature (no main window, tray, keyboard hook or GTK) and packed by `desktop-client/packaging/bundle-linux.sh` / `bundle-macos.sh`.
 
+## Docs & web client (`docs/docs-and-web-client`)
+
+The documentation site ([lipilekhika.in](https://lipilekhika.in), [Astro Starlight](https://starlight.astro.build)) and the web app are in [`docs/docs-and-web-client`](docs/docs-and-web-client). It is the full documentation of every package: the docs pages are in [`src/content/docs`](docs/docs-and-web-client/src/content/docs) (`getting-started/` per package: `javascript.mdx`, `wasm.mdx`, `python.mdx`, `rust.mdx`, `go.mdx`, ...; `reference/` for the options, scripts and typing).
+
+- When you change a package's API or behaviour, update its page there in the same PR, not only the package's README. The READMEs stay short and link to the docs for the details (eg. the JS README links to "Bundlers and Serverless" on `getting-started/javascript`).
+- The site is deployed from `main` ([`deploy_web_client.yml`](.github/workflows/deploy_web_client.yml)): a change goes live when it is merged, which can be before the package release that has it.
+- It is not in the Bun workspace (own `bun.lock`, TypeScript 5). From `docs/docs-and-web-client`:
+
+```sh
+bun install
+bun run dev                # local site
+bun run build              # production build (needs the script data and the WASM build: `bun run make-script-data`, `packages/js/wasm/pkg`)
+bun run format             # Prettier (check: bunx prettier --check .)
+```
+
 ## Formatting
 
 Format your changes before committing. Run the formatter for each package you touched; every one of them can also be run in check mode (shown in the comments) to verify without writing.
