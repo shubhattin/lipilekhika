@@ -346,11 +346,12 @@ jobs:
           ls -la ../../npm-package
 
       # the built package and the tarball as a user installs it, before anything is published
-      - name: Runtime, Package and Workers Checks
+      - name: Runtime, Package, Bundler and Workers Checks
         working-directory: packages/js
         run: |
           bun run test:runtime:dist
           node scripts/package_check.mjs --tarball ../../npm-package/*.tgz
+          node scripts/bundler_check.mjs --tarball ../../npm-package/*.tgz
           bun run test:workerd
 
       - name: Upload the package tarball

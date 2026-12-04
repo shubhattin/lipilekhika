@@ -122,8 +122,14 @@ function copyNativeBinariesPlugin(): Plugin {
  * `import.meta.url` or `__filename`, as the module is shared by both builds) or behind a condition is
  * not evaluated by them, the deployment then has no binary. `scripts/package_check.mjs` checks it
  * with `@vercel/nft`.
- * - ESM: `new URL('../native/', import.meta.url)`
+ * - ESM: `new URL(/* webpackIgnore: true *\/ /* turbopackIgnore: true *\/ '../native/',
+ *   import.meta.url || 'file:///')`: without the comments webpack and Turbopack (Next.js) take the
+ *   URL as an asset and fail on the directory, without the base the module throws as it is loaded
+ *   when a bundler writes it as CommonJS (esbuild `--format=cjs`: `import.meta` is `{}`)
  * - CommonJS: `require('node:path').join(__dirname, '..', 'native')` (no `import.meta` there)
+ *
+ * No condition around them (`typeof ... ?`): nft does not evaluate one. `scripts/bundler_check.mjs`
+ * checks the package with the common bundlers and frameworks.
  *
  * Every entry is in `dist/esm` or `dist/cjs`, one level below `dist/native`.
  */
@@ -133,7 +139,7 @@ function nativeDirPlugin(): Plugin {
   // an undeclared global: kept as it is by the bundler and the minifier until the chunk is written
   const PLACEHOLDER = '__LIPILEKHIKA_PACKAGED_NATIVE_DIR__';
   const EXPRESSIONS: Record<string, string> = {
-    es: "new URL('../native/', import.meta.url)",
+    es: "new URL(/* webpackIgnore: true */ /* turbopackIgnore: true */ '../native/', import.meta.url || 'file:///')",
     cjs: "require('node:path').join(__dirname, '..', 'native')"
   };
   let transformed = false;

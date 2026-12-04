@@ -1,9 +1,9 @@
-import { getNormalizedScriptName, transliterate, type ScriptLangType } from './index_main';
+import { getNormalizedScriptName } from './utils/lang_list/script_normalization';
 import { loadNativeBinding, type NativeModule } from './native_binding';
 import type { CustomOptionType } from './transliteration/transliterate';
 import { validate_trans_options } from './utils/validate_trans_options';
 import { validate_text } from './utils/validate_input';
-import type { TransliterateInput, TransliterateOutput } from './types';
+import type { ScriptLangType, TransliterateInput, TransliterateOutput } from './types';
 import type { TypingContextOptions, TypingDiff } from './typing';
 import { checkBooleanOption, resolveTypingContextOptions } from './utils/typing_options';
 
@@ -218,6 +218,9 @@ export async function transliterate_node<T extends TransliterateInput>(
 
   const nativeMod = await loadNativeOrFallback();
   if (!nativeMod) {
+    // loaded only when used: the pure JS engine and its script data are not part of what
+    // `lipilekhika/node` loads (or a bundler / file tracer pulls in) otherwise
+    const { transliterate } = await import('./index_main');
     return transliterate(text, normalized_from, normalized_to, trans_options);
   }
 

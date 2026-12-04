@@ -62,11 +62,15 @@ function moduleUrl(): string {
  * `vite.config.ts`) writes it per output format as a plain top-level expression that file tracers
  * (`@vercel/nft`, used by Vercel, Next.js, SvelteKit's adapter-vercel) can evaluate, so that they
  * copy the binaries into a deployment:
- * - ESM: `new URL('../native/', import.meta.url)` (a URL, made a path on first use)
+ * - ESM: `new URL(/* webpackIgnore: true *\/ /* turbopackIgnore: true *\/ '../native/',
+ *   import.meta.url || 'file:///')`, a URL made a path on first use. The comments keep webpack and
+ *   Turbopack from bundling the directory as an asset (the build failed), the base keeps it from
+ *   throwing where a bundler writes the module as CommonJS (`import.meta` is then `{}`)
  * - CommonJS: `require('node:path').join(__dirname, '..', 'native')`
  *
- * Both never throw as the module is loaded. Run from source (tests) it is `null`, the directories
- * are then found from {@link moduleUrl}.
+ * Both never throw as the module is loaded. No condition around them: nft does not evaluate one.
+ * Run from source (tests) it is `null`. When the package was bundled, the directory is wrong: the
+ * other candidates (next to this module, {@link moduleUrl}) and the env vars are tried.
  */
 const PACKAGED_NATIVE_DIR: string | URL | null = null;
 
@@ -175,13 +179,34 @@ export function loadNativeBinding(): NativeModule {
   }
 
   try {
-    nativeBinding = createRequire(moduleUrl())(nativeBinaryPath) as NativeModule;
+    nativeBinding = requireNativeBinary(nativeBinaryPath);
     return nativeBinding;
   } catch (cause) {
     throw new Error(`Failed to load native Lipilekhika binary from ${nativeBinaryPath}.`, {
       cause
     });
   }
+}
+
+/**
+ * Loads the `.node` file with `require`. Where there is no working `createRequire` it loads it as
+ * Node's `require` does (`process.dlopen`): webpack replaces a `createRequire(...)` call that does
+ * not take `import.meta.url` with `undefined`, so the package bundled by webpack could not load
+ * the binary at all.
+ */
+function requireNativeBinary(nativeBinaryPath: string): NativeModule {
+  let requireFromHere: NodeJS.Require | undefined;
+  try {
+    requireFromHere = createRequire(moduleUrl());
+  } catch {
+    // no module path, or no `createRequire` (bundled)
+  }
+  if (typeof requireFromHere === 'function') {
+    return requireFromHere(nativeBinaryPath) as NativeModule;
+  }
+  const nativeModule = { exports: {} };
+  process.dlopen(nativeModule, path.resolve(nativeBinaryPath));
+  return nativeModule.exports as NativeModule;
 }
 
 function resolveNativeBinaryPath() {
@@ -193,14 +218,17 @@ function resolveNativeBinaryPath() {
   }
 
   const nativeBinaryFileName = getNativeBinaryFileName();
-  for (const nativeDir of getNativeDirCandidates()) {
+  const nativeDirs = getNativeDirCandidates();
+  for (const nativeDir of nativeDirs) {
     const nativeBinaryPath = path.join(nativeDir, nativeBinaryFileName);
     if (existsSync(nativeBinaryPath)) {
       return nativeBinaryPath;
     }
   }
 
-  return path.join(getNativeDirCandidates()[0], nativeBinaryFileName);
+  return nativeDirs.length > 0
+    ? path.join(nativeDirs[0], nativeBinaryFileName)
+    : `dist/native/${nativeBinaryFileName} (the module path is unknown)`;
 }
 
 function getNativeBinaryFileName(): string {
@@ -238,14 +266,27 @@ function getSupportedTargetList() {
     .join(', ');
 }
 
-function getNativeDirCandidates() {
-  const currentDir = path.dirname(fileURLToPath(moduleUrl()));
-  const packagedDir =
-    PACKAGED_NATIVE_DIR === null
-      ? path.join(currentDir, '..', 'native')
-      : typeof PACKAGED_NATIVE_DIR === 'string'
-        ? PACKAGED_NATIVE_DIR
-        : fileURLToPath(PACKAGED_NATIVE_DIR);
+/**
+ * The directories that may have the binary, in order. Each is skipped if it can not be worked out
+ * (eg. the package bundled by a consumer: no `import.meta.url`, a `file:///` base on Windows).
+ */
+function getNativeDirCandidates(): string[] {
+  const dirs: string[] = [];
+  const add = (getDir: () => string) => {
+    try {
+      const dir = getDir();
+      if (!dirs.includes(dir)) dirs.push(dir);
+    } catch {
+      // not known here, the other candidates are tried
+    }
+  };
+  const packaged: string | URL | null = PACKAGED_NATIVE_DIR;
+  if (packaged !== null) {
+    add(() => (typeof packaged === 'string' ? packaged : fileURLToPath(packaged)));
+  }
+  const moduleDir = () => path.dirname(fileURLToPath(moduleUrl()));
+  add(() => path.join(moduleDir(), '..', 'native'));
   // `binding/pkg`: the binding built in the repo (`./get_bindings.sh`), for tests run from source
-  return [packagedDir, path.join(currentDir, '..', 'binding', 'pkg')];
+  add(() => path.join(moduleDir(), '..', 'binding', 'pkg'));
+  return dirs;
 }
