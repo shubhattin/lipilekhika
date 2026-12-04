@@ -3,6 +3,7 @@
 ## Unreleased
 
 <!-- TODO before release: document `getScriptInputTexts(script)` in the README and on the docs site (Realtime Typing page) -->
+<!-- TODO before release: remove the "next release" notes (README, docs site getting-started/javascript.mdx) -->
 
 - New `getScriptInputTexts(script)`: every text a script reads, with the other spellings of its letters (ITRANS `R^i` for `RRi`)
 - Fix: the native binaries of `lipilekhika/node` are found by file tracers again (`@vercel/nft`: Vercel, SvelteKit's `adapter-vercel`; Nitro / Nuxt, Netlify Functions), for `import` and, for the first time, `require`. Since 1.0.14 the path of `dist/native` was computed on first use, which they can not evaluate, so deployments had no binary and `transliterate_node` threw `Missing native Lipilekhika binary`. Each build now has it as a plain expression; importing either build still never throws, also when a bundler writes the ESM build as CommonJS or the CommonJS build as an ES module. Next.js needs `serverExternalPackages` + `outputFileTracingIncludes` (it bundles the package into its server code): see [Bundlers and Serverless](https://lipilekhika.in/getting-started/javascript/#bundlers-and-serverless)

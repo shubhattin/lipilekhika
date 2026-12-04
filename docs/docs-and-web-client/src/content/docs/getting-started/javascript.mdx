@@ -176,6 +176,9 @@ const diff = ctx.takeKeyInput('k');
 
 ### JS Fallback
 
+{/* TODO before release: remove this note */}
+_Available from the next release (after 1.1.0)._
+
 When the native binary can not be loaded (a deployment without it, an unsupported platform), `transliterate_node` and `preloadNode` throw by default, so a missing binary never turns into a silent slowdown. You can opt in to a fallback to the pure JS engine (same output as `transliterate`, slower), which logs one `console.warn`:
 
 ```ts
@@ -190,6 +193,9 @@ await isNativeAvailable(); // true / false, never throws
 `setNativeFallback('none')` goes back to throwing, and takes precedence over the env var. The `createTypingContext` of `lipilekhika/node` has no fallback: use the one from `lipilekhika/typing`.
 
 ### Bundlers and Serverless
+
+{/* TODO before release: remove this note */}
+_The fixes and checks below are in the next release (after 1.1.0)._
 
 The native binaries are in the package at `dist/native/index.<platform>.node` (eg. `index.linux-x64-gnu.node`), next to `dist/esm` and `dist/cjs`, and are loaded at runtime. A deployment needs the binary of the platform it runs on. The setups below are checked on every change in CI (a production build, run from a copy of its output):
 
