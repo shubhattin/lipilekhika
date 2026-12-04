@@ -83,15 +83,24 @@ function fallbackWarning(error: unknown): string {
   );
 }
 
+/** The native binding could not be loaded and the JS fallback was used */
+let fellBack = false;
+/** The pure JS `transliterate` of the fallback, imported on first use */
+let jsTransliterate: typeof import('./index_main').transliterate | null = null;
+
 /**
  * The native module, or `null` when it can not be loaded and the JS fallback is on (warned once).
  * @throws the load error when the fallback is off
  */
 async function loadNativeOrFallback(): Promise<NativeModule | null> {
+  // the load failed before and the fallback is still on: not tried again on every call (it reads
+  // the file system, synchronously)
+  if (fellBack && getNativeFallback() === 'js') return null;
   try {
     return await loadNativeModule();
   } catch (error) {
     if (getNativeFallback() !== 'js') throw error;
+    fellBack = true;
     const flags = globalThis as { [FALLBACK_WARNED]?: boolean };
     if (!flags[FALLBACK_WARNED]) {
       flags[FALLBACK_WARNED] = true;
@@ -247,8 +256,8 @@ export async function transliterate_node<T extends TransliterateInput>(
   if (!nativeMod) {
     // loaded only when used: the pure JS engine and its script data are not part of what
     // `lipilekhika/node` loads (or a bundler / file tracer pulls in) otherwise
-    const { transliterate } = await import('./index_main');
-    return transliterate(text, normalized_from, normalized_to, trans_options);
+    jsTransliterate ??= (await import('./index_main')).transliterate;
+    return jsTransliterate(text, normalized_from, normalized_to, trans_options);
   }
 
   if (typeof text === 'string') {

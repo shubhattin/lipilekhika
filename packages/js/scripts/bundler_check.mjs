@@ -3,15 +3,15 @@
 // consumer (`import` and `require`) with each and runs what was built.
 //
 // - bundlers that put the package into the output (esbuild, Rollup, Rolldown, webpack, Vite SSR,
-//   Bun; ESM and CommonJS output): the build succeeds and the output loads without throwing. Out of
-//   the box it uses the native binary (found in `node_modules`) or fails with "Missing native
-//   Lipilekhika binary"; with `LIPILEKHIKA_NATIVE_LIBRARY_PATH` it uses the native binary, with
-//   `LIPILEKHIKA_NATIVE_FALLBACK=js` and no binary the JS engine
+//   Bun; `import` and `require`, ESM and CommonJS output): the build succeeds and the output loads
+//   without throwing. Out of the box it uses the native binary (where the bundler kept a path to the
+//   package) or fails with "Missing native Lipilekhika binary"; with `LIPILEKHIKA_NATIVE_LIBRARY_PATH`
+//   it uses the native binary, with `LIPILEKHIKA_NATIVE_FALLBACK=js` and no binary the JS engine
 // - deployments (Vite SSR and SvelteKit adapter-node, run where `node_modules` is installed; Next.js
 //   standalone, SvelteKit adapter-vercel, Netlify Functions and Nitro, copied out of the project and
 //   run with the project's binaries hidden, as on a server that only has the deployment): the
-//   native binary must work. The known exceptions (Next.js with Turbopack and Netlify's esbuild
-//   bundler without the config of the docs) must still build and load
+//   native binary must work. The known exceptions (Next.js and Netlify's esbuild bundler without
+//   the config of the docs) must still build and load
 //
 // The tools are pinned below and installed with Bun (the fastest; `--pm npm` or `--pm pnpm` for
 // another one, npm when Bun is not there). The checks run in parallel: the bundlers, then the
@@ -432,7 +432,9 @@ function bundlerChecks(app, hasBun) {
   for (const [format, entry, ext] of [
     ['esm', esm, 'mjs'],
     ['cjs', esm, 'cjs'],
-    ['cjs', cjs, 'cjs']
+    ['cjs', cjs, 'cjs'],
+    // the CommonJS build in ES module output: no `__dirname` there (it threw as it was loaded)
+    ['esm', cjs, 'mjs']
   ]) {
     const from = entry === esm ? 'import' : 'require';
     const id = `${from}-${format}`;
@@ -447,6 +449,12 @@ function bundlerChecks(app, hasBun) {
             '--platform=node',
             `--format=${format}`,
             ...(format === 'esm' ? ['--splitting'] : []),
+            // what esbuild users add so that `require` works in ES module output
+            ...(format === 'esm' && entry === cjs
+              ? [
+                  "--banner:js=import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);"
+                ]
+              : []),
             `--outdir=${out(`esbuild-${id}`)}`,
             `--out-extension:.js=.${ext}`
           ],
@@ -575,16 +583,15 @@ function deploymentLanes(app, tmp) {
   ]);
 
   // Next.js standalone output. Next.js bundles the package into its server code (webpack writes the
-  // build machine's path for `import.meta.url`), so the binary is found in the deployment's
-  // `node_modules` (`process.cwd()`). Out of the box that works with webpack in a single-package
-  // project; the config of the docs (`serverExternalPackages` + `outputFileTracingIncludes`) must
-  // work with webpack and Turbopack, also in a monorepo (`node_modules` above the Next.js project).
-  // Turbopack without the config must build, it does not trace the binary (known)
+  // build machine's path for `import.meta.url`), so out of the box the binary is not found where it
+  // is deployed (known; the build must still succeed). The config of the docs
+  // (`serverExternalPackages` + `outputFileTracingIncludes`) must work with webpack and Turbopack,
+  // also in a monorepo (`node_modules` above the Next.js project)
   const nextConfig = (nodeModules) =>
     `serverExternalPackages: ['lipilekhika'], outputFileTracingIncludes: { '/**': ['${nodeModules}/lipilekhika/dist/native/**'] }`;
   lanes.push(
     [
-      ['next (webpack) standalone', ['build', '--webpack'], false, false, true],
+      ['next (webpack) standalone', ['build', '--webpack'], false, false, false],
       ['next (webpack) standalone + docs config', ['build', '--webpack'], false, true, true],
       ['next (turbopack) standalone + docs config', ['build'], false, true, true],
       [

@@ -126,9 +126,11 @@ function copyNativeBinariesPlugin(): Plugin {
  *   import.meta.url || 'file:///')`: without the comments webpack and Turbopack (Next.js) take the
  *   URL as an asset and fail on the directory, without the base the module throws as it is loaded
  *   when a bundler writes it as CommonJS (esbuild `--format=cjs`: `import.meta` is `{}`)
- * - CommonJS: `require('node:path').join(__dirname, '..', 'native')` (no `import.meta` there)
+ * - CommonJS: `require('node:path').join(__dirname, '..', 'native')` (no `import.meta` there), in a
+ *   `try`: a bundler writing the package as an ES module has no `__dirname`, the module would
+ *   throw as it is loaded (nft evaluates the expression inside the `try`)
  *
- * No condition around them (`typeof ... ?`): nft does not evaluate one. `scripts/bundler_check.mjs`
+ * No condition around the expressions (`typeof ... ?`): nft does not evaluate one. `scripts/bundler_check.mjs`
  * checks the package with the common bundlers and frameworks.
  *
  * Every entry is in `dist/esm` or `dist/cjs`, one level below `dist/native`.
@@ -140,7 +142,7 @@ function nativeDirPlugin(): Plugin {
   const PLACEHOLDER = '__LIPILEKHIKA_PACKAGED_NATIVE_DIR__';
   const EXPRESSIONS: Record<string, string> = {
     es: "new URL(/* webpackIgnore: true */ /* turbopackIgnore: true */ '../native/', import.meta.url || 'file:///')",
-    cjs: "require('node:path').join(__dirname, '..', 'native')"
+    cjs: "(() => { try { return require('node:path').join(__dirname, '..', 'native'); } catch { return null; } })()"
   };
   let transformed = false;
   const written = new Set<string>();

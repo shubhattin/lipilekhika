@@ -3,7 +3,6 @@ import { execSync } from 'node:child_process';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { version as PACKAGE_VERSION } from '../package.json';
 
 // this file is supposed to mirror binding/pkg/index.cjs
 // so it needs to be in sync with the generated bindings from binding/src/lib.rs
@@ -67,7 +66,8 @@ function moduleUrl(): string {
  *   import.meta.url || 'file:///')`, a URL made a path on first use. The comments keep webpack and
  *   Turbopack from bundling the directory as an asset (the build failed), the base keeps it from
  *   throwing where a bundler writes the module as CommonJS (`import.meta` is then `{}`)
- * - CommonJS: `require('node:path').join(__dirname, '..', 'native')`
+ * - CommonJS: `require('node:path').join(__dirname, '..', 'native')` in a `try` (`null` where a
+ *   bundler wrote the package as an ES module: no `__dirname`)
  *
  * Both never throw as the module is loaded. No condition around them: nft does not evaluate one.
  * Run from source (tests) it is `null`. When the package was bundled, the directory is wrong: the
@@ -272,10 +272,7 @@ function resolveNativeBinaryPath(): { path: string; display: string } {
   const nativeBinaryFileName = getNativeBinaryFileName();
   const display = `lipilekhika/dist/native/${nativeBinaryFileName}`;
   const nativeDirs = getNativeDirCandidates();
-  // then the package installed where the app runs: a bundler that put this module into its output
-  // can have written the build machine's path for it (webpack, eg. in a Next.js deployment, where
-  // the binaries are traced into the deployment's `node_modules`)
-  for (const nativeDir of [...nativeDirs, ...getInstalledNativeDirs()]) {
+  for (const nativeDir of nativeDirs) {
     const nativeBinaryPath = path.join(nativeDir, nativeBinaryFileName);
     if (existsSync(nativeBinaryPath)) {
       return { path: nativeBinaryPath, display };
@@ -326,33 +323,6 @@ function getSupportedTargetList() {
   return Object.entries(SUPPORTED_BINARY_FILES)
     .flatMap(([platform, arches]) => Object.keys(arches).map((arch) => `${platform}-${arch}`))
     .join(', ');
-}
-
-/**
- * `node_modules/lipilekhika/dist/native` in the working directory and every directory above it (as
- * Node.js finds a package), only where that package is this version: the binary of another version
- * may not match this code
- */
-function getInstalledNativeDirs(): string[] {
-  const dirs: string[] = [];
-  let dir: string;
-  try {
-    dir = process.cwd();
-  } catch {
-    return dirs;
-  }
-  for (;;) {
-    const packageDir = path.join(dir, 'node_modules', 'lipilekhika');
-    try {
-      const { version } = JSON.parse(readFileSync(path.join(packageDir, 'package.json'), 'utf8'));
-      if (version === PACKAGE_VERSION) dirs.push(path.join(packageDir, 'dist', 'native'));
-    } catch {
-      // not installed here
-    }
-    const parent = path.dirname(dir);
-    if (parent === dir) return dirs;
-    dir = parent;
-  }
 }
 
 /**
