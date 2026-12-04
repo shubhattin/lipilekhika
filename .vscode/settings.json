@@ -1,7 +1,5 @@
 {
   "python.languageServer": "None",
   "rust-analyzer.inlayHints.typeHints.enable": false,
-  "rust-analyzer.inlayHints.parameterHints.enable": false,
-  "cmake.sourceDirectory": "/home/shubhattin/.t3/worktrees/lipilekhika/fix-js-traceable-native-9fd620dcc8721422/plugins/fcitx5",
-  "cmake.autoDetectSourceDirectory": false
+  "rust-analyzer.inlayHints.parameterHints.enable": false
 }
