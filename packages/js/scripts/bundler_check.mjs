@@ -9,8 +9,10 @@
 //   `LIPILEKHIKA_NATIVE_LIBRARY_PATH` it uses the native binary, with `LIPILEKHIKA_NATIVE_FALLBACK=js`
 //   and no binary the JS engine
 // - Vite SSR with the package external and the frameworks that deploy a traced server (Next.js
-//   standalone with Turbopack and webpack, Nitro): the native binary must work out of the box,
-//   from a copy of the deployment output made outside the project (as a deployment has it)
+//   standalone with Turbopack and webpack, Nitro, Netlify Functions): the native binary must work
+//   out of the box, from a copy of the deployment output made outside the project (as a deployment
+//   has it). The known exceptions (Next.js with Turbopack and Netlify's esbuild bundler without the
+//   config of the docs) must still build and load
 //
 //   bun run build && bun run test:bundlers
 //   node scripts/bundler_check.mjs --tarball lipilekhika-1.1.0.tgz   (a tarball packed before)
@@ -22,6 +24,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  renameSync,
   rmSync,
   writeFileSync
 } from 'node:fs';
@@ -44,7 +47,8 @@ const TOOLS = {
   next: '16.5.0',
   react: '19.3.1',
   'react-dom': '19.3.1',
-  nitropack: '2.14.0'
+  nitropack: '2.14.0',
+  '@netlify/zip-it-and-ship-it': '16.7.0'
 };
 
 const arg = (name) => {
@@ -86,6 +90,40 @@ export async function GET() {${REPORT_BODY.replace('return out;', 'return Respon
 const NITRO_ROUTE = `import * as m from 'lipilekhika/node';
 export default defineEventHandler(async () => {${REPORT_BODY}
 });
+`;
+
+// Netlify Functions: `export default` (v2) and `exports.handler` (v1)
+const NETLIFY_V2 = `import * as m from 'lipilekhika/node';
+export default async () => {${REPORT_BODY.replace('return out;', 'return Response.json(out);')}
+};
+`;
+const NETLIFY_V1 = `const m = require('lipilekhika/node');
+exports.handler = async () => {${REPORT_BODY.replace(
+  'return out;',
+  'return { statusCode: 200, body: JSON.stringify(out) };'
+)}
+};
+`;
+/** Packages one function with Netlify's bundler (as a directory), prints its result as JSON */
+const NETLIFY_ZIP = `import { zipFunctions } from '@netlify/zip-it-and-ship-it';
+const [src, dest, base, config] = process.argv.slice(2);
+const [result] = await zipFunctions([src], dest, {
+  basePath: base,
+  repositoryRoot: base,
+  archiveFormat: 'none',
+  config: { '*': JSON.parse(config) }
+});
+console.log('RESULT ' + JSON.stringify(result));
+`;
+/** Runs a packaged Netlify function (v1 or v2) as the platform calls it, prints its report */
+const NETLIFY_RUN = `import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
+const [file, version] = process.argv.slice(2);
+const body =
+  version === '2'
+    ? await (await (await import(pathToFileURL(file).href)).default(new Request('http://localhost/'), {})).text()
+    : (await createRequire(import.meta.url)(file).handler({}, {})).body;
+console.log('REPORT ' + body);
 `;
 
 function run(command, args, cwd, env = {}) {
@@ -398,6 +436,19 @@ try {
     app
   );
   const nativeDir = path.join(app, 'node_modules', 'lipilekhika', 'dist', 'native');
+  /**
+   * Runs a deployment copy with the project's binaries hidden, as on a server that only has the
+   * deployment: a build can have the project's absolute path in it (webpack writes the path of
+   * `import.meta.url`), which would find them here and pass where a real deployment fails
+   */
+  const asDeployed = async (fn) => {
+    renameSync(nativeDir, `${nativeDir}.hidden`);
+    try {
+      return await fn();
+    } finally {
+      renameSync(`${nativeDir}.hidden`, nativeDir);
+    }
+  };
   const binaries = existsSync(nativeDir) ? readdirSync(nativeDir) : [];
   // the binary this platform loads (any of them does for the env var check: the first that loads)
   const binaryPath = binaries
@@ -462,30 +513,37 @@ try {
     }
   }
 
-  // Next.js standalone output, copied out of the project as deployed. webpack traces the package
-  // with @vercel/nft: the binary must be there without any config. Turbopack (the default since
-  // Next.js 16) traces with its own tracer, which does not follow the path of `dist/native` (it
-  // never did, not with 1.0.13 either): it must work with the `outputFileTracingIncludes` of the
-  // README, and without it the result is only printed
-  // the README's `./node_modules/lipilekhika/dist/native/**`: the project here is one level down
-  const TRACING_INCLUDES = "{ '/**': ['../node_modules/lipilekhika/dist/native/**'] }";
-  for (const [label, args, includes, required] of [
-    ['next (webpack) standalone', ['build', '--webpack'], false, true],
-    ['next (turbopack) standalone + outputFileTracingIncludes', ['build'], true, true],
-    ['next (turbopack) standalone', ['build'], false, false]
+  // Next.js standalone output, copied out of the project and run with the project's binaries
+  // hidden, as deployed. Next.js bundles the package into its server code (webpack writes the build
+  // machine's path for `import.meta.url`), so the binary is found in the deployment's `node_modules`
+  // (`process.cwd()`). Out of the box that works with webpack in a single-package project; the
+  // config of the docs (`serverExternalPackages` + `outputFileTracingIncludes`) must work with
+  // webpack and Turbopack, also in a monorepo (`node_modules` above the Next.js project). Turbopack
+  // without the config must build, it does not trace the binary (printed, not a failure)
+  const NEXT_DOCS_CONFIG = (nodeModules) =>
+    `serverExternalPackages: ['lipilekhika'], outputFileTracingIncludes: { '/**': ['${nodeModules}/lipilekhika/dist/native/**'] }`;
+  for (const [label, args, nested, config, required] of [
+    ['next (webpack) standalone', ['build', '--webpack'], false, false, true],
+    ['next (webpack) standalone + docs config', ['build', '--webpack'], false, true, true],
+    ['next (turbopack) standalone + docs config', ['build'], false, true, true],
+    ['next (webpack) monorepo standalone + docs config', ['build', '--webpack'], true, true, true],
+    ['next (turbopack) monorepo standalone + docs config', ['build'], true, true, true],
+    ['next (turbopack) standalone', ['build'], false, false, false]
   ]) {
     if (!selected(label)) continue;
-    const nextApp = path.join(app, 'next-app');
-    rmSync(nextApp, { recursive: true, force: true });
+    // single package: the Next.js project is the temp project (its node_modules); monorepo: a
+    // directory below it
+    const nextApp = nested ? path.join(app, 'next-app') : app;
+    rmSync(path.join(nextApp, '.next'), { recursive: true, force: true });
     mkdirSync(path.join(nextApp, 'app', 'api', 't'), { recursive: true });
-    writeFileSync(path.join(nextApp, 'package.json'), '{ "private": true }\n');
-    // the tracing root is the temp project (its node_modules), which has its own lockfile
+    if (nested) writeFileSync(path.join(nextApp, 'package.json'), '{ "private": true }\n');
     const root = JSON.stringify(app);
+    const extra = config
+      ? `, ${NEXT_DOCS_CONFIG(nested ? '../node_modules' : './node_modules')}`
+      : '';
     writeFileSync(
       path.join(nextApp, 'next.config.mjs'),
-      `export default { output: 'standalone', outputFileTracingRoot: ${root}, turbopack: { root: ${root} }${
-        includes ? `, outputFileTracingIncludes: ${TRACING_INCLUDES}` : ''
-      } };\n`
+      `export default { output: 'standalone', outputFileTracingRoot: ${root}, turbopack: { root: ${root} }${extra} };\n`
     );
     writeFileSync(path.join(nextApp, 'app', 'api', 't', 'route.js'), NEXT_ROUTE);
     // the build itself must always succeed (it failed on `new URL('../native/', ...)`)
@@ -496,15 +554,82 @@ try {
     }
     const deployed = path.join(tmp, `deploy-${label.replace(/\W+/g, '-')}`);
     cpSync(path.join(nextApp, '.next', 'standalone'), deployed, { recursive: true });
-    const server = path.join(deployed, 'next-app', 'server.js');
-    const report = await serverReport(process.execPath, [server], path.dirname(server), '/api/t', {
-      NEXT_TELEMETRY_DISABLED: '1'
-    });
+    const server = path.join(deployed, nested ? 'next-app' : '', 'server.js');
+    const report = await asDeployed(() =>
+      serverReport(process.execPath, [server], path.dirname(server), '/api/t', {
+        NEXT_TELEMETRY_DISABLED: '1'
+      })
+    );
     const problem = nativeProblem(report);
     if (!problem) ok(label);
     else if (required) fail(label, problem);
     else if (report.error?.includes(MISSING)) {
-      ok(label, 'builds; binary not traced without outputFileTracingIncludes, known');
+      ok(label, 'builds; binary not traced without the config of the docs, known');
+    } else fail(label, problem);
+    // the next build starts from a project without this one's files
+    for (const file of ['next.config.mjs', 'app', '.next']) {
+      rmSync(path.join(nextApp, file), { recursive: true, force: true });
+    }
+  }
+
+  // Netlify Functions, packaged by Netlify's bundler (zip-it-and-ship-it) as a directory, copied
+  // out of the project. `export default` functions are always traced (nft), `handler` ones with the
+  // configured `node_bundler`: esbuild bundles the package, so it needs `external_node_modules`
+  writeFileSync(path.join(app, 'netlify_zip.mjs'), NETLIFY_ZIP);
+  writeFileSync(path.join(app, 'netlify_run.mjs'), NETLIFY_RUN);
+  for (const [label, file, source, config, required] of [
+    ['netlify function (export default)', 'fn.mjs', NETLIFY_V2, {}, true],
+    ['netlify function (handler)', 'fn.js', NETLIFY_V1, {}, true],
+    [
+      'netlify function (handler, esbuild + external_node_modules)',
+      'fn.js',
+      NETLIFY_V1,
+      { nodeBundler: 'esbuild', externalNodeModules: ['lipilekhika'] },
+      true
+    ],
+    ['netlify function (handler, esbuild)', 'fn.js', NETLIFY_V1, { nodeBundler: 'esbuild' }, false]
+  ]) {
+    if (!selected(label)) continue;
+    const id = label.replace(/\W+/g, '-');
+    const functions = path.join(app, `netlify-${id}`, 'functions');
+    mkdirSync(functions, { recursive: true });
+    writeFileSync(path.join(functions, file), source);
+    const out = path.join(app, 'out', id);
+    mkdirSync(out, { recursive: true });
+    const res = run(
+      process.execPath,
+      ['netlify_zip.mjs', functions, out, app, JSON.stringify(config)],
+      app
+    );
+    const line = res.output.split('\n').find((l) => l.startsWith('RESULT '));
+    if (!res.ok || !line) {
+      fail(label, `packaging failed:\n${tail(res.output)}`);
+      continue;
+    }
+    const result = JSON.parse(line.slice('RESULT '.length));
+    const deployed = path.join(tmp, `deploy-${id}`);
+    cpSync(out, deployed, { recursive: true });
+    const fnDir = path.join(deployed, path.basename(result.path));
+    const entry =
+      result.runtimeAPIVersion === 2
+        ? path.join(fnDir, path.relative(app, result.mainFile))
+        : path.join(fnDir, result.entryFilename);
+    const ran = await asDeployed(() =>
+      run(
+        process.execPath,
+        [path.join(app, 'netlify_run.mjs'), entry, String(result.runtimeAPIVersion)],
+        fnDir
+      )
+    );
+    const reportLine = ran.output.split('\n').find((l) => l.startsWith('REPORT '));
+    const report = reportLine
+      ? JSON.parse(reportLine.slice('REPORT '.length))
+      : { loadError: tail(ran.output) || 'no report' };
+    const problem = nativeProblem(report);
+    if (!problem) ok(label, `bundler ${result.bundler}`);
+    else if (required) fail(label, problem);
+    else if (report.error?.includes(MISSING)) {
+      ok(label, 'loads; binary not packaged without external_node_modules, known');
     } else fail(label, problem);
   }
 
@@ -521,7 +646,9 @@ try {
       const deployed = path.join(tmp, 'deploy-nitro');
       cpSync(path.join(nitroApp, '.output'), deployed, { recursive: true });
       const server = path.join(deployed, 'server', 'index.mjs');
-      const problem = nativeProblem(await serverReport(process.execPath, [server], deployed, '/t'));
+      const problem = nativeProblem(
+        await asDeployed(() => serverReport(process.execPath, [server], deployed, '/t'))
+      );
       if (problem) fail(label, problem);
       else ok(label);
     }

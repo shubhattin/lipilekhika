@@ -163,18 +163,56 @@ const diff = ctx.takeKeyInput('k');
 ```
 
 <Aside type="note">
-  The native module **only works in server-side JavaScript runtimes** — Node.js, Bun, and Deno. It does **not** work in browsers.
+  The native module **only works in server-side JavaScript runtimes** — Node.js, Bun, and Deno. It does **not** work in browsers, Cloudflare Workers or other edge runtimes (use [`lipilekhika/wasm`](/getting-started/wasm/#cloudflare-workers-and-vercel-edge) there).
 
   Prebuilt binaries are provided for the following platforms:
-  - **Linux** — x86_64, aarch64
+  - **Linux** — x86_64, aarch64 (glibc and musl, eg. Alpine)
   - **macOS** — x86_64 (Intel), aarch64 (Apple Silicon)
   - **Windows** — x86_64, aarch64
+  - **Android** — aarch64
 
-  If your platform is not listed above, the import will fail at runtime.
+  On other platforms the import works, but `transliterate_node` throws (or uses the JS fallback below).
 </Aside>
 
-<Aside type="caution">
-  Some **bundler + framework** stacks mis-handle the native module (e.g. Next.js with Turbopack, TanStack Start + Nitro). Vite + React/SvelteKit/Astro has been verified to work. 
-  
-  **Exercise a production-like build** before relying on it in production.
-</Aside>
+### JS Fallback
+
+When the native binary can not be loaded (a deployment without it, an unsupported platform), `transliterate_node` and `preloadNode` throw by default, so a missing binary never turns into a silent slowdown. You can opt in to a fallback to the pure JS engine (same output as `transliterate`, slower), which logs one `console.warn`:
+
+```ts
+import { setNativeFallback, isNativeAvailable, transliterate_node } from 'lipilekhika/node';
+
+setNativeFallback('js'); // or the env var LIPILEKHIKA_NATIVE_FALLBACK=js
+await transliterate_node('namaskAra', 'Normal', 'Telugu'); // native, or JS if the binary is missing
+
+await isNativeAvailable(); // true / false, never throws
+```
+
+`setNativeFallback('none')` goes back to throwing, and takes precedence over the env var. The `createTypingContext` of `lipilekhika/node` has no fallback: use the one from `lipilekhika/typing`.
+
+### Bundlers and Serverless
+
+The native binaries are in the package at `dist/native/index.<platform>.node` (eg. `index.linux-x64-gnu.node`), next to `dist/esm` and `dist/cjs`, and are loaded at runtime. A deployment needs the binary of the platform it runs on. The setups below are checked on every change in CI (a production build, run from a copy of its output):
+
+| Setup | Native out of the box | What to do |
+| --- | --- | --- |
+| Vercel, SvelteKit `adapter-vercel`, any tool using [`@vercel/nft`](https://github.com/vercel/nft) | ✅ | nothing |
+| Next.js (webpack or Turbopack, the default since Next.js 16; `output: 'standalone'` or Vercel) | only webpack in a single-package app | add the config below to `next.config` (works with both, also in a monorepo) |
+| Nitro / Nuxt (`node-server`) | ✅ | nothing |
+| Vite SSR (dependencies external, the default) | ✅ | nothing |
+| Netlify Functions (`export default`, or `handler` with the default bundler) | ✅ | nothing |
+| Netlify Functions with `node_bundler = "esbuild"` | ❌ | `external_node_modules = ["lipilekhika"]` (`included_files` alone does not do it) |
+| Bundling the package into the output (esbuild, Rollup, Rolldown, webpack, Vite SSR `noExternal`, `bun build`, AWS CDK `NodejsFunction`) | ❌ | keep `lipilekhika` external (eg. CDK `bundling.nodeModules: ['lipilekhika']`), or deploy `node_modules/lipilekhika` with the bundle (found from the working directory), or ship `dist/native` and set `LIPILEKHIKA_NATIVE_LIBRARY_PATH` |
+| Cloudflare Workers / Pages, edge runtimes | never (no native code there) | use [`lipilekhika/wasm`](/getting-started/wasm/#cloudflare-workers-and-vercel-edge); importing `lipilekhika/node` there does not throw, and the JS fallback works |
+
+For Next.js, keep the package out of the server bundle and add the binaries to the traced files (in a monorepo, point the path to the `node_modules` that has `lipilekhika`, eg. `../../node_modules/...`):
+
+```js title="next.config.mjs"
+export default {
+  serverExternalPackages: ['lipilekhika'],
+  outputFileTracingIncludes: { '/**': ['./node_modules/lipilekhika/dist/native/**'] }
+};
+```
+
+- **`LIPILEKHIKA_NATIVE_LIBRARY_PATH`** (or `NAPI_RS_NATIVE_LIBRARY_PATH`) — the full path of the `.node` file to load, in place of the one in the package.
+- Up to 1.1.0 (from 1.0.14) the binaries were not found by file tracers at all (the deployment threw `Missing native Lipilekhika binary`): update to a newer version.
+- For a stack not listed, **exercise a production-like build** before relying on it, and check with `isNativeAvailable()`.

@@ -3,6 +3,7 @@ import { execSync } from 'node:child_process';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { version as PACKAGE_VERSION } from '../package.json';
 
 // this file is supposed to mirror binding/pkg/index.cjs
 // so it needs to be in sync with the generated bindings from binding/src/lib.rs
@@ -161,6 +162,41 @@ function isMusl(): boolean {
 
 // --- End musl detection ---
 
+/** Where the docs explain how to deploy the native binary (bundlers, serverless) */
+export const NATIVE_DEPLOY_DOCS_URL =
+  'https://lipilekhika.in/getting-started/javascript/#bundlers-and-serverless';
+
+/**
+ * An env var, `undefined` where there is no `process.env` (browsers, edge runtimes) or reading it
+ * is not allowed (Deno without `--allow-env` throws)
+ */
+export function readEnv(name: string): string | undefined {
+  try {
+    return typeof process !== 'undefined' ? process.env?.[name] || undefined : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Why the native binding could not be loaded, short, for the one-time fallback warning */
+export type NativeLoadFailure = {
+  reason: 'missing' | 'load-failed' | 'unsupported-platform' | 'unsupported-runtime';
+  /** The binary looked for: `lipilekhika/dist/native/<file>`, or `<ENV_VAR>=<path>` */
+  binary: string | null;
+};
+
+/** An error of {@link loadNativeBinding}, with the {@link NativeLoadFailure} details */
+function loadError(message: string, failure: NativeLoadFailure, cause?: unknown) {
+  const error = new Error(message, cause === undefined ? undefined : { cause });
+  return Object.assign(error, { nativeLoadFailure: failure });
+}
+
+/** The {@link NativeLoadFailure} of an error thrown by {@link loadNativeBinding}, if it is one */
+export function getNativeLoadFailure(error: unknown): NativeLoadFailure | null {
+  const failure = (error as { nativeLoadFailure?: NativeLoadFailure } | null)?.nativeLoadFailure;
+  return failure ?? null;
+}
+
 let nativeBinding: NativeModule | null = null;
 
 export function loadNativeBinding(): NativeModule {
@@ -168,13 +204,23 @@ export function loadNativeBinding(): NativeModule {
     return nativeBinding;
   }
 
-  const nativeBinaryPath = resolveNativeBinaryPath();
+  if (typeof process === 'undefined' || typeof process.platform !== 'string') {
+    throw loadError(
+      'The native Lipilekhika binary needs Node.js, Bun or Deno (no `process` here). ' +
+        "Use transliterate_wasm from 'lipilekhika/wasm', or opt in to the JS fallback: " +
+        "setNativeFallback('js').",
+      { reason: 'unsupported-runtime', binary: null }
+    );
+  }
+
+  const { path: nativeBinaryPath, display } = resolveNativeBinaryPath();
   if (!existsSync(nativeBinaryPath)) {
-    throw new Error(
+    throw loadError(
       `Missing native Lipilekhika binary at ${nativeBinaryPath}. ` +
-        'The package may be incomplete, or a bundler may have omitted the native asset files ' +
-        '(see "Bundlers and serverless" in the README: LIPILEKHIKA_NATIVE_LIBRARY_PATH, or the ' +
-        "opt-in JS fallback, setNativeFallback('js'))."
+        'The package may be incomplete, or a bundler may have left out the native files. ' +
+        `See ${NATIVE_DEPLOY_DOCS_URL} (LIPILEKHIKA_NATIVE_LIBRARY_PATH, or the opt-in JS ` +
+        "fallback: setNativeFallback('js')).",
+      { reason: 'missing', binary: display }
     );
   }
 
@@ -182,9 +228,11 @@ export function loadNativeBinding(): NativeModule {
     nativeBinding = requireNativeBinary(nativeBinaryPath);
     return nativeBinding;
   } catch (cause) {
-    throw new Error(`Failed to load native Lipilekhika binary from ${nativeBinaryPath}.`, {
+    throw loadError(
+      `Failed to load native Lipilekhika binary from ${nativeBinaryPath}.`,
+      { reason: 'load-failed', binary: display },
       cause
-    });
+    );
   }
 }
 
@@ -209,26 +257,38 @@ function requireNativeBinary(nativeBinaryPath: string): NativeModule {
   return nativeModule.exports as NativeModule;
 }
 
-function resolveNativeBinaryPath() {
+/**
+ * The binary to load (`path`), and how to name it in a short message (`display`): the package
+ * location `lipilekhika/dist/native/<file>`, or the env var that set it
+ */
+function resolveNativeBinaryPath(): { path: string; display: string } {
   for (const envVarName of OVERRIDE_ENV_VARS) {
-    const overridePath = process.env[envVarName];
+    const overridePath = readEnv(envVarName);
     if (overridePath) {
-      return overridePath;
+      return { path: overridePath, display: `${envVarName}=${overridePath}` };
     }
   }
 
   const nativeBinaryFileName = getNativeBinaryFileName();
+  const display = `lipilekhika/dist/native/${nativeBinaryFileName}`;
   const nativeDirs = getNativeDirCandidates();
-  for (const nativeDir of nativeDirs) {
+  // then the package installed where the app runs: a bundler that put this module into its output
+  // can have written the build machine's path for it (webpack, eg. in a Next.js deployment, where
+  // the binaries are traced into the deployment's `node_modules`)
+  for (const nativeDir of [...nativeDirs, ...getInstalledNativeDirs()]) {
     const nativeBinaryPath = path.join(nativeDir, nativeBinaryFileName);
     if (existsSync(nativeBinaryPath)) {
-      return nativeBinaryPath;
+      return { path: nativeBinaryPath, display };
     }
   }
 
-  return nativeDirs.length > 0
-    ? path.join(nativeDirs[0], nativeBinaryFileName)
-    : `dist/native/${nativeBinaryFileName} (the module path is unknown)`;
+  return {
+    path:
+      nativeDirs.length > 0
+        ? path.join(nativeDirs[0], nativeBinaryFileName)
+        : `dist/native/${nativeBinaryFileName} (the module path is unknown)`,
+    display
+  };
 }
 
 function getNativeBinaryFileName(): string {
@@ -237,18 +297,20 @@ function getNativeBinaryFileName(): string {
   const platformBinaries = SUPPORTED_BINARY_FILES[platform];
 
   if (!platformBinaries) {
-    throw new Error(
+    throw loadError(
       `Unsupported platform for Lipilekhika native binding: ${process.platform}-${process.arch}. ` +
-        `Supported targets: ${getSupportedTargetList()}.`
+        `Supported targets: ${getSupportedTargetList()}.`,
+      { reason: 'unsupported-platform', binary: `${process.platform}-${process.arch}` }
     );
   }
 
   const archEntry = (platformBinaries as Record<string, string | LinuxBinaryEntry>)[arch];
 
   if (!archEntry) {
-    throw new Error(
+    throw loadError(
       `Unsupported platform for Lipilekhika native binding: ${process.platform}-${process.arch}. ` +
-        `Supported targets: ${getSupportedTargetList()}.`
+        `Supported targets: ${getSupportedTargetList()}.`,
+      { reason: 'unsupported-platform', binary: `${process.platform}-${process.arch}` }
     );
   }
 
@@ -264,6 +326,33 @@ function getSupportedTargetList() {
   return Object.entries(SUPPORTED_BINARY_FILES)
     .flatMap(([platform, arches]) => Object.keys(arches).map((arch) => `${platform}-${arch}`))
     .join(', ');
+}
+
+/**
+ * `node_modules/lipilekhika/dist/native` in the working directory and every directory above it (as
+ * Node.js finds a package), only where that package is this version: the binary of another version
+ * may not match this code
+ */
+function getInstalledNativeDirs(): string[] {
+  const dirs: string[] = [];
+  let dir: string;
+  try {
+    dir = process.cwd();
+  } catch {
+    return dirs;
+  }
+  for (;;) {
+    const packageDir = path.join(dir, 'node_modules', 'lipilekhika');
+    try {
+      const { version } = JSON.parse(readFileSync(path.join(packageDir, 'package.json'), 'utf8'));
+      if (version === PACKAGE_VERSION) dirs.push(path.join(packageDir, 'dist', 'native'));
+    } catch {
+      // not installed here
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) return dirs;
+    dir = parent;
+  }
 }
 
 /**

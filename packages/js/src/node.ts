@@ -1,5 +1,11 @@
 import { getNormalizedScriptName } from './utils/lang_list/script_normalization';
-import { loadNativeBinding, type NativeModule } from './native_binding';
+import {
+  getNativeLoadFailure,
+  loadNativeBinding,
+  NATIVE_DEPLOY_DOCS_URL,
+  readEnv,
+  type NativeModule
+} from './native_binding';
 import type { CustomOptionType } from './transliteration/transliterate';
 import { validate_trans_options } from './utils/validate_trans_options';
 import { validate_text } from './utils/validate_input';
@@ -22,14 +28,18 @@ const loadNativeModule = () => {
  * without the binary, an unsupported platform):
  * - `'none'` (default): it throws
  * - `'js'`: it uses the pure JS engine (`transliterate` from `lipilekhika`, same output, slower),
- *   with a one-time `console.warn`
+ *   with one `console.warn` per process
  */
 export type NativeFallback = 'none' | 'js';
 
 /** The env var that sets the fallback (`LIPILEKHIKA_NATIVE_FALLBACK=js`), see {@link setNativeFallback} */
 const FALLBACK_ENV_VAR = 'LIPILEKHIKA_NATIVE_FALLBACK';
 let nativeFallback: NativeFallback | null = null;
-let fallbackWarned = false;
+/**
+ * Set once the fallback warning was logged: on `globalThis`, so that it is logged once per process
+ * even where both the ESM and the CommonJS build of the package are loaded
+ */
+const FALLBACK_WARNED = Symbol.for('lipilekhika.nativeFallbackWarned');
 
 /**
  * Sets what `transliterate_node` (and `preloadNode`) do when the native binding can not be loaded.
@@ -50,8 +60,27 @@ export function setNativeFallback(fallback: NativeFallback) {
 
 function getNativeFallback(): NativeFallback {
   if (nativeFallback !== null) return nativeFallback;
-  const fromEnv = typeof process !== 'undefined' ? process.env?.[FALLBACK_ENV_VAR] : undefined;
-  return fromEnv?.trim().toLowerCase() === 'js' ? 'js' : 'none';
+  return readEnv(FALLBACK_ENV_VAR)?.trim().toLowerCase() === 'js' ? 'js' : 'none';
+}
+
+/** The one-time warning when the fallback is used: what failed (the binary), and where the fix is */
+function fallbackWarning(error: unknown): string {
+  const failure = getNativeLoadFailure(error);
+  const what =
+    failure?.reason === 'missing'
+      ? `native binary not found: ${failure.binary}`
+      : failure?.reason === 'load-failed'
+        ? `native binary failed to load: ${failure.binary}`
+        : failure?.reason === 'unsupported-platform'
+          ? `no native binary for this platform (${failure.binary})`
+          : failure?.reason === 'unsupported-runtime'
+            ? 'native binaries need Node.js, Bun or Deno'
+            : `native binding failed: ${error instanceof Error ? error.message : String(error)}`;
+  return (
+    `lipilekhika: ${what}\n` +
+    `  transliterate_node uses the slower JS engine (the JS fallback is on). ` +
+    `Fix: ${NATIVE_DEPLOY_DOCS_URL}`
+  );
 }
 
 /**
@@ -63,12 +92,10 @@ async function loadNativeOrFallback(): Promise<NativeModule | null> {
     return await loadNativeModule();
   } catch (error) {
     if (getNativeFallback() !== 'js') throw error;
-    if (!fallbackWarned) {
-      fallbackWarned = true;
-      console.warn(
-        'lipilekhika: the native binding could not be loaded, transliterate_node uses the pure JS ' +
-          `engine (slower). ${error instanceof Error ? error.message : String(error)}`
-      );
+    const flags = globalThis as { [FALLBACK_WARNED]?: boolean };
+    if (!flags[FALLBACK_WARNED]) {
+      flags[FALLBACK_WARNED] = true;
+      console.warn(fallbackWarning(error));
     }
     return null;
   }

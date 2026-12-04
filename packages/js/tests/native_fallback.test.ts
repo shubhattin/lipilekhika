@@ -31,6 +31,8 @@ describe('transliterate_node with a missing native binary', () => {
   });
   beforeEach(() => {
     delete process.env[FALLBACK];
+    // the warning is logged once per process (a flag on globalThis)
+    delete (globalThis as Record<symbol, unknown>)[Symbol.for('lipilekhika.nativeFallbackWarned')];
   });
   afterEach(() => {
     vi.restoreAllMocks();
@@ -58,7 +60,20 @@ describe('transliterate_node with a missing native binary', () => {
     const options = { 'normal_to_brahmic:include_inherent_vowel': true };
     expect(await node.transliterate_node('kamal', 'Normal', 'Devanagari', options)).toBe('कमल');
     expect(warn).toHaveBeenCalledTimes(1);
-    expect(String(warn.mock.calls[0][0])).toContain('pure JS engine');
+    const message = String(warn.mock.calls[0][0]);
+    // short: what failed (the binary looked for), and where the fix is
+    expect(message).toContain(
+      'native binary not found: LIPILEKHIKA_NATIVE_LIBRARY_PATH=/nonexistent/lipilekhika.node'
+    );
+    expect(message).toContain('slower JS engine');
+    expect(message).toContain(
+      'https://lipilekhika.in/getting-started/javascript/#bundlers-and-serverless'
+    );
+    // once per process, also from a fresh copy of the module
+    const again = await freshNode();
+    again.setNativeFallback('js');
+    await again.transliterate_node('ka', 'Normal', 'Devanagari');
+    expect(warn).toHaveBeenCalledTimes(1);
     // the input checks are the same with the fallback
     await expect(node.transliterate_node('ka', 'Normal', 'Nope' as 'Normal')).rejects.toThrow(
       'Invalid script name'

@@ -171,7 +171,7 @@ const ISOLATED_CHECKS = {
   // on the calls, the process is not ended by an unhandled rejection
   'napi missing binary': null,
   // the same with the opt-in JS fallback: `setNativeFallback('js')` (ESM) and
-  // `LIPILEKHIKA_NATIVE_FALLBACK=js` (CommonJS), one warning each
+  // `LIPILEKHIKA_NATIVE_FALLBACK=js` (CommonJS), one warning in all
   'napi js fallback': null,
   // the `browser` build fetches `../lipilekhika.wasm`: Bun can fetch a file URL, Node can not and
   // falls back to the embedded module
@@ -242,7 +242,11 @@ async function isolated(mode) {
     process.env.LIPILEKHIKA_NATIVE_FALLBACK = 'js';
     const cjs_node = createRequire(import.meta.url)('lipilekhika/node');
     check('napi js fallback (cjs)', await cjs_node.transliterate_node(text, from, to), expected);
-    check('napi js fallback: warnings', warnings.length, 2);
+    // once per process, though the ESM and the CommonJS build each fell back
+    check('napi js fallback: warnings', warnings.length, 1);
+    if (!warnings[0].includes('native binary not found: LIPILEKHIKA_NATIVE_LIBRARY_PATH=')) {
+      throw new Error(`napi js fallback: unexpected warning ${JSON.stringify(warnings[0])}`);
+    }
     process.exitCode = 0;
     return;
   }

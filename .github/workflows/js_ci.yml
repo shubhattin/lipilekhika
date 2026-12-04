@@ -91,8 +91,8 @@ jobs:
         working-directory: packages/js
         run: bun run test:package
       # `lipilekhika/node` through bundlers (esbuild, Rollup, Rolldown, webpack, Vite SSR, Bun) and
-      # deployed servers (Next.js standalone with webpack and Turbopack, Nitro): builds, loads, and
-      # the native binary / env var / JS fallback work (see scripts/bundler_check.mjs)
+      # deployed servers (Next.js standalone with webpack and Turbopack, Nitro, Netlify Functions):
+      # builds, loads, and the native binary / env var / JS fallback work (scripts/bundler_check.mjs)
       - name: Bundler Check (packed tarball)
         working-directory: packages/js
         run: bun run test:bundlers
