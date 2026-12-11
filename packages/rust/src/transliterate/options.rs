@@ -6,9 +6,10 @@ use alloc::vec::Vec;
 fn custom_option_script_type_of(
     script_data: &ScriptData,
 ) -> crate::script_data::CustomOptionScriptTypeEnum {
-    match script_data {
-        ScriptData::Brahmic { .. } => crate::script_data::CustomOptionScriptTypeEnum::Brahmic,
-        ScriptData::Other { .. } => crate::script_data::CustomOptionScriptTypeEnum::Other,
+    if script_data.is_brahmic() {
+        crate::script_data::CustomOptionScriptTypeEnum::Brahmic
+    } else {
+        crate::script_data::CustomOptionScriptTypeEnum::Other
     }
 }
 /// also consider the all case for matching
@@ -27,16 +28,15 @@ pub fn get_active_custom_options(
         return CustomOptions::default();
     };
 
-    let from_script_name = &from_script_data.script_name;
-    let to_script_name = &to_script_data.script_name;
-    let custom_options_map = crate::script_data::get_custom_options_map();
+    let from_script_name = from_script_data.script_name;
+    let to_script_name = to_script_data.script_name;
     let mut active = CustomOptions::default();
 
     let from_type = custom_option_script_type_of(from_script_data);
     let to_type = custom_option_script_type_of(to_script_data);
 
     for (key, enabled) in input_options.as_entries() {
-        let Some(option_info) = custom_options_map.get(key) else {
+        let Some(option_info) = crate::script_data::get_custom_option(key) else {
             continue;
         };
 
@@ -72,7 +72,7 @@ pub fn get_active_custom_options(
 #[derive(Debug, Clone)]
 pub struct ResolvedTransliterationRules {
     pub trans_options: CustomOptions,
-    pub custom_rules: Vec<&'static Rule>,
+    pub custom_rules: Vec<Rule>,
 }
 /// Resolves active options once and flattens enabled rules into a single list.
 pub fn resolve_transliteration_rules(
@@ -95,15 +95,14 @@ pub fn resolve_transliteration_rules(
         transliteration_input_options,
     );
 
-    let custom_options_map = crate::script_data::get_custom_options_map();
-    let mut custom_rules: Vec<&'static Rule> = Vec::new();
+    let mut custom_rules: Vec<Rule> = Vec::new();
 
     for (key, enabled) in trans_options.as_entries() {
         if !enabled {
             continue;
         }
-        if let Some(opt) = custom_options_map.get(key) {
-            custom_rules.extend(opt.rules.iter());
+        if let Some(opt) = crate::script_data::get_custom_option(key) {
+            custom_rules.extend(opt.rules());
         }
     }
 

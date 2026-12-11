@@ -1,6 +1,6 @@
+mod blob;
 mod char_table;
 mod custom_options;
-mod data_blob;
 mod schema;
 #[allow(clippy::module_inception)]
 mod script_data;
@@ -9,9 +9,11 @@ mod script_list;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+pub use blob::{Rule, ToReplace};
 pub use char_table::{DIRECT_KRAMA_FLAG, SKIP_CHAR_TAG};
 pub use custom_options::*;
 pub use schema::*;
+pub use script_data::ScriptData;
 pub use script_list::*;
 
 use crate::scripts::Script;
@@ -27,7 +29,6 @@ pub fn get_all_options(from_script: Script, to_script: Script) -> Vec<String> {
     }
     let from_script_data = ScriptData::get_script_data(&from_script);
     let to_script_data = ScriptData::get_script_data(&to_script);
-    let custom_options_map = get_custom_options_map();
     let all_options_enabled = crate::CustomOptions::all_enabled();
 
     let active_options = crate::transliterate::transliterate::get_active_custom_options(
@@ -38,9 +39,9 @@ pub fn get_all_options(from_script: Script, to_script: Script) -> Vec<String> {
 
     // Preserve `custom_options.json` order by filtering in that key order.
     let mut ordered: Vec<String> = Vec::new();
-    for key in custom_options_map.keys() {
-        if active_options.get(key.as_str()).unwrap_or(false) {
-            ordered.push(key.clone());
+    for key in crate::CustomOptions::KEYS {
+        if active_options.get(key).unwrap_or(false) {
+            ordered.push(String::from(*key));
         }
     }
 

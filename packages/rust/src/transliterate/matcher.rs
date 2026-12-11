@@ -32,19 +32,11 @@ fn sign_has_base(script_data: &ScriptData, cursor: &InputTextCursor, index: usiz
         // a vowel sign or vowel written as its parts (ௌ as ெ + ௗ): the text of the last two
         let map_index =
             script_data.text_to_krama_map_index(cursor.slice(end.checked_sub(2)?, end)?, false)?;
-        usize::try_from(
-            *script_data.text_to_krama_map[map_index]
-                .1
-                .krama
-                .as_ref()?
-                .last()?,
-        )
-        .ok()
+        usize::try_from(*script_data.text_to_krama_map.krama(map_index)?.last()?).ok()
     });
     krama_index
-        .and_then(|i| script_data.krama_text_arr.get(i))
-        .and_then(|(_, li)| *li)
-        .and_then(|li| script_data.list.get(li as usize))
+        .and_then(|i| script_data.krama_meta.get(i))
+        .and_then(|m| m.kind)
         .is_some_and(|k| k.is_vyanjana() || k.is_svara() || k.is_matra())
 }
 
@@ -60,10 +52,9 @@ pub(super) fn only_read_in_longer_text(
         return false;
     };
     let has_krama = |i: usize| {
-        script_data.text_to_krama_map[i]
-            .1
-            .krama
-            .as_ref()
+        script_data
+            .text_to_krama_map
+            .krama(i)
             .is_some_and(|krama| krama.iter().any(|&k| k != -1))
     };
     let mut map_index = script_data.text_to_krama_map_char_index(ch, false);
@@ -75,7 +66,7 @@ pub(super) fn only_read_in_longer_text(
     while let Some(i) = map_index {
         let Some(next_idx) = cursor
             .peek_at(end)
-            .and_then(|c| script_data.text_to_krama_map[i].1.next_transitions.get(c))
+            .and_then(|c| script_data.text_to_krama_map.next_transitions(i).get(c))
         else {
             break;
         };
@@ -156,9 +147,9 @@ where
     ) -> Option<usize> {
         let mark = self.cursor.peek_at(end_index)?;
         if !is_latin_combining_mark(mark)
-            || self.text_to_krama_map[match_index]
-                .1
-                .next_transitions
+            || self
+                .text_to_krama_map
+                .next_transitions(match_index)
                 .contains(mark)
         {
             return None;
@@ -168,7 +159,7 @@ where
         let head_index = self
             .lookup_data
             .text_to_krama_map_index(head, self.use_typing_map)?;
-        if !is_fully_read_krama(self.text_to_krama_map[head_index].1.krama.as_deref()) {
+        if !is_fully_read_krama(self.text_to_krama_map.krama(head_index)) {
             return None;
         }
         self.lookup_data.text_to_krama_map_index(
@@ -206,7 +197,7 @@ where
             else {
                 return TextMatch::NONE;
             };
-            let potential_match = &text_to_krama_map[match_index].1;
+            let potential_match = text_to_krama_map.get(match_index);
 
             if check_vowel_retraction
                 && let Some(krama) = &potential_match.krama
@@ -297,17 +288,16 @@ where
 
         loop {
             let end_index = text_index + scan_units + 1;
-            let potential_match = &text_to_krama_map[match_index].1;
-
-            let next_transitions = &potential_match.next_transitions;
+            let single_krama = text_to_krama_map.entry(match_index).single_krama;
+            let next_transitions = &text_to_krama_map.next_transitions(match_index);
 
             // vowel retraction support (kAUM etc.)
             if check_vowel_retraction
                 && (last_valid_vowel_match_index.is_some() || !next_transitions.is_empty())
             {
-                if potential_match.single_krama >= 0 {
+                if single_krama >= 0 {
                     let is_single_vowel = to_script_data
-                        .krama_kind(potential_match.single_krama)
+                        .krama_kind(single_krama)
                         .is_some_and(|t| t.is_svara() || t.is_matra());
                     if is_single_vowel {
                         last_valid_vowel_match_index = Some(match_index);
@@ -318,7 +308,7 @@ where
                         };
                     }
                 } else if last_valid_vowel_match_index.is_some()
-                    && let Some(krama) = &potential_match.krama
+                    && let Some(krama) = text_to_krama_map.krama(match_index)
                     && krama.first().is_some_and(|&id| id >= 0)
                 {
                     return TextMatch {
@@ -347,7 +337,7 @@ where
                             superscript: Some(superscript),
                         };
                     }
-                    let char_to_search = text_to_krama_map[match_index].0.as_str();
+                    let char_to_search = text_to_krama_map.text(match_index);
                     if let Some(index) = self.ta_ext_split_before_halant_matra(
                         halant,
                         next_transitions,
@@ -407,11 +397,11 @@ where
                 .cursor
                 .peek_at(text_index - 1)
                 .is_some_and(is_word_char)
-            || text_to_krama_map[match_index].1.krama.as_deref() != Some(&[OM_KRAMA_INDEX])
+            || text_to_krama_map.krama(match_index) != Some(&[OM_KRAMA_INDEX])
         {
             return match_index;
         }
-        let matched_text = text_to_krama_map[match_index].0.as_str();
+        let matched_text = text_to_krama_map.text(match_index);
         matched_text
             .char_indices()
             .rev()
@@ -420,9 +410,7 @@ where
             .find_map(|end| {
                 self.lookup_data
                     .text_to_krama_map_index(&matched_text[..end], self.use_typing_map)
-                    .filter(|&index| {
-                        is_fully_read_krama(text_to_krama_map[index].1.krama.as_deref())
-                    })
+                    .filter(|&index| is_fully_read_krama(text_to_krama_map.krama(index)))
             })
             .unwrap_or(match_index)
     }

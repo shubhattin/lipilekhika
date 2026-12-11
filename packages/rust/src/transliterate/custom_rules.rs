@@ -185,9 +185,9 @@ where
                         continue;
                     }
                     self.apply_direct_replace_rule(
-                        to_replace,
+                        *to_replace,
                         replace_with,
-                        replace_text.as_ref(),
+                        *replace_text,
                         matches!(check_in, Some(CheckInEnum::Output)),
                         next_index,
                         next_in_match,
@@ -294,9 +294,9 @@ where
     /// `direct_replace`: the end of the result is one of the `to_replace` groups
     fn apply_direct_replace_rule(
         &mut self,
-        to_replace: &[alloc::vec::Vec<i16>],
+        to_replace: crate::script_data::ToReplace,
         replace_with: &[i16],
-        replace_text: Option<&String>,
+        replace_text: Option<&'static str>,
         check_in_output: bool,
         next_index: isize,
         next_in_match: Option<i16>,
@@ -330,7 +330,7 @@ where
             }
             if let Some(replace_text) = replace_text {
                 self.result
-                    .rewrite_tail_pieces(matched.matched_len, slice::from_ref(replace_text));
+                    .rewrite_tail_pieces(matched.matched_len, slice::from_ref(&replace_text));
             } else {
                 let pieces = lookup_data.replace_with_pieces(replace_with);
                 self.result

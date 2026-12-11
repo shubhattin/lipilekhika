@@ -20,6 +20,7 @@ import { execSync } from 'child_process';
 import { BMP_CODE_LAST_INDEX, LEAD_SURROGATE_RANGE } from './utils/non_bmp';
 import { type TransOptionsType, CustomOptionsInput } from './custom_options_input';
 import { ALTERNATE_TO_SCRIPT_MAP } from './lang_list/script_normalization';
+import { encodeLipiData } from './lipi_data_bin';
 import {
   lang_list_obj,
   script_list_obj,
@@ -919,6 +920,27 @@ async function make_custom_option_json() {
   fs.writeFileSync(CUSTOM_OPTIONS_OUT_FOLDER, jsonOutput);
 }
 
+/** `lipi_data.bin` (see `lipi_data_bin.ts`): written to output/ and into the packages that
+ * embed it (committed there), rewritten only when its content changes */
+function write_lipi_data_bin() {
+  const scripts: OutputScriptData[] = SCRIPT_LIST.map((script) =>
+    JSON.parse(fs.readFileSync(path.resolve(OUT_FOLDER, `${script}.json`), 'utf-8'))
+  );
+  const customOptions = JSON.parse(fs.readFileSync(CUSTOM_OPTIONS_OUT_FOLDER, 'utf-8'));
+  const bin = encodeLipiData(scripts, customOptions);
+  fs.writeFileSync(path.resolve(OUTPUT_DIR, 'lipi_data.bin'), bin);
+  for (const target of [path.resolve(PACKAGES_DIR, 'rust/src/generated/lipi_data.bin')]) {
+    const rel = path.relative(PACKAGES_DIR, target);
+    if (fs.existsSync(target) && Buffer.from(bin).equals(fs.readFileSync(target))) {
+      console.log(`unchanged  ${rel}`);
+      continue;
+    }
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, bin);
+    console.log(chalk.green(`updated    ${rel}`));
+  }
+}
+
 /** The JS package imports the JSON files from its `src` (gitignored there) */
 function copy_js_script_data() {
   const js_src = path.resolve(PACKAGES_DIR, 'js/src');
@@ -1082,6 +1104,7 @@ async function main() {
   }
   // Always copy/generate downstream artifacts even if formatting fails.
   copy_js_script_data();
+  write_lipi_data_bin();
   await copy_script_data_json();
   generate_python_types_py();
 }

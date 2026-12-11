@@ -1,23 +1,84 @@
 use core::ops::Deref;
-use hashbrown::HashMap;
 
 use crate::scripts::ScriptListEnum;
-use alloc::string::String;
 
-use super::char_table::{CharIndexTable, DIRECT_KRAMA_FLAG, SKIP_CHAR_TAG};
-use super::data_blob::get_lipi_data;
-use super::schema::{
-    CommonScriptAttr, CompactMapEntry, KRAMA_FLAG_HALANT, KRAMA_FLAG_NUQTA, KramaKind, KramaMeta,
-    ListMeta, NextTransitions, ScriptData, TextToKramaMap,
-};
+use super::blob::{CustomChars, Overflow, get_lipi_data, hash_lookup};
+use super::char_table::CharIndexTable;
+use super::schema::{CompactMapEntry, KramaMeta, ListKind, ListMeta, MapTable};
+
+/// The data of a script, read in place from the embedded `lipi_data.bin` (see `blob.rs`):
+/// every field is a view of it, the lookup tables included (built ahead of time by
+/// `lipi_data_bin.ts`).
+#[derive(Debug)]
+pub struct CommonScriptAttr {
+    pub script_name: &'static str,
+    #[allow(dead_code)]
+    pub script_id: u8,
+    pub text_to_krama_map: MapTable,
+    pub typing_text_to_krama_map: MapTable,
+    pub custom_script_chars_arr: CustomChars,
+
+    pub krama_text_char_lookup: CharIndexTable,
+    pub text_to_krama_char_lookup: CharIndexTable,
+    pub typing_text_to_krama_char_lookup: CharIndexTable,
+    /// Combined single-char lookup for non-typing transliteration:
+    /// - `0..DIRECT_KRAMA_FLAG`: index in `text_to_krama_map`
+    /// - `DIRECT_KRAMA_FLAG..SKIP_CHAR_TAG`: direct index in `krama_text_arr` (low 15 bits)
+    /// - `SKIP_CHAR_TAG`: passthrough skip char
+    /// - `EMPTY`: not present in either table
+    pub combined_char_lookup: CharIndexTable,
+    /// Combined single-char lookup for typing mode (`Normal -> self`):
+    /// - `0..DIRECT_KRAMA_FLAG`: index in `typing_text_to_krama_map`
+    /// - `DIRECT_KRAMA_FLAG..SKIP_CHAR_TAG`: direct index in `Normal`'s `krama_text_arr`
+    /// - `SKIP_CHAR_TAG`: passthrough skip char
+    /// - `EMPTY`: not present in either table
+    pub typing_combined_char_lookup: CharIndexTable,
+    /// text -> first index, of the texts of more than one character (or none): one character
+    /// is looked up in the char tables
+    pub(super) krama_hash: &'static [u16],
+    pub(super) map_hash: &'static [u16],
+    pub(super) typing_hash: &'static [u16],
+    /// text -> first index, of all the texts
+    pub(super) custom_hash: &'static [u16],
+
+    /// The hot fields of `text_to_krama_map`
+    pub compact_map: &'static [CompactMapEntry],
+    /// The hot fields of `typing_text_to_krama_map`
+    pub compact_typing_map: &'static [CompactMapEntry],
+    /// Overflow transitions for `CompactMapEntry` items with >2 outgoing transitions.
+    pub overflow_transitions: Overflow,
+    /// Index in `text_to_krama_map` of a sign written as a consonant + halant (the Tamil
+    /// anusvAra ம்). Where the sign cannot be it is that consonant + halant.
+    pub dead_consonant_sign_index: Option<usize>,
+    /// The UTF-8 texts of the file (`krama_meta` points into them), ending with 8 NUL bytes
+    pub krama_text_blob: &'static str,
+    /// Per krama entry: its text, `ListKind`, svara mAtrA, halant flag (`krama_text_arr`)
+    pub krama_meta: &'static [KramaMeta],
+    /// Per `list` entry
+    pub list_meta: &'static [ListMeta],
+}
+
+#[derive(Debug)]
+pub enum ScriptData {
+    Brahmic {
+        common_script_attr: CommonScriptAttr,
+        #[allow(dead_code)]
+        schwa_property: bool,
+        halant: &'static str,
+        nuqta: Option<&'static str>,
+    },
+    Other {
+        common_script_attr: CommonScriptAttr,
+        #[allow(dead_code)]
+        schwa_character: &'static str,
+    },
+}
 
 impl Deref for ScriptData {
     type Target = CommonScriptAttr;
     /// Acts as a trick to access the common attributes as the compiles performs
     /// auto deref, eg :- data.script_id -> (*data).deref().script_id.
-    ///
-    /// avoids calling the `self.get_common_attr`. Acts as a shorthand.
-    /// Does not seem to have any performance issues so keeping it.
+    #[inline(always)]
     fn deref(&self) -> &Self::Target {
         match &self {
             ScriptData::Brahmic {
@@ -30,326 +91,57 @@ impl Deref for ScriptData {
     }
 }
 
-impl ScriptData {
-    #[allow(dead_code)]
-    pub fn get_common_attr(&self) -> &CommonScriptAttr {
-        match self {
-            ScriptData::Brahmic {
-                common_script_attr, ..
-            }
-            | ScriptData::Other {
-                common_script_attr, ..
-            } => common_script_attr,
-        }
-    }
-
-    pub fn get_common_attr_mut(&mut self) -> &mut CommonScriptAttr {
-        match self {
-            ScriptData::Brahmic {
-                common_script_attr, ..
-            }
-            | ScriptData::Other {
-                common_script_attr, ..
-            } => common_script_attr,
-        }
-    }
-
-    pub fn init_lookups(&mut self) {
-        fn single_char(text: &str) -> Option<char> {
-            let mut chars = text.chars();
-            let ch = chars.next()?;
-            chars.next().is_none().then_some(ch)
-        }
-        fn char_table<'a>(keys: impl Iterator<Item = &'a String>) -> CharIndexTable {
-            CharIndexTable::from_entries(
-                keys.enumerate()
-                    .filter_map(|(i, text)| single_char(text).map(|ch| (ch, i))),
-            )
-        }
-
-        let (halant, nuqta) = match self {
-            ScriptData::Brahmic { halant, nuqta, .. } => (Some(halant.clone()), nuqta.clone()),
-            _ => (None, None),
-        };
-        let attr = self.get_common_attr_mut();
-
-        // a sign written as a consonant + halant (the Tamil anusvAra ம்)
-        attr.dead_consonant_sign_index = halant.as_deref().and_then(|halant| {
-            let list_item = |krama_index: Option<usize>| {
-                krama_index
-                    .and_then(|i| attr.krama_text_arr.get(i))
-                    .and_then(|(_, li)| *li)
-                    .and_then(|li| attr.list.get(li as usize))
-            };
-            attr.text_to_krama_map.iter().position(|(text, map)| {
-                let Some(&[sign]) = map.krama.as_deref() else {
-                    return false;
-                };
-                if list_item(usize::try_from(sign).ok()).is_some_and(|k| k.is_vyanjana()) {
-                    return false;
-                }
-                text.strip_suffix(halant).is_some_and(|consonant| {
-                    single_char(consonant).is_some()
-                        && list_item(attr.krama_text_arr.iter().position(|(t, _)| t == consonant))
-                            .is_some_and(|k| k.is_vyanjana())
-                })
-            })
-        });
-
-        let list_meta: alloc::vec::Vec<ListMeta> = attr.list.iter().map(ListMeta::of).collect();
-        let total_krama_bytes: usize = attr.krama_text_arr.iter().map(|(t, _)| t.len()).sum();
-        // Reserve 8 trailing NUL bytes so `push_krama_meta_fast` can safely perform a single
-        // unaligned 8-byte read for any krama entry with `text_len <= 8`.
-        let mut blob = String::with_capacity(total_krama_bytes + 8);
-        let mut krama_meta = alloc::vec::Vec::with_capacity(attr.krama_text_arr.len());
-        let halant_ref = halant.as_deref();
-        let nuqta_ref = nuqta.as_deref();
-        for (text, list_ref) in &attr.krama_text_arr {
-            let text_offset =
-                u16::try_from(blob.len()).expect("krama_text_blob offset must fit in u16");
-            let text_len = u8::try_from(text.len()).expect("krama text length must fit in u8");
-            blob.push_str(text);
-            let lm = list_ref
-                .and_then(|li| list_meta.get(li as usize).copied())
-                .unwrap_or(ListMeta::EMPTY);
-            let mut flags = 0u16;
-            if halant_ref == Some(text.as_str()) {
-                flags |= KRAMA_FLAG_HALANT;
-            }
-            if nuqta_ref == Some(text.as_str()) {
-                flags |= KRAMA_FLAG_NUQTA;
-            }
-            krama_meta.push(KramaMeta {
-                text_offset,
-                text_len,
-                kind: lm.kind,
-                matra_krama_idx: lm.matra_krama_idx,
-                flags,
-            });
-        }
-        blob.push_str("\0\0\0\0\0\0\0\0");
-        attr.list_meta = list_meta.into_boxed_slice();
-        attr.krama_text_blob = blob.into_boxed_str();
-        attr.krama_meta = krama_meta.into_boxed_slice();
-
-        let mut krama_text_lookup = HashMap::with_capacity(attr.krama_text_arr.len());
-        for (i, (text, _)) in attr.krama_text_arr.iter().enumerate() {
-            krama_text_lookup.entry(text.clone()).or_insert(i);
-        }
-        attr.krama_text_lookup = krama_text_lookup;
-        attr.krama_text_char_lookup = char_table(attr.krama_text_arr.iter().map(|(t, _)| t));
-
-        let mut text_to_krama_lookup = HashMap::with_capacity(attr.text_to_krama_map.len());
-        for (i, (text, _)) in attr.text_to_krama_map.iter().enumerate() {
-            text_to_krama_lookup.entry(text.clone()).or_insert(i);
-        }
-        attr.text_to_krama_lookup = text_to_krama_lookup;
-        attr.text_to_krama_char_lookup = char_table(attr.text_to_krama_map.iter().map(|(t, _)| t));
-        // Combined table: unconditional skip chars win first, then text_to_krama_map entries,
-        // then tagged direct krama indices, and finally `~` as a skip char if not in either map.
-        const ALWAYS_SKIP_CHARS: [char; 9] = [' ', '\n', '\r', '\t', ',', '!', '@', '?', '%'];
-        attr.combined_char_lookup = CharIndexTable::from_entries(
-            ALWAYS_SKIP_CHARS
-                .into_iter()
-                .map(|ch| (ch, SKIP_CHAR_TAG as usize))
-                .chain(
-                    attr.text_to_krama_map
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, (t, _))| single_char(t).map(|ch| (ch, i))),
-                )
-                .chain(
-                    attr.krama_text_arr
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, (t, _))| {
-                            single_char(t).map(|ch| (ch, i | DIRECT_KRAMA_FLAG as usize))
-                        }),
-                )
-                .chain(core::iter::once(('~', SKIP_CHAR_TAG as usize))),
-        );
-
-        let mut typing_text_to_krama_lookup =
-            HashMap::with_capacity(attr.typing_text_to_krama_map.len());
-        for (i, (text, _)) in attr.typing_text_to_krama_map.iter().enumerate() {
-            typing_text_to_krama_lookup.entry(text.clone()).or_insert(i);
-        }
-        attr.typing_text_to_krama_lookup = typing_text_to_krama_lookup;
-        attr.typing_text_to_krama_char_lookup =
-            char_table(attr.typing_text_to_krama_map.iter().map(|(t, _)| t));
-
-        fn init_map_entries(
-            entries: &mut [(String, TextToKramaMap)],
-            lookup: &HashMap<String, usize>,
-            krama_lookup: Option<&HashMap<String, usize>>,
-            overflow_transitions: &mut alloc::vec::Vec<NextTransitions>,
-        ) -> alloc::boxed::Box<[CompactMapEntry]> {
-            let mut key_buf = String::new();
-            let mut trans_buf: alloc::vec::Vec<(char, usize)> = alloc::vec::Vec::new();
-            let mut compact = alloc::vec::Vec::with_capacity(entries.len());
-            for (text, map) in entries.iter_mut() {
-                map.char_len = text.chars().count() as u8;
-                map.has_next = map.next.as_ref().is_some_and(|n| !n.is_empty());
-                map.single_krama = match map.krama.as_deref() {
-                    Some(&[k]) if k >= 0 => k,
-                    _ => -1,
-                };
-                map.krama_kind = match map.krama.as_deref() {
-                    None => KramaKind::None,
-                    Some(krama) if krama.iter().any(|&k| k != -1) => KramaKind::HasOutput,
-                    Some(krama) if krama.contains(&-1) => KramaKind::PrefixOnly,
-                    Some(_) => KramaKind::None,
-                };
-                map.fallback_krama_idx = if map.krama_kind == KramaKind::None {
-                    krama_lookup
-                        .and_then(|kl| kl.get(text.as_str()).copied())
-                        .map_or(-1, |idx| idx as i16)
-                } else {
-                    -1
-                };
-                trans_buf.clear();
-                for next_s in map.next.iter().flatten() {
-                    if let Some(ch) = single_char(next_s) {
-                        key_buf.clear();
-                        key_buf.push_str(text);
-                        key_buf.push(ch);
-                        if let Some(&next_idx) = lookup.get(key_buf.as_str()) {
-                            trans_buf.push((ch, next_idx));
-                        }
-                    }
-                }
-                let (t0_char, t0_target) = trans_buf
-                    .first()
-                    .map_or((CompactMapEntry::NO_CHAR, 0), |&(c, idx)| {
-                        (c as u32, idx as u16)
-                    });
-                let (t1_char, t1_target) = trans_buf
-                    .get(1)
-                    .map_or((CompactMapEntry::NO_CHAR, 0), |&(c, idx)| {
-                        (c as u32, idx as u16)
-                    });
-                let overflow_idx = if trans_buf.len() > 2 {
-                    let idx = u16::try_from(overflow_transitions.len())
-                        .expect("overflow_transitions index must fit in u16");
-                    overflow_transitions.push(NextTransitions::from_entries(&trans_buf[2..]));
-                    idx
-                } else {
-                    u16::MAX
-                };
-                let mut flags = 0u8;
-                if map.has_next {
-                    flags |= CompactMapEntry::FLAG_HAS_NEXT;
-                }
-                if !trans_buf.is_empty() {
-                    flags |= CompactMapEntry::FLAG_HAS_TRANS;
-                }
-                compact.push(CompactMapEntry {
-                    t0_char,
-                    t1_char,
-                    t0_target,
-                    t1_target,
-                    overflow_idx,
-                    single_krama: map.single_krama,
-                    fallback_list_ref: map.fallback_list_ref.unwrap_or(-1),
-                    fallback_krama_idx: map.fallback_krama_idx,
-                    custom_back_ref: map.custom_back_ref.unwrap_or(-1),
-                    krama_kind: map.krama_kind,
-                    flags,
-                });
-                map.next_transitions = NextTransitions::from_entries(&trans_buf);
-            }
-            compact.into_boxed_slice()
-        }
-        let mut overflow_transitions = alloc::vec::Vec::new();
-        attr.compact_map = init_map_entries(
-            &mut attr.text_to_krama_map,
-            &attr.text_to_krama_lookup,
-            Some(&attr.krama_text_lookup),
-            &mut overflow_transitions,
-        );
-        attr.compact_typing_map = init_map_entries(
-            &mut attr.typing_text_to_krama_map,
-            &attr.typing_text_to_krama_lookup,
-            None,
-            &mut overflow_transitions,
-        );
-        attr.overflow_transitions = overflow_transitions.into_boxed_slice();
-
-        let mut custom_script_chars_lookup =
-            HashMap::with_capacity(attr.custom_script_chars_arr.len());
-        for (i, (text, _, _)) in attr.custom_script_chars_arr.iter().enumerate() {
-            custom_script_chars_lookup.entry(text.clone()).or_insert(i);
-        }
-        attr.custom_script_chars_lookup = custom_script_chars_lookup;
-    }
-
-    /// Completes typing-mode lookups that depend on `Normal`'s krama table (`typing_combined_char_lookup`
-    /// and `fallback_krama_idx` on `typing_text_to_krama_map` / `compact_typing_map`).
-    pub fn init_typing_lookups(
-        &mut self,
-        normal_krama_text_arr: &[(String, Option<i16>)],
-        normal_krama_lookup: &HashMap<String, usize>,
-    ) {
-        fn single_char(text: &str) -> Option<char> {
-            let mut chars = text.chars();
-            let ch = chars.next()?;
-            chars.next().is_none().then_some(ch)
-        }
-        const ALWAYS_SKIP_CHARS: [char; 9] = [' ', '\n', '\r', '\t', ',', '!', '@', '?', '%'];
-        let attr = self.get_common_attr_mut();
-
-        attr.typing_combined_char_lookup = CharIndexTable::from_entries(
-            ALWAYS_SKIP_CHARS
-                .into_iter()
-                .map(|ch| (ch, SKIP_CHAR_TAG as usize))
-                .chain(
-                    attr.typing_text_to_krama_map
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, (t, _))| single_char(t).map(|ch| (ch, i))),
-                )
-                .chain(
-                    normal_krama_text_arr
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, (t, _))| {
-                            single_char(t).map(|ch| (ch, i | DIRECT_KRAMA_FLAG as usize))
-                        }),
-                )
-                .chain(core::iter::once(('~', SKIP_CHAR_TAG as usize))),
-        );
-
-        for ((text, map), compact) in attr
-            .typing_text_to_krama_map
-            .iter_mut()
-            .zip(attr.compact_typing_map.iter_mut())
-        {
-            if map.krama_kind == KramaKind::None {
-                let idx = normal_krama_lookup
-                    .get(text.as_str())
-                    .copied()
-                    .map_or(-1, |i| i as i16);
-                map.fallback_krama_idx = idx;
-                compact.fallback_krama_idx = idx;
-            }
-        }
-    }
+/// The character of a text of exactly one character
+#[inline(always)]
+fn single_char(text: &str) -> Option<char> {
+    let mut chars = text.chars();
+    let ch = chars.next()?;
+    chars.as_str().is_empty().then_some(ch)
 }
 
 impl ScriptData {
-    /// Returns the (lazily decoded) data of `script`.
-    ///
-    /// All scripts are decoded together from the embedded blob on first use.
+    /// Returns the data of `script` (all scripts are checked and viewed together on first use).
     #[inline]
     pub fn get_script_data(script: &ScriptListEnum) -> &'static ScriptData {
         &get_lipi_data().script_data[*script as usize]
     }
 
+    #[inline]
+    pub fn is_brahmic(&self) -> bool {
+        matches!(self, ScriptData::Brahmic { .. })
+    }
+
+    /// The texts of `krama_text_arr` with the kind of their list item
+    pub fn krama_texts(&self) -> impl Iterator<Item = (&'static str, Option<ListKind>)> + '_ {
+        (0..self.krama_meta.len()).map(|i| {
+            let m = self.krama_meta[i];
+            let start = m.text_offset as usize;
+            (
+                &self.krama_text_blob[start..start + m.text_len as usize],
+                m.kind,
+            )
+        })
+    }
+
+    /// The first index of `text` in the (typing) text to krama map
+    #[inline]
     pub fn text_to_krama_map_index(&self, text: &str, use_typing_map: bool) -> Option<usize> {
-        if use_typing_map {
-            self.typing_text_to_krama_lookup.get(text).copied()
+        let (map, hash, chars) = if use_typing_map {
+            (
+                &self.typing_text_to_krama_map,
+                self.typing_hash,
+                &self.typing_text_to_krama_char_lookup,
+            )
         } else {
-            self.text_to_krama_lookup.get(text).copied()
+            (
+                &self.text_to_krama_map,
+                self.map_hash,
+                &self.text_to_krama_char_lookup,
+            )
+        };
+        match single_char(text) {
+            Some(ch) => chars.get(ch),
+            None => hash_lookup(hash, text, |i| map.text(i)),
         }
     }
 
@@ -363,7 +155,32 @@ impl ScriptData {
     }
 
     pub fn custom_script_char_index_of_text(&self, text: &str) -> Option<usize> {
-        self.custom_script_chars_lookup.get(text).copied()
+        let customs = self.custom_script_chars_arr;
+        hash_lookup(self.custom_hash, text, |i| customs.text(i))
+    }
+
+    /// The first index of `text` in `krama_text_arr`
+    #[inline]
+    pub fn krama_index_of_text(&self, text: &str) -> Option<usize> {
+        match single_char(text) {
+            Some(ch) => self.krama_text_char_lookup.get(ch),
+            None => hash_lookup(self.krama_hash, text, |i| self.krama_text_static(i)),
+        }
+    }
+
+    #[inline]
+    pub fn krama_index_of_char(&self, ch: char) -> Option<usize> {
+        self.krama_text_char_lookup.get(ch)
+    }
+
+    /// The text of krama `idx` (which must be in bounds)
+    #[inline(always)]
+    fn krama_text_static(&self, idx: usize) -> &'static str {
+        let meta = self.krama_meta[idx];
+        let start = meta.text_offset as usize;
+        let blob: &'static str = self.krama_text_blob;
+        // SAFETY: checked at load (`blob::check_texts`): in bounds, on char boundaries.
+        unsafe { blob.get_unchecked(start..start + meta.text_len as usize) }
     }
 }
 
@@ -381,6 +198,50 @@ mod tests {
             let data = ScriptData::get_script_data(&script);
             assert_eq!(data.script_name, *name);
             assert_eq!(data.script_id, *id);
+        }
+    }
+
+    /// The lookups agree with a scan of the texts (first index wins), for every key
+    #[test]
+    fn lookups_find_the_first_index_of_every_text() {
+        for (name, _) in SCRIPTS {
+            let data = ScriptData::get_script_data(&ScriptListEnum::from_str(name).unwrap());
+            let kramas: alloc::vec::Vec<&str> = data.krama_texts().map(|(t, _)| t).collect();
+            for (i, t) in kramas.iter().enumerate() {
+                let first = kramas.iter().position(|x| x == t).unwrap();
+                assert_eq!(
+                    data.krama_index_of_text(t),
+                    Some(first),
+                    "{name} krama {i} {t:?}"
+                );
+            }
+            for typing in [false, true] {
+                let map = if typing {
+                    data.typing_text_to_krama_map
+                } else {
+                    data.text_to_krama_map
+                };
+                let texts: alloc::vec::Vec<&str> = map.iter().map(|m| m.text).collect();
+                for t in &texts {
+                    let first = texts.iter().position(|x| x == t).unwrap();
+                    assert_eq!(
+                        data.text_to_krama_map_index(t, typing),
+                        Some(first),
+                        "{name} typing={typing} {t:?}"
+                    );
+                }
+            }
+            let customs = data.custom_script_chars_arr;
+            for i in 0..customs.len() {
+                let t = customs.text(i);
+                let first = (0..customs.len()).find(|&j| customs.text(j) == t);
+                assert_eq!(
+                    data.custom_script_char_index_of_text(t),
+                    first,
+                    "{name} {t:?}"
+                );
+            }
+            assert_eq!(data.krama_index_of_text("\u{10FFFF}xyz"), None);
         }
     }
 }

@@ -139,11 +139,25 @@ Five shared algorithmic & data-layout optimizations power Rust, Go, and JS alike
 
 ## 6. Load-Time & Memory Trade-offs
 
-All derived lookup tables are built **once per script on first load** (and cached for the lifetime of the process), keeping the serialized script data tiny (`lipi_data.bin` is only **69 KB**):
+**Rust (and everything built on it: Python, WASM, N-API, Kotlin, Dart)** reads its script data in place. `lipi_data.bin` already holds every lookup table in the layout the engine uses: the combined char tables, the compact trie entries, the hash tables, krama metadata, and the custom option rules. It is embedded 8-byte aligned and validated once, and the engine borrows `&'static` slices straight from it. Nothing is decoded and nothing is built per script. The format is described in [`lipi_data_bin.ts`](../lipi_script_data/src/lipi_data_bin.ts), which writes the file.
 
-- **Total added RAM (all 24 scripts loaded):** ~180 KB in Rust, ~216 KB in Go, ~158 KB in JS (or ~12–15 KB for a typical 2-script pair in JS, since scripts load lazily on demand).
-- **One-time init cost (all 24 scripts):** ~1–2 ms in Rust, ~8 ms in Go, ~20 ms in JS (~0.8 ms/script).
-- **Why not pre-serialize these tables?** Serializing ~180 KB of sparse 128-slot `u16` tables would **~3.5× the size** of `lipi_data.bin` / WASM / npm bundles (slower to download and parse than computing from L1-resident data in microseconds) and would prevent each language from choosing its own optimal in-memory layout (e.g. Rust's padded blob vs. JS's SoA TypedArrays).
+| Rust, all 24 scripts | Before (bincode + tables built on load) | Now (read in place) |
+| --- | --- | --- |
+| `lipi_data.bin` raw / gzip / brotli | 70 KB / 17 KB / 11 KB | 231 KB / 36 KB / 25 KB |
+| WASM raw / gzip / brotli | 315 KB / 108 KB / 84 KB | 366 KB / 96 KB / 74 KB |
+| Heap allocations on first call (`namaste`, Normal → Devanagari) | 24,960 (1.72 MB) | 5 (17 KB) |
+| Live heap after loading every script | 1.53 MB | 19 KB |
+| First call (cold process) | ~2.4 ms | ~0.1 ms |
+| First call (WASM in Node) | ~37 ms | ~8.5 ms |
+| WASM linear memory after loading every script | 2.5 MB | 1.3 MB |
+
+The WASM binary compresses smaller even though the data grew. The bincode/serde decoder and the table-building code are gone, and the tables (mostly empty 128-slot `u16` blocks) compress well.
+
+**Go and JS** still build their derived tables **once per script on first load** and cache them for the lifetime of the process:
+
+- **Total added RAM (all 24 scripts loaded):** ~216 KB in Go, ~158 KB in JS (or ~12–15 KB for a typical 2-script pair in JS, since scripts load lazily on demand).
+- **One-time init cost (all 24 scripts):** ~8 ms in Go, ~20 ms in JS (~0.8 ms/script).
+- **Why not pre-serialize there too?** Shipping the tables would grow the npm bundle by several times. The tables are cheap to compute from L1-resident data in microseconds, and each language keeps its own in-memory layout (JS's SoA TypedArrays). Go's embedded `.gob` files are decoded once, so they cannot be read in place either.
 
 ---
 

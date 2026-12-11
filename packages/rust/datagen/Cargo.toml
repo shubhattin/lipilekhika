@@ -11,7 +11,6 @@ publish = false
 # `packages/rust/data/`), or directly: `cargo run -p lipilekhika-datagen [-- --check]`.
 #
 # Writes (only when content changed):
-#   - packages/rust/src/generated/lipi_data.bin
 #   - packages/rust/src/scripts.rs
 #   - packages/rust/src/custom_options.rs
 # The Rust files are formatted with `rustfmt`, which must be installed.
@@ -19,15 +18,6 @@ publish = false
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0.148"
-bincode = { version = "2", default-features = false, features = [
-    "serde",
-    "alloc",
-] }
-hashbrown = { version = "0.15", default-features = false, features = [
-    "alloc",
-    "serde",
-    "default-hasher",
-] }
 foldhash = { version = "0.1", default-features = false }
 indexmap = { version = "2", default-features = false, features = ["serde"] }
 proc-macro2 = "1.0"

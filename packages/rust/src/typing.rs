@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "std")]
 use std::time::Instant;
 
-use crate::script_data::{List, ScriptData};
+use crate::script_data::{ListKind, ScriptData};
 use crate::transliterate::transliterate::{
     TransliterateScratch, TransliterationFnOptions, TransliterationOutput,
     resolve_transliteration_rules, transliterate_other_to_brahmic_fast,
@@ -110,7 +110,7 @@ pub struct TypingContext {
     from_script_data: &'static ScriptData,
     to_script_data: &'static ScriptData,
     trans_options: CustomOptions,
-    custom_rules: Vec<&'static crate::script_data::Rule>,
+    custom_rules: Vec<crate::script_data::Rule>,
     /// Buffers reused across keys; after each key `scratch.out` holds a spare output
     /// allocation (the previous output, swapped out of `curr_output`), so steady-state
     /// typing allocates only the returned diff text.
@@ -177,8 +177,8 @@ impl TypingContext {
                 input,
                 self.from_script_data,
                 self.to_script_data,
-                halant.as_str(),
-                nuqta.as_deref(),
+                halant,
+                *nuqta,
                 self.use_native_numerals,
                 include_inherent_vowel,
                 core::mem::take(&mut self.scratch.out),
@@ -340,7 +340,7 @@ impl TypingContext {
 
     /// Returns the normalized script name for this typing context.
     pub fn get_normalized_script(&self) -> &str {
-        self.to_script_data.script_name.as_str()
+        self.to_script_data.script_name
     }
 }
 
@@ -418,13 +418,13 @@ pub enum ListType {
 }
 
 impl ListType {
-    /// Converts a List variant to its ListType.
-    fn from_list(list: &List) -> Self {
-        match list {
-            List::Anya { .. } => ListType::Anya,
-            List::Vyanjana { .. } => ListType::Vyanjana,
-            List::Matra { .. } => ListType::Matra,
-            List::Svara { .. } => ListType::Svara,
+    /// The type of a list item kind (`None`, no list item: anya).
+    fn from_kind(kind: Option<ListKind>) -> Self {
+        match kind {
+            None | Some(ListKind::Anya) => ListType::Anya,
+            Some(ListKind::Vyanjana) => ListType::Vyanjana,
+            Some(ListKind::Matra) => ListType::Matra,
+            Some(ListKind::Svara) => ListType::Svara,
         }
     }
 }
@@ -497,15 +497,8 @@ pub fn get_script_typing_data_map(typing_script: Script) -> ScriptTypingDataMap 
 
     // Initialize common_krama_map from krama_text_arr
     let mut common_krama_map: Vec<TypingDataMapItem> = script_data
-        .krama_text_arr
-        .iter()
-        .map(|(text, list_index)| {
-            let list_type = list_index
-                .and_then(|idx| script_data.list.get(idx as usize))
-                .map(ListType::from_list)
-                .unwrap_or(ListType::Anya);
-            (text.clone(), list_type, Vec::new())
-        })
+        .krama_texts()
+        .map(|(text, kind)| (text.to_string(), ListType::from_kind(kind), Vec::new()))
         .collect();
 
     // Initialize script_specific_krama_map from custom_script_chars_arr
@@ -513,11 +506,8 @@ pub fn get_script_typing_data_map(typing_script: Script) -> ScriptTypingDataMap 
         .custom_script_chars_arr
         .iter()
         .map(|(text, list_index, _)| {
-            let list_type = list_index
-                .and_then(|idx| script_data.list.get(idx as usize))
-                .map(ListType::from_list)
-                .unwrap_or(ListType::Anya);
-            (text.clone(), list_type, Vec::new())
+            let kind = list_index.and_then(|idx| script_data.list_meta.get(idx as usize)?.kind);
+            (text.to_string(), ListType::from_kind(kind), Vec::new())
         })
         .collect();
 
@@ -527,9 +517,9 @@ pub fn get_script_typing_data_map(typing_script: Script) -> ScriptTypingDataMap 
     let mut normal_krama_index: Vec<(&str, usize)> = Vec::new();
     {
         let mut seen: HashSet<&str> = HashSet::new();
-        for (i, (text, _)) in normal_script_data.krama_text_arr.iter().enumerate() {
-            if !text.is_empty() && seen.insert(text.as_str()) {
-                normal_krama_index.push((text.as_str(), i));
+        for (i, (text, _)) in normal_script_data.krama_texts().enumerate() {
+            if !text.is_empty() && seen.insert(text) {
+                normal_krama_index.push((text, i));
             }
         }
     }
@@ -543,8 +533,9 @@ pub fn get_script_typing_data_map(typing_script: Script) -> ScriptTypingDataMap 
     let mut multi_krama_keys: Vec<TypingDataMapItem> = Vec::new();
 
     // Populate mappings from typing_text_to_krama_map
-    for (normal_text_map, item) in &script_data.typing_text_to_krama_map {
-        typing_map_texts.insert(normal_text_map.as_str());
+    for item in script_data.typing_text_to_krama_map.iter() {
+        let normal_text_map = item.text;
+        typing_map_texts.insert(normal_text_map);
         if normal_text_map.is_empty() {
             continue;
         }
@@ -554,7 +545,7 @@ pub fn get_script_typing_data_map(typing_script: Script) -> ScriptTypingDataMap 
             if let Some(krama_index) = krama_index_of_normal_text(normal_text_map)
                 && let Some(entry) = common_krama_map.get_mut(krama_index)
             {
-                entry.2.push(normal_text_map.clone());
+                entry.2.push(normal_text_map.to_string());
             }
             continue;
         }
@@ -562,34 +553,26 @@ pub fn get_script_typing_data_map(typing_script: Script) -> ScriptTypingDataMap 
         if let Some(custom_back_ref) = item.custom_back_ref {
             // Add to script_specific_krama_map
             if let Some(entry) = script_specific_krama_map.get_mut(custom_back_ref as usize) {
-                entry.2.push(normal_text_map.clone());
+                entry.2.push(normal_text_map.to_string());
             }
-        } else if let Some(ref krama) = item.krama {
+        } else if let Some(krama) = item.krama {
             if krama.len() == 1 {
                 let krama_index = krama[0];
                 if krama_index >= 0
                     && let Some(entry) = common_krama_map.get_mut(krama_index as usize)
                 {
-                    entry.2.push(normal_text_map.clone());
+                    entry.2.push(normal_text_map.to_string());
                 }
-            } else if item.next.as_ref().is_none_or(|next| next.is_empty())
-                && krama.iter().all(|&i| i >= 0)
-            {
+            } else if !item.has_next && krama.iter().all(|&i| i >= 0) {
                 // A key of several krama (`x` -> क्ष). An intermediate typing state (`AU` of
                 // `AUM`) is not a key of its own
                 let text: String = krama
                     .iter()
-                    .filter_map(|&i| script_data.krama_text_arr.get(i as usize))
-                    .map(|(text, _)| text.as_str())
+                    .filter_map(|&i| script_data.krama_text_or_null(i))
                     .collect();
-                let list_type = krama
-                    .last()
-                    .and_then(|&i| script_data.krama_text_arr.get(i as usize))
-                    .and_then(|(_, list_index)| *list_index)
-                    .and_then(|idx| script_data.list.get(idx as usize))
-                    .map(ListType::from_list)
-                    .unwrap_or(ListType::Anya);
-                multi_krama_keys.push((text, list_type, vec![normal_text_map.clone()]));
+                let list_type =
+                    ListType::from_kind(krama.last().and_then(|&i| script_data.krama_kind(i)));
+                multi_krama_keys.push((text, list_type, vec![normal_text_map.to_string()]));
             }
         }
     }
@@ -643,15 +626,8 @@ pub fn get_script_krama_data(script: Script) -> Vec<KramaDataItem> {
     let script_data = ScriptData::get_script_data(&normalized);
 
     script_data
-        .krama_text_arr
-        .iter()
-        .map(|(text, list_idx)| {
-            let list_type = list_idx
-                .and_then(|idx| script_data.list.get(idx as usize))
-                .map(ListType::from_list)
-                .unwrap_or(ListType::Anya);
-            (text.clone(), list_type)
-        })
+        .krama_texts()
+        .map(|(text, kind)| (text.to_string(), ListType::from_kind(kind)))
         .collect()
 }
 
@@ -669,14 +645,13 @@ pub fn get_script_input_texts(script: Script) -> Vec<String> {
     script_data
         .text_to_krama_map
         .iter()
-        .filter(|(text, entry)| {
-            !text.is_empty()
+        .filter(|entry| {
+            !entry.text.is_empty()
                 && entry
                     .krama
-                    .as_ref()
                     .is_some_and(|k| !k.is_empty() && k.iter().all(|&i| i >= 0))
         })
-        .map(|(text, _)| text.clone())
+        .map(|entry| entry.text.to_string())
         .collect()
 }
 

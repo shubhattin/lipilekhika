@@ -40,7 +40,7 @@ use super::matcher::only_read_in_longer_text;
 use crate::custom_options::CustomOptions;
 use crate::script_data::{
     CheckInEnum, DIRECT_KRAMA_FLAG, KRAMA_FLAG_HALANT, KRAMA_FLAG_NUQTA, KramaKind, ListKind,
-    ListMeta, Rule, SKIP_CHAR_TAG, ScriptData, TextToKramaMap,
+    ListMeta, MapTable, Rule, SKIP_CHAR_TAG, ScriptData, TextToKramaMap,
 };
 use crate::scripts::ScriptListEnum;
 use alloc::borrow::Cow;
@@ -159,7 +159,7 @@ where
     fn emit_skip_char(&mut self, ch: char) {
         self.cursor.advance(1);
         if self.mode != ContextMode::None {
-            self.prev_context_cleanup((Some(" "), ListMeta::EMPTY), None);
+            self.prev_context_cleanup((Some(" "), ListMeta::EMPTY), false);
             self.prev_context.clear();
         }
         self.result.emit_char(ch);
@@ -173,7 +173,7 @@ where
             const DIGIT_STRS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
             let digit_str = DIGIT_STRS[(ch as u8 - b'0') as usize];
             // cleanup first, so a pending halant/schwa goes before the digit (k0 -> क्0)
-            let _ = self.prev_context_cleanup((Some(digit_str), ListMeta::EMPTY), None);
+            let _ = self.prev_context_cleanup((Some(digit_str), ListMeta::EMPTY), false);
         }
         self.result.emit_char(ch);
     }
@@ -195,13 +195,15 @@ where
             return false;
         }
         let (custom_text, list_ref_opt, back_ref_opt) =
-            &from_script_data.custom_script_chars_arr[custom_idx];
+            from_script_data.custom_script_chars_arr.at(custom_idx);
         let list_meta = list_ref_opt.map_or(ListMeta::EMPTY, |i| from_script_data.list_meta_of(i));
-        self.prev_context_cleanup((Some(custom_text.as_str()), list_meta), None);
+        self.prev_context_cleanup((Some(custom_text), list_meta), false);
 
+        let typing_map = from_script_data.typing_text_to_krama_map;
         let normal_text = back_ref_opt
-            .and_then(|i| from_script_data.typing_text_to_krama_map.get(i as usize))
-            .map(|(s, _)| s.as_str())
+            .map(|i| i as usize)
+            .filter(|&i| i < typing_map.len())
+            .map(|i| typing_map.text(i))
             .unwrap_or_default();
         self.result.emit(normal_text);
         self.cursor.advance(custom_text.chars().count());
@@ -270,7 +272,7 @@ where
     fn update_context_for_brahmic_target(
         &mut self,
         matched_text: &'a str,
-        map: &'a TextToKramaMap,
+        map: &TextToKramaMap,
         krama: &[i16],
     ) -> bool {
         let to_script_data = self.to_script_data;
@@ -283,11 +285,7 @@ where
         };
 
         let typing_from_normal = self.typing_mode && *self.from_script == ScriptListEnum::Normal;
-        let next_list = if typing_from_normal {
-            map.next.as_deref()
-        } else {
-            None
-        };
+        let next_list = typing_from_normal && map.has_next;
         // The halant typed by its own key (`.h`) is passed as the halant
         // itself, so that the cleanup does not add a second one after a
         // vyanjana (k.h -> क्, not क््)
@@ -313,7 +311,7 @@ where
     fn update_context_for_match(
         &mut self,
         matched_text: &'a str,
-        map: &'a TextToKramaMap,
+        map: &TextToKramaMap,
         krama: &[i16],
     ) -> bool {
         match self.mode {
@@ -328,13 +326,14 @@ where
                     matched_text,
                     self.brahmic_halant,
                 );
-                self.prev_context_cleanup((Some(item_text), item), None)
+                self.prev_context_cleanup((Some(item_text), item), false)
             }
             ContextMode::OtherToBrahmic => {
                 self.update_context_for_brahmic_target(matched_text, map, krama)
             }
-            ContextMode::TypingToOther => self
-                .prev_context_cleanup((Some(matched_text), ListMeta::EMPTY), map.next.as_deref()),
+            ContextMode::TypingToOther => {
+                self.prev_context_cleanup((Some(matched_text), ListMeta::EMPTY), map.has_next)
+            }
             ContextMode::None => false,
         }
     }
@@ -368,7 +367,7 @@ where
     fn emit_match_krama(
         &mut self,
         matched_text: &'a str,
-        map: &'a TextToKramaMap,
+        map: &TextToKramaMap,
         krama: &[i16],
         match_start: usize,
     ) {
@@ -399,13 +398,13 @@ where
     /// krama contains -1 entries: emit raw match
     /// (prefix-only entries like `c` of `ch` or `S` of `Sh`)
     #[inline(never)]
-    fn emit_prefix_only_match(&mut self, matched_text: &'a str, next: Option<&[String]>) {
+    fn emit_prefix_only_match(&mut self, matched_text: &'a str, has_next: bool) {
         // cleanup first, so a pending halant goes before the text (kc -> क्c)
         if self.typing_mode {
-            self.prev_context_cleanup((Some(matched_text), ListMeta::EMPTY), next);
+            self.prev_context_cleanup((Some(matched_text), ListMeta::EMPTY), has_next);
         } else if self.mode != ContextMode::None {
             // like an unknown character (see Step 2), `kca` -> क्cअ
-            self.prev_context_cleanup((Some(matched_text), ListMeta::EMPTY), None);
+            self.prev_context_cleanup((Some(matched_text), ListMeta::EMPTY), false);
             self.prev_context.clear();
         }
         self.result.emit(matched_text);
@@ -421,7 +420,9 @@ where
     fn emit_match(&mut self, match_index: usize, superscript_detached: bool) -> bool {
         let text_to_krama_map = self.text_to_krama_map;
         let to_script_data = self.to_script_data;
-        let (matched_text, map) = &text_to_krama_map[match_index];
+        let map = text_to_krama_map.get(match_index);
+        let matched_text = map.text;
+        let map = &map;
         let match_start = self.cursor.pos();
         let matched_char_count = map.char_len as usize;
         let matched_len_units = matched_char_count
@@ -436,32 +437,30 @@ where
         if self.use_typing_chars
             && let Some(custom_back_ref) = map.custom_back_ref
             && custom_back_ref >= 0
-            && let Some(custom_item) = to_script_data
-                .custom_script_chars_arr
-                .get(custom_back_ref as usize)
+            && (custom_back_ref as usize) < to_script_data.custom_script_chars_arr.len()
         {
+            let custom_item = to_script_data
+                .custom_script_chars_arr
+                .at(custom_back_ref as usize);
             let list_meta = custom_item
                 .1
                 .map_or(ListMeta::EMPTY, |li| to_script_data.list_meta_of(li));
             // cleanup first, so a pending halant goes before the custom character
             // (kqq -> क्q, k.qSha -> क्‍ष)
             // custom characters are never svara/mAtrA, so cleanup never emits them itself
-            self.prev_context_cleanup(
-                (Some(matched_text.as_str()), list_meta),
-                map.next.as_deref(),
-            );
-            self.result.emit(custom_item.0.as_str());
+            self.prev_context_cleanup((Some(matched_text), list_meta), map.has_next);
+            self.result.emit(custom_item.0);
             return true;
         }
 
         match map.krama_kind {
             KramaKind::HasOutput => {
-                let krama = map.krama.as_deref().unwrap_or_default();
+                let krama = map.krama.unwrap_or_default();
                 self.emit_match_krama(matched_text, map, krama, match_start);
                 true
             }
             KramaKind::PrefixOnly => {
-                self.emit_prefix_only_match(matched_text, map.next.as_deref());
+                self.emit_prefix_only_match(matched_text, map.has_next);
                 true
             }
             KramaKind::None => false,
@@ -480,7 +479,7 @@ where
             return;
         }
         if self.mode != ContextMode::None {
-            self.prev_context_cleanup((Some(text), ListMeta::EMPTY), None);
+            self.prev_context_cleanup((Some(text), ListMeta::EMPTY), false);
             self.prev_context.clear();
         }
         self.result.emit(text);
@@ -492,25 +491,25 @@ where
         &mut self,
         text: &'a str,
         index: usize,
-        next: Option<&[String]>,
+        has_next: bool,
     ) -> bool {
         match self.mode {
             ContextMode::BrahmicToOther => {
                 let from_script_data = self.from_script_data;
                 let item = from_script_data.krama_list_meta_of_index(index);
-                self.prev_context_cleanup((Some(text), item), None)
+                self.prev_context_cleanup((Some(text), item), false)
             }
             ContextMode::OtherToBrahmic => {
                 let to_script_data = self.to_script_data;
                 let item = to_script_data.krama_list_meta_of_index(index);
-                self.prev_context_cleanup((Some(text), item), None)
+                self.prev_context_cleanup((Some(text), item), false)
             }
             ContextMode::TypingToOther => {
                 // Typing into an `other` script: a key with no krama in the typing map (Romanized
                 // `sh` / `ch`, prefixes of `shh` / `sh^` / `chh`) is resolved here. Pass its `next`
                 // as in Step 1, so the context is kept while more keys can follow (else `shh` at
                 // the start of a word comes out as `śh`), and cleared like in Step 1 when none can.
-                self.prev_context_cleanup((Some(text), ListMeta::EMPTY), next);
+                self.prev_context_cleanup((Some(text), ListMeta::EMPTY), has_next);
                 false
             }
             ContextMode::None => false,
@@ -526,9 +525,9 @@ where
         let from_script_data = self.from_script_data;
         let to_script_data = self.to_script_data;
         let text_to_krama_map = self.text_to_krama_map;
-        let text_to_krama_item = match_index.map(|i| &text_to_krama_map[i]);
+        let text_to_krama_item = match_index.map(|i| (i, text_to_krama_map.entry(i)));
         let char_to_search: &'a str = match text_to_krama_item {
-            Some(item) => item.0.as_str(),
+            Some((i, _)) => text_to_krama_map.text(i),
             None => self
                 .cursor
                 .peek_at_str(self.cursor.pos().saturating_sub(1))
@@ -551,7 +550,7 @@ where
         let result_concat_status = self.update_context_for_krama_char(
             char_to_search,
             index,
-            text_to_krama_item.and_then(|(_, m)| m.next.as_deref()),
+            text_to_krama_item.is_some_and(|(_, m)| m.has_next()),
         );
         if !result_concat_status {
             if let ScriptData::Brahmic {
@@ -595,14 +594,7 @@ fn sign_has_base_str(script_data: &ScriptData, text: &str, byte_pos: usize) -> b
         let prev2 = prefix[..prev_start].chars().next_back()?;
         let start = prev_start - prev2.len_utf8();
         let map_index = script_data.text_to_krama_map_index(&prefix[start..], false)?;
-        usize::try_from(
-            *script_data.text_to_krama_map[map_index]
-                .1
-                .krama
-                .as_ref()?
-                .last()?,
-        )
-        .ok()
+        usize::try_from(*script_data.text_to_krama_map.krama(map_index)?.last()?).ok()
     });
     krama_index
         .and_then(|i| script_data.krama_meta.get(i))
@@ -709,10 +701,10 @@ fn transliterate_brahmic_to_brahmic_fast(
                 push_krama_meta_fast(&mut out, to_blob, km);
             }
         } else {
-            let (matched_text, map) = &from_map[match_index];
+            let matched_text = from_map.text(match_index);
             match entry.krama_kind {
                 KramaKind::HasOutput => {
-                    if let Some(krama) = &map.krama {
+                    if let Some(krama) = from_map.krama(match_index) {
                         for &k in krama {
                             if k >= 0 {
                                 push_krama_index_fast(&mut out, to_script_data, k as usize);
@@ -749,16 +741,15 @@ fn transliterate_brahmic_to_brahmic_fast(
 #[inline(never)]
 fn nfd_split_before_marked_letter_str(
     lookup_data: &ScriptData,
-    text_to_krama_map: &[(String, TextToKramaMap)],
+    text_to_krama_map: &MapTable,
     use_typing_map: bool,
     match_index: usize,
     matched_text: &str,
     mark: char,
 ) -> Option<usize> {
     if !is_latin_combining_mark(mark)
-        || text_to_krama_map[match_index]
-            .1
-            .next_transitions
+        || text_to_krama_map
+            .next_transitions(match_index)
             .contains(mark)
     {
         return None;
@@ -766,7 +757,7 @@ fn nfd_split_before_marked_letter_str(
     let last = matched_text.chars().next_back()?;
     let head = &matched_text[..matched_text.len() - last.len_utf8()];
     let head_index = lookup_data.text_to_krama_map_index(head, use_typing_map)?;
-    if !is_fully_read_krama(text_to_krama_map[head_index].1.krama.as_deref()) {
+    if !is_fully_read_krama(text_to_krama_map.krama(head_index)) {
         return None;
     }
     lookup_data.text_to_krama_map_index(
@@ -992,7 +983,7 @@ pub(crate) fn transliterate_other_to_brahmic_fast<const TYPING_MODE: bool>(
                             break;
                         }
                     } else if let Some((v_idx, v_end)) = last_valid_vowel
-                        && let Some(krama) = &text_to_krama_map[match_index].1.krama
+                        && let Some(krama) = text_to_krama_map.krama(match_index)
                         && krama.first().is_some_and(|&id| id >= 0)
                     {
                         match_index = v_idx;
@@ -1024,7 +1015,7 @@ pub(crate) fn transliterate_other_to_brahmic_fast<const TYPING_MODE: bool>(
                             )
                         {
                             match_index = head_index;
-                            scan_pos = byte_pos + text_to_krama_map[head_index].0.len();
+                            scan_pos = byte_pos + text_to_krama_map.text(head_index).len();
                             entry = compact_map[match_index];
                         }
                     }
@@ -1038,10 +1029,11 @@ pub(crate) fn transliterate_other_to_brahmic_fast<const TYPING_MODE: bool>(
 
         if TYPING_MODE
             && entry.custom_back_ref >= 0
-            && let Some(custom_item) = to_script_data
-                .custom_script_chars_arr
-                .get(entry.custom_back_ref as usize)
+            && (entry.custom_back_ref as usize) < to_script_data.custom_script_chars_arr.len()
         {
+            let custom_item = to_script_data
+                .custom_script_chars_arr
+                .at(entry.custom_back_ref as usize);
             let list_meta = custom_item
                 .1
                 .map_or(ListMeta::EMPTY, |li| to_script_data.list_meta_of(li));
@@ -1059,7 +1051,7 @@ pub(crate) fn transliterate_other_to_brahmic_fast<const TYPING_MODE: bool>(
                 is_nuqta,
                 entry.has_next(),
             );
-            push_str_small(&mut out, custom_item.0.as_str());
+            push_str_small(&mut out, custom_item.0);
             continue;
         }
 
@@ -1092,11 +1084,7 @@ pub(crate) fn transliterate_other_to_brahmic_fast<const TYPING_MODE: bool>(
 
         match entry.krama_kind {
             KramaKind::HasOutput => {
-                let krama = text_to_krama_map[match_index]
-                    .1
-                    .krama
-                    .as_deref()
-                    .unwrap_or_default();
+                let krama = text_to_krama_map.krama(match_index).unwrap_or_default();
                 let meta = if entry.fallback_list_ref >= 0 {
                     to_script_data.list_meta_of(entry.fallback_list_ref)
                 } else {
@@ -1390,7 +1378,8 @@ fn transliterate_brahmic_to_other_fast(
         }
 
         byte_pos = scan_pos;
-        let (matched_text, map) = &from_map[match_index];
+        let map = from_map.get(match_index);
+        let matched_text = map.text;
         if map.single_krama >= 0 {
             let k = map.single_krama as usize;
             let fm = from_meta.get(k).copied().unwrap_or_default();
@@ -1398,18 +1387,13 @@ fn transliterate_brahmic_to_other_fast(
                 .fallback_list_ref
                 .and_then(|i| from_script_data.list_meta_of(i).kind)
                 .or(fm.kind);
-            let is_halant = (fm.flags & KRAMA_FLAG_HALANT) != 0 || matched_text.as_str() == halant;
-            let is_nuqta =
-                (fm.flags & KRAMA_FLAG_NUQTA) != 0 || nuqta == Some(matched_text.as_str());
+            let is_halant = (fm.flags & KRAMA_FLAG_HALANT) != 0 || matched_text == halant;
+            let is_nuqta = (fm.flags & KRAMA_FLAG_NUQTA) != 0 || nuqta == Some(matched_text);
             cleanup_and_push(
                 &mut prev_context,
                 &mut out,
                 schwa_character,
-                Some(if is_halant {
-                    halant
-                } else {
-                    matched_text.as_str()
-                }),
+                Some(if is_halant { halant } else { matched_text }),
                 kind,
                 is_halant,
                 is_nuqta,
@@ -1422,23 +1406,19 @@ fn transliterate_brahmic_to_other_fast(
 
         match map.krama_kind {
             KramaKind::HasOutput => {
-                let krama = map.krama.as_deref().unwrap_or_default();
+                let krama = map.krama.unwrap_or_default();
                 let kind = map
                     .fallback_list_ref
                     .and_then(|i| from_script_data.list_meta_of(i).kind)
                     .or_else(|| krama.first().and_then(|&k| from_script_data.krama_kind(k)));
                 let is_halant = (krama.len() == 1 && from_script_data.krama_is_halant(krama[0]))
-                    || matched_text.as_str() == halant;
-                let is_nuqta = nuqta == Some(matched_text.as_str());
+                    || matched_text == halant;
+                let is_nuqta = nuqta == Some(matched_text);
                 cleanup_and_push(
                     &mut prev_context,
                     &mut out,
                     schwa_character,
-                    Some(if is_halant {
-                        halant
-                    } else {
-                        matched_text.as_str()
-                    }),
+                    Some(if is_halant { halant } else { matched_text }),
                     kind,
                     is_halant,
                     is_nuqta,
@@ -1454,10 +1434,10 @@ fn transliterate_brahmic_to_other_fast(
                     &mut prev_context,
                     &mut out,
                     schwa_character,
-                    Some(matched_text.as_str()),
+                    Some(matched_text),
                     None,
-                    matched_text.as_str() == halant,
-                    nuqta == Some(matched_text.as_str()),
+                    matched_text == halant,
+                    nuqta == Some(matched_text),
                 );
                 prev_context.clear();
                 push_str_small(&mut out, matched_text);
@@ -1470,7 +1450,7 @@ fn transliterate_brahmic_to_other_fast(
                         &mut prev_context,
                         &mut out,
                         schwa_character,
-                        Some(matched_text.as_str()),
+                        Some(matched_text),
                         fm.kind,
                         (fm.flags & KRAMA_FLAG_HALANT) != 0,
                         (fm.flags & KRAMA_FLAG_NUQTA) != 0,
@@ -1481,10 +1461,10 @@ fn transliterate_brahmic_to_other_fast(
                         &mut prev_context,
                         &mut out,
                         schwa_character,
-                        Some(matched_text.as_str()),
+                        Some(matched_text),
                         None,
-                        matched_text.as_str() == halant,
-                        nuqta == Some(matched_text.as_str()),
+                        matched_text == halant,
+                        nuqta == Some(matched_text),
                     );
                     prev_context.clear();
                     push_str_small(&mut out, matched_text);
@@ -1610,8 +1590,8 @@ pub fn transliterate_text_core_with(
                             text.as_ref(),
                             from_script_data,
                             to_script_data,
-                            halant.as_str(),
-                            nuqta.as_deref(),
+                            halant,
+                            *nuqta,
                             opts.use_native_numerals,
                             opts.include_inherent_vowel,
                             buffers.take_out(),
@@ -1621,8 +1601,8 @@ pub fn transliterate_text_core_with(
                             text.as_ref(),
                             from_script_data,
                             to_script_data,
-                            halant.as_str(),
-                            nuqta.as_deref(),
+                            halant,
+                            *nuqta,
                             opts.use_native_numerals,
                             opts.include_inherent_vowel,
                             buffers.take_out(),
@@ -1647,9 +1627,9 @@ pub fn transliterate_text_core_with(
                         text.as_ref(),
                         from_script_data,
                         to_script_data,
-                        halant.as_str(),
-                        nuqta.as_deref(),
-                        schwa_character.as_str(),
+                        halant,
+                        *nuqta,
+                        schwa_character,
                         opts.use_native_numerals,
                         buffers.take_out(),
                     );

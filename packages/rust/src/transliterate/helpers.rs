@@ -12,9 +12,8 @@ impl ScriptData {
         if idx < 0 {
             return None;
         }
-        self.krama_text_arr
-            .get(idx as usize)
-            .map(|item| item.0.as_str())
+        let idx = idx as usize;
+        (idx < self.krama_meta.len()).then(|| self.krama_text_of_index(idx))
     }
 
     #[inline(always)]
@@ -89,16 +88,6 @@ impl ScriptData {
                 .copied()
                 .unwrap_or(ListMeta::EMPTY)
         }
-    }
-
-    #[inline]
-    pub fn krama_index_of_text(&self, text: &str) -> Option<usize> {
-        self.krama_text_lookup.get(text).copied()
-    }
-
-    #[inline]
-    pub fn krama_index_of_char(&self, ch: char) -> Option<usize> {
-        self.krama_text_char_lookup.get(ch)
     }
 }
 
@@ -175,7 +164,7 @@ pub(crate) fn push_krama_meta_fast(buf: &mut String, blob: &str, meta: KramaMeta
 #[inline(always)]
 pub(crate) fn push_krama_index_fast(buf: &mut String, script_data: &ScriptData, idx: usize) {
     if let Some(&meta) = script_data.krama_meta.get(idx) {
-        push_krama_meta_fast(buf, &script_data.krama_text_blob, meta);
+        push_krama_meta_fast(buf, script_data.krama_text_blob, meta);
     }
 }
 
