@@ -15,11 +15,18 @@ on:
       - '.github/workflows/rust_ci.yml'
   workflow_dispatch:
 
+# a newer push to the same branch cancels the run still in progress
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   # CI builds compile fast: the release profile's fat LTO and single codegen unit (for the
-  # published packages) only slow the build down here, the code is still optimized (opt-level 3)
+  # published packages) only slow the build down here, and opt-level 2 compiles faster while
+  # keeping the full test suite sub-second
   CARGO_PROFILE_RELEASE_LTO: "false"
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
 
 # The cargo caches (Swatinem/rust-cache: the dependencies' builds, one per job) are saved on main
 # only; the other branches start from main's.
@@ -32,12 +39,19 @@ jobs:
       - uses: actions/checkout@v7
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: rust-build
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Format and Lint
+        run: |
+          cd packages/rust
+          cargo fmt --check
+          cargo clippy --lib -- -D warnings
       - name: Build
         run: |
           cd packages/rust
@@ -56,6 +70,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
+      - name: Cache bun packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: ${{ runner.os }}-bun-
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -81,6 +101,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
+      - name: Cache bun packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: ${{ runner.os }}-bun-
       - name: Generate Test Data
         run: |
           bun install --frozen-lockfile --filter './'

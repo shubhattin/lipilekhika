@@ -4,6 +4,8 @@ on:
   push:
     paths:
       - 'packages/rust/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - 'lipi_script_data/**'
       - 'package.json'
       - 'bun.lock'
@@ -14,75 +16,56 @@ on:
       - '.github/workflows/python_ci.yml'
   workflow_dispatch:
 
+# a newer push to the same branch cancels the run still in progress
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   # CI builds compile fast: the release profile's fat LTO and single codegen unit (for the
-  # published packages) only slow the build down here, the code is still optimized (opt-level 3)
+  # published packages) only slow the build down here, and opt-level 2 compiles faster
   CARGO_PROFILE_RELEASE_LTO: "false"
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
 
-# The cargo caches (Swatinem/rust-cache: the dependencies' builds, one per job) are saved on main
-# only; the other branches start from main's.
+# The cargo cache (Swatinem/rust-cache) is saved on main only; other branches start from main's.
 jobs:
-  type_build_check:
+  build_and_test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
         name: Setup Bun
-      - name: Generate Script Data
-        run: |
-          bun install --frozen-lockfile --filter './' --filter '@lipilekhika/script-data'
-          bun run make-script-data
-
-      # Rust
-      - name: Install uv
-        uses: astral-sh/setup-uv@v10.3.3 # no major (v10) tag is published
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable 
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+      - name: Cache bun packages
+        uses: actions/cache@v6
         with:
-          shared-key: python-check
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-  
-      - name: Build and Check
-        run: |
-          cd packages/python
-          uv sync
-          uv build
-          uvx ty check
-  tests:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: oven-sh/setup-bun@v2
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: ${{ runner.os }}-bun-
       - name: Generate Test Data
         run: |
           bun install --frozen-lockfile --filter './'
           bun run gen:test-data
-      - name: Generate Script Data
-        run: |
-          bun install --frozen-lockfile --filter './' --filter '@lipilekhika/script-data'
-          bun run make-script-data
 
-      # Compile Python Bindings using Maturin from Rust
+      # Compile Python bindings once via `uv build` and test the built wheel
       - name: Install uv
         uses: astral-sh/setup-uv@v10.3.3 # no major (v10) tag is published
+        with:
+          enable-cache: true
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable 
+        uses: dtolnay/rust-toolchain@stable
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: python-tests
+          shared-key: python-ci
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Compile Python Bindings
+      - name: Build, Check, and Test
+        working-directory: packages/python
         run: |
-          cd packages/python
-          uv sync
-          uvx maturin develop --release
-        
-      - name: Run Tests
-        run: |
-          cd packages/python
-          uv run pytest
+          uv sync --no-install-project
+          uv build
+          uv pip install --force-reinstall dist/*.whl
+          uvx ruff check .
+          uvx ty check
+          uv run --no-sync pytest
