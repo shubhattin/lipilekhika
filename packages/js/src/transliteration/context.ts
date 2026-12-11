@@ -1,4 +1,12 @@
-import type { ScriptData } from '../utils/get_script_data';
+import {
+  KRAMA_FLAG_HALANT,
+  LIST_KIND_ANYA,
+  LIST_KIND_MATRA,
+  LIST_KIND_NONE,
+  LIST_KIND_SVARA,
+  LIST_KIND_VYANJANA,
+  type ScriptData
+} from '../utils/get_script_data';
 import type { script_list_type } from '../utils/lang_list';
 import type { CustomOptionType, CustomRulesType } from './options';
 import {
@@ -202,13 +210,7 @@ export function create_transliterate_ctx(
 
 /** The last context item is a vyanjana, or a vyanjana + nuqta */
 export function prev_ends_with_vyanjana(ctx: TransliterateCtx): boolean {
-  const { prev_context, BRAHMIC_NUQTA } = ctx;
-  return (
-    prev_context.typeAt(-1) === 'vyanjana' ||
-    (!!BRAHMIC_NUQTA &&
-      prev_context.typeAt(-2) === 'vyanjana' &&
-      prev_context.textAt(-1) === BRAHMIC_NUQTA)
-  );
+  return ctx.prev_context.endsWithVyanjana();
 }
 
 /** The result ends with a Tamil-Extended superscript (a mAtrA, halant or Vedic svara written
@@ -220,7 +222,11 @@ export function result_ends_with_ta_ext_superscript(ctx: TransliterateCtx): bool
 /** Emits the (skipped) halant in other -> brahmic conversion */
 export function emit_halant(ctx: TransliterateCtx) {
   const halant = ctx.BRAHMIC_HALANT!;
-  emitPiecesWithReorder(ctx.result, [halant], halant, result_ends_with_ta_ext_superscript(ctx));
+  if (result_ends_with_ta_ext_superscript(ctx)) {
+    emitPiecesWithReorder(ctx.result, [halant], halant, true);
+  } else {
+    ctx.result.emit(halant);
+  }
   if (ctx.sinhala_conjunct_halant) {
     ctx.result.rewriteAt(-1, ctx.result.lastPiece() + ZWJ);
   }
@@ -234,25 +240,35 @@ export function context_text_of_match(
   matched_text: string,
   halant: string | null
 ): string {
-  return halant !== null && krama.length === 1 && kramaTextOrEmpty(script_data, krama[0]) === halant
-    ? halant
-    : matched_text;
+  if (
+    halant !== null &&
+    krama.length === 1 &&
+    krama[0] >= 0 &&
+    (script_data.krama_flags[krama[0]] & KRAMA_FLAG_HALANT) !== 0
+  ) {
+    return halant;
+  }
+  return matched_text;
 }
 
 /** vyanjana (+ nuqta) + mAtrA in the context: the syllable is complete, an `anya` after it starts
  * with an empty context */
 function clear_context_after_matra(ctx: TransliterateCtx) {
-  const { prev_context, BRAHMIC_NUQTA } = ctx;
-  if (
-    // vyanjana, nuqta, svara
-    (BRAHMIC_NUQTA &&
-      prev_context.typeAt(-3) === 'vyanjana' &&
-      prev_context.textAt(-2) === BRAHMIC_NUQTA &&
-      prev_context.typeAt(-1) === 'mAtrA') ||
-    // or vyanjana, svara
-    (prev_context.typeAt(-2) === 'vyanjana' && prev_context.typeAt(-1) === 'mAtrA')
-  ) {
-    prev_context.clear();
+  ctx.prev_context.clearIfVyanjanaMatra();
+}
+
+function list_type_to_kind(t: ListItem['type'] | undefined): number {
+  switch (t) {
+    case 'anya':
+      return LIST_KIND_ANYA;
+    case 'vyanjana':
+      return LIST_KIND_VYANJANA;
+    case 'mAtrA':
+      return LIST_KIND_MATRA;
+    case 'svara':
+      return LIST_KIND_SVARA;
+    default:
+      return LIST_KIND_NONE;
   }
 }
 
@@ -291,18 +307,17 @@ function join_to_prev_vyanjana(
   item_list: ListItem | null | undefined
 ): boolean {
   const item_type = item_list?.type;
-  const prev_is_vyanjana = ctx.prev_context.typeAt(-1) === 'vyanjana';
+  const prev_is_vyanjana = ctx.prev_context.lastIsVyanjana();
   if (prev_is_vyanjana && (item_type === 'mAtrA' || item_type === 'svara')) {
     const linked_mAtrA =
       item_list!.type === 'svara'
         ? kramaTextOrEmpty(ctx.to_script_data, item_list!.mAtrA_krama_ref?.[0] ?? -1)
         : item_text!;
-    emitPiecesWithReorder(
-      ctx.result,
-      [linked_mAtrA],
-      ctx.BRAHMIC_HALANT!,
-      result_ends_with_ta_ext_superscript(ctx)
-    );
+    if (result_ends_with_ta_ext_superscript(ctx)) {
+      emitPiecesWithReorder(ctx.result, [linked_mAtrA], ctx.BRAHMIC_HALANT!, true);
+    } else {
+      ctx.result.emit(linked_mAtrA);
+    }
     return true;
   }
   if (
@@ -327,8 +342,10 @@ function update_prev_context(
   next: string[] | null | undefined,
   emits_ta_ext_superscript_tail: boolean
 ) {
+  const is_nuqta = ctx.BRAHMIC_NUQTA !== null && item_text === ctx.BRAHMIC_NUQTA;
+  const kind = list_type_to_kind(item_type);
   if (!ctx.typing_mode) {
-    ctx.prev_context.push(item_text, item_type);
+    ctx.prev_context.push(item_text, kind, is_nuqta);
     return;
   }
   // custom typing mode context clear logic
@@ -346,7 +363,7 @@ function update_prev_context(
     ctx.prev_context.clear();
     return;
   }
-  ctx.prev_context.push(item_text, item_type);
+  ctx.prev_context.push(item_text, kind, is_nuqta);
 }
 
 /**

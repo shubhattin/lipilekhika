@@ -2,11 +2,10 @@ import type {
   OutputBrahmicScriptData,
   OutputScriptData
 } from '@lipilekhika/script-data/output_script_data_schema';
-import type { ScriptData } from '../utils/get_script_data';
+import { LIST_KIND_MATRA, LIST_KIND_VYANJANA, type ScriptData } from '../utils/get_script_data';
 import type { script_list_type } from '../utils/lang_list';
 
 type ListItem = OutputBrahmicScriptData['list'][number];
-type ListType = ListItem['type'];
 
 type _custom_script_chars_arr_type = OutputScriptData['custom_script_chars_arr'][number];
 
@@ -65,7 +64,7 @@ export const kramaTextOrNull = (script: ScriptData, idx: number): string | null 
 };
 
 export const kramaTextOrEmpty = (script: ScriptData, idx: number): string => {
-  return kramaTextOrNull(script, idx) ?? '';
+  return script.krama_texts[idx] ?? '';
 };
 
 export const string_builder = () => {
@@ -165,19 +164,27 @@ export const ANYA_LIST_ITEM: ListItem = { type: 'anya', krama_ref: [] };
  * But even in the theoretical case it is -3 for now
  */
 export const PREV_CONTEXT_MAX_LEN = 3;
+const PREV_KIND_MASK = 0x0f;
+const PREV_NUQTA_BIT = 0x10;
+const PREV_VYANJANA_NUQTA_MASK = (PREV_KIND_MASK << 8) | PREV_NUQTA_BIT;
+const PREV_VYANJANA_NUQTA_VAL = (LIST_KIND_VYANJANA << 8) | PREV_NUQTA_BIT;
+const PREV_VYANJANA_MATRA_MASK = (PREV_KIND_MASK << 8) | PREV_KIND_MASK;
+const PREV_VYANJANA_MATRA_VAL = (LIST_KIND_VYANJANA << 8) | LIST_KIND_MATRA;
+const PREV_VYANJANA_NUQTA_MATRA_MASK =
+  (PREV_KIND_MASK << 16) | (PREV_NUQTA_BIT << 8) | PREV_KIND_MASK;
+const PREV_VYANJANA_NUQTA_MATRA_VAL =
+  (LIST_KIND_VYANJANA << 16) | (PREV_NUQTA_BIT << 8) | LIST_KIND_MATRA;
 
 /**
- * Fixed-size sliding window over the last `PREV_CONTEXT_MAX_LEN` context items.
- *
- * Only the text and the list `type` of an item are ever inspected, so those are stored
- * in two parallel slot arrays (no per-item tuple allocation).
+ * Fixed-size sliding window over the last `PREV_CONTEXT_MAX_LEN` context items, packed into
+ * a 3-byte integer shift register (byte 0 = -1, byte 1 = -2, byte 2 = -3).
  */
 export const prev_context_builder = () => {
-  const texts: (string | undefined)[] = Array.from({ length: PREV_CONTEXT_MAX_LEN });
-  const types: (ListType | undefined)[] = Array.from({ length: PREV_CONTEXT_MAX_LEN });
+  let state = 0;
   let len = 0;
 
   function clear() {
+    state = 0;
     len = 0;
   }
 
@@ -185,59 +192,40 @@ export const prev_context_builder = () => {
     return len;
   }
 
-  /** resolves the (supports -ve) index into a slot index, `-1` if out of range */
-  function slot(i: number): number {
-    if (i < 0) i += len;
-    return i < 0 || i >= len ? -1 : i;
+  function lastIsVyanjana(): boolean {
+    return (state & PREV_KIND_MASK) === LIST_KIND_VYANJANA;
   }
 
-  function typeAt(i: number): ListType | undefined {
-    const s = slot(i);
-    return s === -1 ? undefined : types[s];
+  function endsWithVyanjana(): boolean {
+    return (
+      (state & PREV_KIND_MASK) === LIST_KIND_VYANJANA ||
+      (state & PREV_VYANJANA_NUQTA_MASK) === PREV_VYANJANA_NUQTA_VAL
+    );
   }
 
-  function textAt(i: number): string | undefined {
-    const s = slot(i);
-    return s === -1 ? undefined : texts[s];
-  }
-
-  function lastText(): string | undefined {
-    return textAt(-1);
-  }
-
-  function lastType(): ListType | undefined {
-    return typeAt(-1);
-  }
-
-  function isLastType(t: ListType) {
-    return lastType() === t;
+  function clearIfVyanjanaMatra() {
+    if (
+      (state & PREV_VYANJANA_MATRA_MASK) === PREV_VYANJANA_MATRA_VAL ||
+      (state & PREV_VYANJANA_NUQTA_MATRA_MASK) === PREV_VYANJANA_NUQTA_MATRA_VAL
+    ) {
+      state = 0;
+      len = 0;
+    }
   }
 
   /** Push a new context item, enforcing the max length and skipping empty/undefined text. */
-  function push(text: string | undefined, type: ListType | undefined) {
+  function push(text: string | undefined, kind: number, is_nuqta: boolean) {
     if (text === undefined || text.length === 0) return;
-    if (len === PREV_CONTEXT_MAX_LEN) {
-      for (let i = 1; i < PREV_CONTEXT_MAX_LEN; i++) {
-        texts[i - 1] = texts[i];
-        types[i - 1] = types[i];
-      }
-      texts[PREV_CONTEXT_MAX_LEN - 1] = text;
-      types[PREV_CONTEXT_MAX_LEN - 1] = type;
-    } else {
-      texts[len] = text;
-      types[len] = type;
-      len++;
-    }
+    state = ((state << 8) & 0x00ffffff) | kind | (is_nuqta ? PREV_NUQTA_BIT : 0);
+    if (len < PREV_CONTEXT_MAX_LEN) len++;
   }
 
   return {
     clear,
     length,
-    lastText,
-    lastType,
-    typeAt,
-    textAt,
-    isLastType,
+    lastIsVyanjana,
+    endsWithVyanjana,
+    clearIfVyanjanaMatra,
     push
   };
 };

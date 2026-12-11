@@ -53,6 +53,11 @@ export const get_active_custom_options = (
   return active_custom_options;
 };
 
+const EMPTY_RESOLVED_RULES: { trans_options: CustomOptionType; custom_rules: CustomRulesType } = {
+  trans_options: {},
+  custom_rules: []
+};
+
 /** Resolve active options + flattened rule list once, so hot paths can reuse it. */
 export const resolve_transliteration_rules = (
   from_script_data: ScriptData,
@@ -61,7 +66,7 @@ export const resolve_transliteration_rules = (
 ): { trans_options: CustomOptionType; custom_rules: CustomRulesType } => {
   // The overwhelmingly common API call has no custom options. Avoid scanning
   // custom-option data when every option is necessarily disabled.
-  if (!transliteration_input_options) return { trans_options: {}, custom_rules: [] };
+  if (!transliteration_input_options) return EMPTY_RESOLVED_RULES;
   const trans_options = get_active_custom_options(
     from_script_data,
     to_script_data,

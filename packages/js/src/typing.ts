@@ -1,10 +1,11 @@
 import { getNormalizedScriptName } from './utils/lang_list/script_normalization';
-import { getScriptData } from './utils/get_script_data';
+import { ensureTypingLookups, getScriptData } from './utils/get_script_data';
 import {
   resolve_transliteration_rules,
   transliterate_text_core,
   type CustomOptionType
 } from './transliteration/transliterate';
+import { transliterate_other_to_brahmic_fast } from './transliteration/fast_paths';
 import type { ScriptLangType } from './types';
 import { is_surrogate_code_point } from './utils/validate_input';
 import {
@@ -141,6 +142,7 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
   let to_script_data: Awaited<ReturnType<typeof getScriptData>> | null = null;
   let trans_options: CustomOptionType = {};
   let custom_rules: ReturnType<typeof resolve_transliteration_rules>['custom_rules'] = [];
+  let use_fast_brahmic_typing = false;
 
   /** Resolves script data + rules once, so per-key typing stays synchronous. */
   const ready: Promise<void> = (async () => {
@@ -153,6 +155,13 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
     const resolved = resolve_transliteration_rules(fromData, toData);
     trans_options = resolved.trans_options;
     custom_rules = resolved.custom_rules;
+    use_fast_brahmic_typing =
+      custom_rules.length === 0 &&
+      normalized_typing_lang !== 'Tamil-Extended' &&
+      toData.script_type === 'brahmic';
+    if (use_fast_brahmic_typing) {
+      ensureTypingLookups(toData, fromData);
+    }
   })();
   trackReady(ready);
 
@@ -171,8 +180,18 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
    * context, see `commitContextStart`) the inherent vowel option does not apply, it is only for
    * the last vyanjana of the text (`kkk` is क्क्क, its head `kk` on its own would be क्क)
    */
-  const transliterateInput = (input: string, at_text_end = true) =>
-    transliterate_text_core(
+  const transliterateInput = (input: string, at_text_end = true) => {
+    if (use_fast_brahmic_typing) {
+      return transliterate_other_to_brahmic_fast(
+        input,
+        from_script_data!,
+        to_script_data!,
+        use_native_numerals,
+        include_inherent_vowel && at_text_end,
+        true
+      );
+    }
+    return transliterate_text_core(
       input,
       'Normal',
       normalized_typing_lang!,
@@ -186,6 +205,7 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
         includeInherentVowel: include_inherent_vowel && at_text_end
       }
     );
+  };
 
   /**
    * Commits the start of a long context, so that a long run of letters does not make each key
@@ -251,15 +271,21 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
     ) {
       clearContext();
     }
-    curr_input += String.fromCodePoint(first_code_point);
+    curr_input +=
+      first_code_point <= 0xffff && key.length === 1 && first_code_point === key.charCodeAt(0)
+        ? key
+        : String.fromCodePoint(first_code_point);
     curr_input_length++;
     const prev_output = curr_output;
     const { context_length, output } = transliterateInput(curr_input);
 
     // calculate the diff
     let common_index = 0;
-    while (common_index < output.length && common_index < prev_output.length) {
-      if (output[common_index] !== prev_output[common_index]) break;
+    const min_len = output.length < prev_output.length ? output.length : prev_output.length;
+    while (
+      common_index < min_len &&
+      output.charCodeAt(common_index) === prev_output.charCodeAt(common_index)
+    ) {
       common_index++;
     }
     // do not split a surrogate pair: if only its high surrogate is common, it is replaced as well
