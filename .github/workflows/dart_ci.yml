@@ -5,6 +5,8 @@ on:
     paths:
       - 'packages/dart/**'
       - 'packages/rust/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - 'lipi_script_data/**'
       - 'package.json'
       - 'bun.lock'
@@ -24,6 +26,7 @@ env:
   # published packages) only slow the build down here, the code is still optimized (opt-level 3)
   CARGO_PROFILE_RELEASE_LTO: "false"
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
   # keep in sync with `flutter_rust_bridge` in packages/dart/binding/Cargo.toml (and pubspec.lock)
   FRB_CODEGEN_VERSION: 2.11.1
 
@@ -38,6 +41,13 @@ jobs:
       # Setup Bun for test data generation
       - uses: oven-sh/setup-bun@v2
         name: Setup Bun
+
+      - name: Cache bun packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: ${{ runner.os }}-bun-
 
       - name: Generate Test Data
         run: |

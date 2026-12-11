@@ -24,6 +24,13 @@ jobs:
       - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
 
+      - name: Cache bun packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: ${{ runner.os }}-bun-
+
       # only the root and the script data package (not the JS package's build/test tools)
       - name: Install
         run: bun install --frozen-lockfile --filter './' --filter '@lipilekhika/script-data'

@@ -11,6 +11,7 @@ on:
       - 'bunfig.toml'
       - 'test_data/**'
       - 'scripts/**'
+      - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/kotlin_ci.yml'
   workflow_dispatch:
@@ -25,6 +26,7 @@ env:
   # published packages) only slow the build down here, the code is still optimized (opt-level 3)
   CARGO_PROFILE_RELEASE_LTO: "false"
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
   # pinned, like in the mobile app release workflow
   CARGO_NDK_VERSION: 4.1.2
 
@@ -39,6 +41,13 @@ jobs:
       # Setup Bun for test data generation
       - uses: oven-sh/setup-bun@v2
         name: Setup Bun
+
+      - name: Cache bun packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: ${{ runner.os }}-bun-
 
       - name: Generate Test Data
         run: |
@@ -73,8 +82,23 @@ jobs:
 
       # the NDK version of `ndkVersion` in packages/kotlin/lipilekhika/build.gradle.kts (cargo-ndk
       # uses it; Gradle only installs an NDK for its own native builds)
+      - name: Read NDK version
+        id: ndk
+        run: |
+          VER=$(grep -oP 'ndkVersion = "\K[^"]+' packages/kotlin/lipilekhika/build.gradle.kts)
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "dir=$ANDROID_HOME/ndk/$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Android NDK
+        id: ndk-cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ steps.ndk.outputs.dir }}
+          key: ${{ runner.os }}-android-ndk-${{ steps.ndk.outputs.version }}
+
       - name: Install the NDK
-        run: sdkmanager --install "ndk;$(grep -oP 'ndkVersion = "\K[^"]+' packages/kotlin/lipilekhika/build.gradle.kts)"
+        if: steps.ndk-cache.outputs.cache-hit != 'true'
+        run: sdkmanager --install "ndk;${{ steps.ndk.outputs.version }}"
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v6

@@ -9,44 +9,44 @@ on:
       - "bun.lock"
       - "bunfig.toml"
       - "packages/rust/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - "test_data/**"
       - "scripts/**"
       - ".github/workflows/js_ci.yml"
   workflow_dispatch:
 
+# a newer push to the same branch cancels the run still in progress
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   # CI builds compile fast: the release profile's fat LTO and single codegen unit (for the
-  # published packages) only slow the build down here, the code is still optimized (opt-level 3)
+  # published packages) only slow the build down here, and opt-level 2 compiles faster
   CARGO_PROFILE_RELEASE_LTO: "false"
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
   CARGO_PROFILE_WASM_RELEASE_LTO: "false"
   CARGO_PROFILE_WASM_RELEASE_CODEGEN_UNITS: "16"
+  CARGO_PROFILE_WASM_RELEASE_OPT_LEVEL: "2"
 
-# The cargo caches (Swatinem/rust-cache: the dependencies' builds, one per job) are saved on main
+# The cargo caches (Swatinem/rust-cache: the dependencies' builds) are saved on main
 # only; the other branches start from main's.
 jobs:
-  type_build_check:
-    # strategy:
-    #   matrix:
-    #     os: [ubuntu-latest]
+  # Build the Rust WASM and Node N-API bindings once and share them with downstream jobs
+  build_native:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
         name: Setup Bun
-
-      # Compile wasm
-      - name: Generate Script Data
-        run: |
-          bun install --frozen-lockfile
-          bun run make-script-data
-      ## Rust
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: js-check
+          shared-key: js-native
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # prebuilt wasm-pack (jetli/wasm-pack-action runs on the deprecated Node.js 16).
       # `wasm-pack build --profile` needs wasm-pack >= 0.12; pinned to the version verified locally
@@ -56,13 +56,42 @@ jobs:
       - name: Build WASM
         run: |
           cd packages/js/wasm
-          wasm-pack build --profile wasm-release --target web
-
+          wasm-pack build --profile wasm-release --target web --no-opt
       - name: Build Node Binding
         run: |
           cd packages/js/binding
           ./gen_node_bind.sh
+      - name: Upload WASM and Node bindings
+        uses: actions/upload-artifact@v7
+        with:
+          name: js-native-pkg
+          path: |
+            packages/js/wasm/pkg
+            packages/js/binding/pkg
+          retention-days: 1
 
+  type_build_check:
+    needs: build_native
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+        name: Setup Bun
+      - name: Cache bun packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: ${{ runner.os }}-bun-
+      - name: Download WASM and Node bindings
+        uses: actions/download-artifact@v8
+        with:
+          name: js-native-pkg
+          path: packages/js
+      - name: Generate Script Data
+        run: |
+          bun install --frozen-lockfile
+          bun run make-script-data
       - name: Typescript and Build Check
         run: |
           cd packages/js
@@ -97,44 +126,29 @@ jobs:
       - name: Bundler Check (packed tarball)
         working-directory: packages/js
         run: bun run test:bundlers
+
   tests:
-    # Does not depend on wasm (rust)
+    needs: build_native
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
-      - name: Generate Test Data
+      - name: Cache bun packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: ${{ runner.os }}-bun-
+      - name: Download WASM and Node bindings
+        uses: actions/download-artifact@v8
+        with:
+          name: js-native-pkg
+          path: packages/js
+      - name: Generate Test and Script Data
         run: |
           bun install --frozen-lockfile
           bun run gen:test-data
-
-      - name: Generate Script Data
-        run: |
-          bun install --frozen-lockfile
           bun run make-script-data
-
-      ## Rust
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: js-tests
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      # prebuilt wasm-pack (jetli/wasm-pack-action runs on the deprecated Node.js 16).
-      # `wasm-pack build --profile` needs wasm-pack >= 0.12; pinned to the version verified locally
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: wasm-pack@0.14.0
-      - name: Build WASM
-        run: |
-          cd packages/js/wasm
-          wasm-pack build --profile wasm-release --target web
-
-      - name: Build Node Binding
-        run: |
-          cd packages/js/binding
-          ./gen_node_bind.sh
       - name: Test and Coverage
         working-directory: packages/js
         # vitest, the bun test runner lacks vi.setSystemTime (fake clock in the typing tests)
