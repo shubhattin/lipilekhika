@@ -5,6 +5,7 @@
 <!-- TODO before release: document `typing::get_script_input_texts(script)` in the README and on the docs site (Realtime Typing page) -->
 
 - New `typing::get_script_input_texts(script)`: every text a script reads, with the other spellings of its letters (ITRANS `R^i` for `RRi`)
+- Faster transliteration (~2.1×, 25.3 → 11.9 ms; multi-thread 5.7 → 2.8 ms) and typing (~2.0×, 112 → 56.8 ms) via combined char tables, inline compact trie, flat krama metadata, packed 3-byte context, and zero-cursor streaming fast paths ([#247](https://github.com/shubhattin/lipilekhika/pull/247))
 
 ## rust-lib@1.2.0
 

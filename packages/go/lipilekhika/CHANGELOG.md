@@ -5,6 +5,7 @@
 <!-- TODO before release: document `typing.GetScriptInputTexts(script)` in the README and package docs and on the docs site (Realtime Typing page) -->
 
 - New `typing.GetScriptInputTexts(script)`: every text a script reads, with the other spellings of its letters (ITRANS `R^i` for `RRi`)
+- Faster transliteration (~2.4×, 55.4 → 23.4 ms; multi-thread 16.0 → 6.3 ms, ~84% fewer bytes allocated) and typing (~2.0×, 267 → 133 ms) via combined char tables, inline compact trie, packed context, and zero-cursor streaming fast paths ([#247](https://github.com/shubhattin/lipilekhika/pull/247))
 
 ## v0.2.0
 
