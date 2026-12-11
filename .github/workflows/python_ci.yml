@@ -69,4 +69,6 @@ jobs:
           uv pip install --force-reinstall dist/*.whl
           uvx ruff check .
           uvx ty check
-          uv run --no-sync pytest
+          # Run pytest from `tests/` with `-c /dev/null` so `packages/python` on sys.path
+          # does not shadow the installed wheel in `.venv` with the unbuilt source directory.
+          (cd tests && ../.venv/bin/pytest -c /dev/null)
