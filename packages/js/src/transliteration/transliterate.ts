@@ -132,7 +132,9 @@ function emit_ascii_digit(ctx: TransliterateCtx, char_index: number, char_width:
   const char = ctx.cursor.slice(char_index, char_index + char_width);
   ctx.cursor.advance(char_width);
   // cleanup first, so a pending halant/schwa goes before the digit (k0 -> क्0)
-  prev_context_cleanup(ctx, char, null);
+  if (ctx.mode !== MODE_NONE) {
+    prev_context_cleanup(ctx, char, null);
+  }
   ctx.result.emit(char);
 }
 
@@ -573,6 +575,33 @@ export const transliterate_text_core = (
     }
   }
 
+  return transliterate_text_core_generic(
+    text,
+    from_script_name,
+    to_script_name,
+    from_script_data,
+    to_script_data,
+    trans_options,
+    custom_rules,
+    typing_mode,
+    use_native_numerals,
+    include_inherent_vowel
+  );
+};
+
+/** Generic cursor-based transliteration loop (used for custom rules, Tamil-Extended, and tests). */
+export const transliterate_text_core_generic = (
+  text: string,
+  from_script_name: script_list_type,
+  to_script_name: script_list_type,
+  from_script_data: ScriptData,
+  to_script_data: ScriptData,
+  trans_options: CustomOptionType,
+  custom_rules: CustomRulesType,
+  typing_mode: boolean,
+  use_native_numerals: boolean,
+  include_inherent_vowel: boolean
+) => {
   const ctx = create_transliterate_ctx(
     text,
     from_script_name,

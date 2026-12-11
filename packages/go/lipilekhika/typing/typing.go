@@ -257,13 +257,17 @@ func (c *TypingContext) TakeKeyInput(key string) (TypingDiff, error) {
 			ContextLength:      c.currContextLength,
 		}, nil
 	}
-	_, size := utf8.DecodeRuneInString(key)
+	ch, size := utf8.DecodeRuneInString(key)
 	now := time.Now()
 	// whole milliseconds, like JS `Date.now()`, so that 0 behaves the same
 	if !c.lastTime.IsZero() && now.Sub(c.lastTime).Milliseconds() > c.autoContextClearTimeMs {
 		c.ClearContext()
 	}
-	c.currInput += key[:size]
+	if ch == utf8.RuneError && size <= 1 {
+		c.currInput += string(utf8.RuneError)
+	} else {
+		c.currInput += key[:size]
+	}
 	c.currInputLength++
 	prevOutput := c.currOutput
 

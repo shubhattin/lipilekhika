@@ -169,10 +169,12 @@ where
     #[inline(never)]
     fn emit_ascii_digit(&mut self, ch: char) {
         self.cursor.advance(1);
-        const DIGIT_STRS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
-        let digit_str = DIGIT_STRS[(ch as u8 - b'0') as usize];
-        // cleanup first, so a pending halant/schwa goes before the digit (k0 -> क्0)
-        let _ = self.prev_context_cleanup((Some(digit_str), ListMeta::EMPTY), None);
+        if self.mode != ContextMode::None {
+            const DIGIT_STRS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+            let digit_str = DIGIT_STRS[(ch as u8 - b'0') as usize];
+            // cleanup first, so a pending halant/schwa goes before the digit (k0 -> क्0)
+            let _ = self.prev_context_cleanup((Some(digit_str), ListMeta::EMPTY), None);
+        }
         self.result.emit_char(ch);
     }
 
@@ -1769,4 +1771,178 @@ pub fn transliterate_text(
         &resolved_custom_rules,
         options,
     )
+}
+
+#[cfg(test)]
+mod fast_path_parity_tests {
+    use super::*;
+    use crate::custom_options::CustomOptions;
+    use crate::scripts::ScriptListEnum;
+
+    fn run_generic(
+        text: &str,
+        from: ScriptListEnum,
+        to: ScriptListEnum,
+        opts: TransliterationFnOptions,
+    ) -> TransliterationOutput {
+        let from_data = ScriptData::get_script_data(&from);
+        let to_data = ScriptData::get_script_data(&to);
+        let trans_options = CustomOptions::default();
+        let custom_rules: &[&crate::script_data::Rule] = &[];
+        let prepared = if opts.typing_mode && from == ScriptListEnum::Normal {
+            helpers::apply_typing_input_aliases(text, &to)
+        } else {
+            Cow::Borrowed(text)
+        };
+        let mode = ContextMode::of(&from, from_data, to_data, opts.typing_mode);
+        let cap = if mode == ContextMode::OtherToBrahmic {
+            prepared.len() * 3
+        } else {
+            prepared.len()
+        };
+        let mut result = ResultStringBuilder::new_in(String::new(), cap, false);
+        let mut cursor = InputTextCursor::new_in(prepared.as_ref(), alloc::vec::Vec::new());
+        let mut prev_context = PrevContextBuilder::new();
+        let mut ctx = TransliterateCtx::new(
+            mode,
+            &from,
+            &to,
+            from_data,
+            to_data,
+            &trans_options,
+            custom_rules,
+            opts,
+            &mut cursor,
+            &mut result,
+            &mut prev_context,
+        );
+        let chars_len = ctx.cursor.char_count();
+        while ctx.cursor.pos() < chars_len {
+            let text_index = ctx.cursor.pos();
+            let Some(ch) = ctx.cursor.peek() else {
+                break;
+            };
+            if ctx.skip_consumed_ta_ext_superscript(text_index) {
+                continue;
+            }
+            if ctx.emit_passthrough_char(ch, text_index) {
+                continue;
+            }
+            let text_match = ctx.match_text_to_krama(ch, text_index);
+            if let Some(superscript) = text_match.superscript {
+                ctx.ta_ext_skip_index = superscript.index as isize;
+            }
+            match text_match.index {
+                Some(match_index) => {
+                    let detached = text_match.superscript.is_some_and(|s| s.detached);
+                    if ctx.emit_match(match_index, detached) {
+                        continue;
+                    }
+                }
+                None => ctx.cursor.advance(1),
+            }
+            ctx.emit_krama_char(ch, text_match.index);
+        }
+        ctx.flush_prev_context();
+        let context_length = ctx.prev_context.length();
+        TransliterationOutput {
+            output: result.into_string(),
+            context_length,
+        }
+    }
+
+    #[test]
+    fn fast_paths_match_generic_path() {
+        let pairs: &[(ScriptListEnum, ScriptListEnum, &[&str])] = &[
+            (
+                ScriptListEnum::Devanagari,
+                ScriptListEnum::Telugu,
+                &[
+                    "नमस्कारः श्रीकृष्णः १२३ 0123",
+                    "क्‍ष क‍्ष र‍्य क़ ड़ ॐ ~ !@#",
+                    "क\u{093c}ख\u{094d}ग\u{093e}",
+                ],
+            ),
+            (
+                ScriptListEnum::Tamil,
+                ScriptListEnum::Devanagari,
+                &["ஸாத்ம்ய கம் கௌம் ம் ம்ஹ க॒ம்", "கொம் 123 ~"],
+            ),
+            (
+                ScriptListEnum::Devanagari,
+                ScriptListEnum::Brahmi,
+                &["नमस्कारः शङ्खः ०१२३"],
+            ),
+            (
+                ScriptListEnum::Brahmi,
+                ScriptListEnum::Tamil,
+                &["𑀰𑀗𑁆𑀔 𑀓𑀹 𑁇 𑁈"],
+            ),
+            (
+                ScriptListEnum::Devanagari,
+                ScriptListEnum::Normal,
+                &[
+                    "नमस्कारः क्‍ष क‍्ष र‍्य क़ ड़ 123 ~",
+                    "क\u{094d} क\u{093c} क\u{093c}ा क\u{093c}\u{094d}",
+                ],
+            ),
+            (
+                ScriptListEnum::Tamil,
+                ScriptListEnum::Iast,
+                &["ஸாத்ம்ய கம் கௌம் ம் க॒ம் 123"],
+            ),
+            (
+                ScriptListEnum::Normal,
+                ScriptListEnum::Devanagari,
+                &[
+                    "namaskAraH kAUM k.h kqq kc k0 x #x",
+                    "k\u{094d} k\u{093c} ~ !@ 12345",
+                    "ka\u{0069}\u{0304} k\u{0068}\u{0323} shhaShTha",
+                ],
+            ),
+            (
+                ScriptListEnum::Iast,
+                ScriptListEnum::Devanagari,
+                &["saṃskṛtam Kṛṣṇa ka\u{0069}\u{0304} k\u{0068}\u{0323} oṃ 123"],
+            ),
+            (
+                ScriptListEnum::HarvardKyoto,
+                ScriptListEnum::Devanagari,
+                &["kRSNa ~a 123"],
+            ),
+            (
+                ScriptListEnum::Normal,
+                ScriptListEnum::Brahmi,
+                &["namaskAraH shaGkhaH k.A1 123"],
+            ),
+        ];
+
+        for &(from, to, inputs) in pairs {
+            for &input in inputs {
+                for use_native_numerals in [true, false] {
+                    for include_inherent_vowel in [false, true] {
+                        let typing_modes: &[bool] = if from == ScriptListEnum::Normal {
+                            &[false, true]
+                        } else {
+                            &[false]
+                        };
+                        for &typing_mode in typing_modes {
+                            let opts = TransliterationFnOptions {
+                                typing_mode,
+                                use_native_numerals,
+                                include_inherent_vowel,
+                            };
+                            let fast = transliterate_text(input, from, to, None, Some(opts));
+                            let generic = run_generic(input, from, to, opts);
+                            assert_eq!(
+                                (fast.output.as_str(), fast.context_length),
+                                (generic.output.as_str(), generic.context_length),
+                                "mismatch {from:?}->{to:?} opts={opts:?} input={input:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

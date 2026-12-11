@@ -1065,6 +1065,12 @@ func (b ScriptDataBlob) ToMap() map[string]ScriptData {
 		data.initLookups()
 		out[entry.Name] = data
 	}
+	if normal, ok := out["Normal"]; ok {
+		for name, data := range out {
+			data.InitTypingLookups(&normal)
+			out[name] = data
+		}
+	}
 	return out
 }
 

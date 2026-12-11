@@ -53,10 +53,11 @@ export const get_active_custom_options = (
   return active_custom_options;
 };
 
-const EMPTY_RESOLVED_RULES: { trans_options: CustomOptionType; custom_rules: CustomRulesType } = {
-  trans_options: {},
-  custom_rules: []
-};
+const EMPTY_RESOLVED_RULES: { trans_options: CustomOptionType; custom_rules: CustomRulesType } =
+  Object.freeze({
+    trans_options: Object.freeze({}) as CustomOptionType,
+    custom_rules: Object.freeze([]) as unknown as CustomRulesType
+  });
 
 /** Resolve active options + flattened rule list once, so hot paths can reuse it. */
 export const resolve_transliteration_rules = (

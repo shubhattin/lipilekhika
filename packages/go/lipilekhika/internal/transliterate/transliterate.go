@@ -78,9 +78,11 @@ func (ctx *transliterateCtx) emitSkipChar(ch rune) {
 // emitASCIIDigit: latin digits passthrough if native numerals disabled
 func (ctx *transliterateCtx) emitASCIIDigit(ch rune, textIndex int) {
 	ctx.cursor.advance(1)
-	digit, _ := ctx.cursor.peekAtStr(textIndex)
-	// cleanup first, so a pending halant/schwa goes before the digit (k0 -> क्0)
-	ctx.prevContextCleanup(digit, nil, nil)
+	if ctx.mode != modeNone {
+		digit, _ := ctx.cursor.peekAtStr(textIndex)
+		// cleanup first, so a pending halant/schwa goes before the digit (k0 -> क्0)
+		ctx.prevContextCleanup(digit, nil, nil)
+	}
 	ctx.result.emitRune(ch)
 }
 

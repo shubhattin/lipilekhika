@@ -139,10 +139,10 @@ pub(crate) unsafe fn decode_utf8_unchecked(bytes: &[u8], pos: usize) -> (char, u
     }
 }
 
-/// Branchless 8-byte unaligned copy of a `KramaMeta`'s text from `krama_text_blob` into `buf`.
+/// Fast 8-byte unaligned copy of a `KramaMeta`'s text from `krama_text_blob` into `buf`.
 ///
 /// Covers `0..=8` byte krama outputs (99.5%+ of all scripts, including empty inherent-vowel
-/// matras) with a single `u64` load + store and no length branches.
+/// matras) with a single `u64` load + store when spare capacity permits, falling back otherwise.
 #[inline(always)]
 pub(crate) fn push_krama_meta_fast(buf: &mut String, blob: &str, meta: KramaMeta) {
     let len = meta.text_len as usize;
