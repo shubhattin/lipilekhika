@@ -369,7 +369,15 @@ func (ctx *transliterateCtx) emitKramaChar(ch rune, matchIndex int) {
 		entry := &ctx.textToKramaMap[matchIndex]
 		charToSearch = entry.Text
 		next = entry.Value.Next
-		index = kramaIndexOfText(ctx.fromData, charToSearch)
+		compactMap := ctx.lookupData.CompactMap
+		if ctx.useTypingMap {
+			compactMap = ctx.lookupData.CompactTypingMap
+		}
+		if compactMap[matchIndex].Kind == scriptdata.KramaKindNone {
+			index = int(compactMap[matchIndex].FallbackKramaIdx)
+		} else {
+			index = kramaIndexOfText(ctx.fromData, charToSearch)
+		}
 	}
 	if index < 0 {
 		ctx.emitUnknownChar(charToSearch)
@@ -431,6 +439,34 @@ func TransliterateTextCoreWith(
 	}
 	if len(customRules) > 0 {
 		text = applyCustomReplaceRules(text, fromData, customRules, scriptdata.CheckInInput)
+	}
+
+	useNativeNumerals := opts.UseNativeNumerals && !transOpt(transOptions, optKeepASCIINumerals)
+	includeInherentVowel := opts.IncludeInherentVowel || transOpt(transOptions, optIncludeInherentVowel)
+	useTypingChars := opts.TypingMode || transOpt(transOptions, optUseTypingChars)
+	preserveSpecificChars := transOpt(transOptions, optPreserveSpecificChars) && toName == "Normal"
+	sinhalaConjunctHalant := toName == "Sinhala" && transOpt(transOptions, optSinhalaConjunctHalant)
+	trackResultPieces := len(customRules) > 0 || sinhalaConjunctHalant
+
+	if !trackResultPieces && !isScriptTamilExt(fromName) && !isScriptTamilExt(toName) {
+		fromBrahmic := fromData.ScriptType == scriptdata.ScriptTypeBrahmic
+		toBrahmic := toData.ScriptType == scriptdata.ScriptTypeBrahmic
+		fromOther := fromData.ScriptType == scriptdata.ScriptTypeOther
+		toOther := toData.ScriptType == scriptdata.ScriptTypeOther
+
+		switch {
+		case fromBrahmic && toBrahmic && !useTypingChars:
+			return transliterateBrahmicToBrahmicFast(text, fromData, toData, useNativeNumerals, scratch), nil
+		case fromOther && toBrahmic:
+			if opts.TypingMode {
+				return transliterateOtherToBrahmicFast(text, fromData, toData, useNativeNumerals, includeInherentVowel, true, scratch), nil
+			}
+			if !useTypingChars {
+				return transliterateOtherToBrahmicFast(text, fromData, toData, useNativeNumerals, includeInherentVowel, false, scratch), nil
+			}
+		case fromBrahmic && toOther && !useTypingChars && !preserveSpecificChars:
+			return transliterateBrahmicToOtherFast(text, fromData, toData, useNativeNumerals, scratch), nil
+		}
 	}
 
 	var ctx transliterateCtx

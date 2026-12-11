@@ -48,6 +48,11 @@ func loadScriptDataMap() (map[string]*ScriptData, error) {
 		for i := range blob.Entries {
 			scriptDataMap[blob.Entries[i].Name] = &blob.Entries[i].Data
 		}
+		if normal := scriptDataMap["Normal"]; normal != nil {
+			for _, data := range scriptDataMap {
+				data.InitTypingLookups(normal)
+			}
+		}
 	})
 	return scriptDataMap, scriptDataErr
 }

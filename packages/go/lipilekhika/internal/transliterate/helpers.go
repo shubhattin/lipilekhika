@@ -221,77 +221,65 @@ func (r *resultStringBuilder) emitPiecesWithReorder(pieces []string, halant stri
 	}
 }
 
-const prevContextMaxLen = 3
-
-type prevContextEntry struct {
-	text string
-	kind scriptdata.ListKind
-}
+const (
+	prevContextMaxLen = 3
+	prevKindMask      = uint32(0x0F)
+	prevVyanjanaTag   = uint32(scriptdata.ListKindVyanjana)
+	prevMatraTag      = uint32(scriptdata.ListKindMatra)
+	prevNuqtaBit      = uint32(0x10)
+)
 
 // prevContextBuilder is a fixed-size sliding window over the last `prevContextMaxLen`
-// context items, kept inline to avoid a heap allocation per transliteration call.
-// Context consumers only ever need the list item kind, so that is stored instead of the item.
+// context items, packed into a 3-byte shift register (`state`: lowest byte = -1,
+// byte 1 = -2, byte 2 = -3).
+//
+// Each byte stores:
+//   - bits 0..3: ListKind tag (0 = None, 1 = Anya, 2 = Vyanjana, 3 = Matra, 4 = Svara)
+//   - bit 4 (prevNuqtaBit): whether the item's text equaled brahmicNuqta
 type prevContextBuilder struct {
-	arr [prevContextMaxLen]prevContextEntry
-	len int
-	// kind of the last item (`ListKindNone` if there is none), the one read for every character
-	last scriptdata.ListKind
+	state uint32
+	len   uint8
 }
 
 func (p *prevContextBuilder) clear() {
+	p.state = 0
 	p.len = 0
-	p.last = scriptdata.ListKindNone
 }
 
 func (p *prevContextBuilder) length() int {
-	return p.len
+	return int(p.len)
 }
 
-// at returns the entry at index `i` (supports -ve indices).
-func (p *prevContextBuilder) at(i int) *prevContextEntry {
-	if i < 0 {
-		i += p.len
-	}
-	if i < 0 || i >= p.len {
-		return nil
-	}
-	return &p.arr[i]
+func (p *prevContextBuilder) lastIsVyanjana() bool {
+	return (p.state & prevKindMask) == prevVyanjanaTag
 }
 
-// typeAt returns the kind at index `i` (`ListKindNone` if missing).
-func (p *prevContextBuilder) typeAt(i int) scriptdata.ListKind {
-	if e := p.at(i); e != nil {
-		return e.kind
-	}
-	return scriptdata.ListKindNone
+func (p *prevContextBuilder) endsWithVyanjana() bool {
+	s := p.state
+	return (s&prevKindMask) == prevVyanjanaTag ||
+		(s&((prevKindMask<<8)|prevNuqtaBit)) == ((prevVyanjanaTag<<8)|prevNuqtaBit)
 }
 
-// lastKind returns the kind of the last item (`ListKindNone` if there is none): `typeAt(-1)`,
-// cheap enough to be inlined with its caller.
-func (p *prevContextBuilder) lastKind() scriptdata.ListKind {
-	return p.last
-}
-
-// textAt returns the text at index `i` ("" if missing; stored texts are never empty).
-func (p *prevContextBuilder) textAt(i int) string {
-	if e := p.at(i); e != nil {
-		return e.text
+func (p *prevContextBuilder) clearIfVyanjanaMatra() {
+	s := p.state
+	if (s&((prevKindMask<<8)|prevKindMask)) == ((prevVyanjanaTag<<8)|prevMatraTag) ||
+		(s&((prevKindMask<<16)|(prevNuqtaBit<<8)|prevKindMask)) ==
+			((prevVyanjanaTag<<16)|(prevNuqtaBit<<8)|prevMatraTag) {
+		p.clear()
 	}
-	return ""
 }
 
 // push adds a new context item, enforcing the max length and skipping empty text.
-func (p *prevContextBuilder) push(text string, kind scriptdata.ListKind) {
+func (p *prevContextBuilder) push(text string, kind scriptdata.ListKind, isNuqta bool) {
 	if text == "" {
 		return
 	}
-	entry := prevContextEntry{text: text, kind: kind}
-	p.last = kind
-	if p.len == prevContextMaxLen {
-		copy(p.arr[:], p.arr[1:])
-		p.arr[prevContextMaxLen-1] = entry
-	} else {
-		p.arr[p.len] = entry
+	tag := uint32(kind)
+	if isNuqta {
+		tag |= prevNuqtaBit
+	}
+	p.state = ((p.state << 8) & 0x00FFFFFF) | tag
+	if p.len < prevContextMaxLen {
 		p.len++
 	}
 }

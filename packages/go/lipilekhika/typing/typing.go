@@ -170,8 +170,21 @@ const (
 // commitContextStart) the inherent vowel option does not apply, it is only for the last vyanjana
 // of the text (`kkk` is क्क्क, its head `kk` on its own would be क्क).
 func (c *TypingContext) transliterateInput(input string, atTextEnd bool) (transliterate.TransliterateOutput, error) {
+	includeInherentVowel := c.includeInherentVowel && atTextEnd
+	if len(c.customRules) == 0 &&
+		c.normalizedTypingLang != "Tamil-Extended" &&
+		c.toScriptData.ScriptType == scriptdata.ScriptTypeBrahmic {
+		return transliterate.TransliterateTypingOtherToBrahmicFast(
+			input,
+			c.fromScriptData,
+			c.toScriptData,
+			c.useNativeNumerals,
+			includeInherentVowel,
+			&c.scratch,
+		), nil
+	}
 	opts := c.buildTranslitOptions()
-	opts.IncludeInherentVowel = opts.IncludeInherentVowel && atTextEnd
+	opts.IncludeInherentVowel = includeInherentVowel
 	return transliterate.TransliterateTextCoreWith(
 		input,
 		"Normal",
@@ -244,17 +257,13 @@ func (c *TypingContext) TakeKeyInput(key string) (TypingDiff, error) {
 			ContextLength:      c.currContextLength,
 		}, nil
 	}
-	var ch rune
-	for _, r := range key {
-		ch = r
-		break
-	}
+	_, size := utf8.DecodeRuneInString(key)
 	now := time.Now()
 	// whole milliseconds, like JS `Date.now()`, so that 0 behaves the same
 	if !c.lastTime.IsZero() && now.Sub(c.lastTime).Milliseconds() > c.autoContextClearTimeMs {
 		c.ClearContext()
 	}
-	c.currInput += string(ch)
+	c.currInput += key[:size]
 	c.currInputLength++
 	prevOutput := c.currOutput
 
@@ -314,15 +323,20 @@ func (c *TypingContext) GetNormalizedScript() string {
 
 // computeDiff returns (toDeleteCharsCount, diffAddText) between previous and current output.
 func computeDiff(prevOutput, output string) (int, string) {
-	// common prefix length in bytes, compared rune by rune (no allocation)
+	// Compare bytes first, then back up to a UTF-8 rune boundary if two multi-byte runes
+	// share leading bytes.
+	minLen := len(prevOutput)
+	if len(output) < minLen {
+		minLen = len(output)
+	}
 	common := 0
-	for common < len(prevOutput) && common < len(output) {
-		a, sizeA := utf8.DecodeRuneInString(prevOutput[common:])
-		b, sizeB := utf8.DecodeRuneInString(output[common:])
-		if a != b || sizeA != sizeB {
-			break
+	for common < minLen && prevOutput[common] == output[common] {
+		common++
+	}
+	if common < minLen {
+		for common > 0 && !utf8.RuneStart(prevOutput[common]) {
+			common--
 		}
-		common += sizeA
 	}
 	toDelete := utf8.RuneCountInString(prevOutput[common:])
 	return toDelete, output[common:]
