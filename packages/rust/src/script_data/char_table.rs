@@ -4,25 +4,36 @@ use alloc::vec::Vec;
 const BLOCK_BITS: u32 = 7;
 const BLOCK_SIZE: usize = 1 << BLOCK_BITS;
 const BLOCK_MASK: usize = BLOCK_SIZE - 1;
-const EMPTY: u16 = u16::MAX;
+pub const EMPTY: u16 = u16::MAX;
+/// Tag in `combined_char_lookup` for passthrough skip characters (`' '`, `'\n'`, `,`, etc.).
+pub const SKIP_CHAR_TAG: u16 = u16::MAX - 1;
+/// Tag bit in `combined_char_lookup`: when set (and value < `SKIP_CHAR_TAG`), the low 15 bits
+/// are a direct `krama_text_arr` index (meaning the char is not in `text_to_krama_map`).
+pub const DIRECT_KRAMA_FLAG: u16 = 1 << 15;
+const NO_BLOCK: u32 = u32::MAX;
 
 /// Dense `char -> index` lookup.
 ///
 /// Each script's single-character keys live in ASCII plus a handful of 128-codepoint
 /// Unicode blocks (its own block, shared Devanagari punctuation, Vedic marks, ...), so
 /// a direct-indexed table per block replaces hashing with one or two array loads.
-/// Blocks are ordered by population so the script's primary block is probed first.
+/// The most-populated non-ASCII block is stored inline to avoid a pointer chase and loop
+/// on the common Brahmic path; any remaining blocks are ordered by population.
 #[derive(Debug)]
 pub struct CharIndexTable {
-    ascii: [u16; BLOCK_SIZE],                // chars 0..127 always present
-    blocks: Box<[(u32, [u16; BLOCK_SIZE])]>, // (block_id, 128-slot table) tuple
+    ascii: [u16; BLOCK_SIZE], // chars 0..127 always present
+    primary_block_id: u32,
+    primary_block: [u16; BLOCK_SIZE],
+    extra_blocks: Box<[(u32, [u16; BLOCK_SIZE])]>,
 }
 
 impl Default for CharIndexTable {
     fn default() -> Self {
         Self {
             ascii: [EMPTY; BLOCK_SIZE],
-            blocks: Box::new([]),
+            primary_block_id: NO_BLOCK,
+            primary_block: [EMPTY; BLOCK_SIZE],
+            extra_blocks: Box::new([]),
         }
     }
 }
@@ -61,27 +72,45 @@ impl CharIndexTable {
         }
 
         blocks.sort_by_key(|b| core::cmp::Reverse(b.2));
+        let mut iter = blocks.into_iter().map(|(id, table, _)| (id, table));
+        let (primary_block_id, primary_block) =
+            iter.next().unwrap_or((NO_BLOCK, [EMPTY; BLOCK_SIZE]));
         Self {
             ascii,
-            blocks: blocks
-                .into_iter()
-                .map(|(id, table, _)| (id, table))
-                .collect(),
+            primary_block_id,
+            primary_block,
+            extra_blocks: iter.collect(),
         }
     }
 
-    #[inline]
-    pub fn get(&self, ch: char) -> Option<usize> {
+    #[inline(never)]
+    fn get_extra(&self, block_id: u32, slot: usize) -> u16 {
+        for (id, table) in &self.extra_blocks {
+            if *id == block_id {
+                return table[slot];
+            }
+        }
+        EMPTY
+    }
+
+    #[inline(always)]
+    pub fn get_raw(&self, ch: char) -> u16 {
         let c = ch as u32;
-        let v = if c < BLOCK_SIZE as u32 {
+        if c < BLOCK_SIZE as u32 {
             self.ascii[c as usize]
         } else {
             let block_id = c >> BLOCK_BITS;
-            match self.blocks.iter().find(|(id, _)| *id == block_id) {
-                Some((_, table)) => table[c as usize & BLOCK_MASK],
-                None => EMPTY,
+            if block_id == self.primary_block_id {
+                self.primary_block[c as usize & BLOCK_MASK]
+            } else {
+                self.get_extra(block_id, c as usize & BLOCK_MASK)
             }
-        };
+        }
+    }
+
+    #[inline(always)]
+    pub fn get(&self, ch: char) -> Option<usize> {
+        let v = self.get_raw(ch);
         if v == EMPTY { None } else { Some(v as usize) }
     }
 }

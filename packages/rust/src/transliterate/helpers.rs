@@ -1,5 +1,5 @@
 use crate::ScriptListEnum;
-use crate::script_data::{List, ScriptData};
+use crate::script_data::{KRAMA_FLAG_HALANT, KramaMeta, ListKind, ListMeta, ScriptData};
 use alloc::borrow::{Cow, ToOwned};
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -17,15 +17,78 @@ impl ScriptData {
             .map(|item| item.0.as_str())
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn krama_text_or_empty(&self, idx: i16) -> &str {
         if idx < 0 {
             return "";
         }
-        self.krama_text_arr
-            .get(idx as usize)
-            .map(|item| item.0.as_str())
-            .unwrap_or("")
+        self.krama_text_of_index(idx as usize)
+    }
+
+    #[inline(always)]
+    pub fn krama_text_of_index(&self, idx: usize) -> &str {
+        match self.krama_meta.get(idx) {
+            Some(meta) => {
+                let start = meta.text_offset as usize;
+                let end = start + meta.text_len as usize;
+                // SAFETY: built from valid UTF-8 strings concatenated into `krama_text_blob`.
+                unsafe { self.krama_text_blob.get_unchecked(start..end) }
+            }
+            None => "",
+        }
+    }
+
+    #[inline(always)]
+    pub fn krama_meta_of(&self, idx: usize) -> KramaMeta {
+        self.krama_meta.get(idx).copied().unwrap_or_default()
+    }
+
+    #[inline(always)]
+    pub fn krama_list_meta_of_index(&self, idx: usize) -> ListMeta {
+        self.krama_meta
+            .get(idx)
+            .map_or(ListMeta::EMPTY, |m| m.list_meta())
+    }
+
+    #[inline(always)]
+    pub fn krama_list_meta(&self, idx: i16) -> ListMeta {
+        if idx < 0 {
+            ListMeta::EMPTY
+        } else {
+            self.krama_list_meta_of_index(idx as usize)
+        }
+    }
+
+    #[inline(always)]
+    pub fn krama_kind(&self, idx: i16) -> Option<ListKind> {
+        if idx < 0 {
+            None
+        } else {
+            self.krama_meta.get(idx as usize).and_then(|m| m.kind)
+        }
+    }
+
+    #[inline(always)]
+    pub fn krama_is_halant(&self, idx: i16) -> bool {
+        if idx < 0 {
+            false
+        } else {
+            self.krama_meta
+                .get(idx as usize)
+                .is_some_and(|m| (m.flags & KRAMA_FLAG_HALANT) != 0)
+        }
+    }
+
+    #[inline(always)]
+    pub fn list_meta_of(&self, list_ref: i16) -> ListMeta {
+        if list_ref < 0 {
+            ListMeta::EMPTY
+        } else {
+            self.list_meta
+                .get(list_ref as usize)
+                .copied()
+                .unwrap_or(ListMeta::EMPTY)
+        }
     }
 
     #[inline]
@@ -39,18 +102,97 @@ impl ScriptData {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn push_str_fallback(buf: &mut String, s: &str) {
+    buf.push_str(s);
+}
+
+/// Fast unchecked UTF-8 single-character decoder returning `(ch, byte_len)`.
+///
+/// # Safety
+/// `pos < bytes.len()` and `bytes[pos..]` must start at a valid UTF-8 character boundary
+/// within a valid UTF-8 `&str`.
+#[inline(always)]
+pub(crate) unsafe fn decode_utf8_unchecked(bytes: &[u8], pos: usize) -> (char, usize) {
+    let b0 = unsafe { *bytes.get_unchecked(pos) };
+    if b0 < 0x80 {
+        (b0 as char, 1)
+    } else if b0 < 0xE0 {
+        let b1 = unsafe { *bytes.get_unchecked(pos + 1) };
+        let cp = (((b0 & 0x1F) as u32) << 6) | ((b1 & 0x3F) as u32);
+        (unsafe { char::from_u32_unchecked(cp) }, 2)
+    } else if b0 < 0xF0 {
+        let b1 = unsafe { *bytes.get_unchecked(pos + 1) };
+        let b2 = unsafe { *bytes.get_unchecked(pos + 2) };
+        let cp = (((b0 & 0x0F) as u32) << 12) | (((b1 & 0x3F) as u32) << 6) | ((b2 & 0x3F) as u32);
+        (unsafe { char::from_u32_unchecked(cp) }, 3)
+    } else {
+        let b1 = unsafe { *bytes.get_unchecked(pos + 1) };
+        let b2 = unsafe { *bytes.get_unchecked(pos + 2) };
+        let b3 = unsafe { *bytes.get_unchecked(pos + 3) };
+        let cp = (((b0 & 0x07) as u32) << 18)
+            | (((b1 & 0x3F) as u32) << 12)
+            | (((b2 & 0x3F) as u32) << 6)
+            | ((b3 & 0x3F) as u32);
+        (unsafe { char::from_u32_unchecked(cp) }, 4)
+    }
+}
+
+/// Branchless 8-byte unaligned copy of a `KramaMeta`'s text from `krama_text_blob` into `buf`.
+///
+/// Covers `0..=8` byte krama outputs (99.5%+ of all scripts, including empty inherent-vowel
+/// matras) with a single `u64` load + store and no length branches.
+#[inline(always)]
+pub(crate) fn push_krama_meta_fast(buf: &mut String, blob: &str, meta: KramaMeta) {
+    let len = meta.text_len as usize;
+    if len <= 8 && buf.capacity() - buf.len() >= 8 {
+        // SAFETY:
+        // - `krama_text_blob` has 8 trailing NUL bytes, so reading 8 bytes at `text_offset`
+        //   is always in-bounds of the initialized allocation.
+        // - `buf.capacity() - buf.len() >= 8`, so writing 8 bytes at `dst` is in-bounds.
+        // - `set_len(old_len + len)` exposes only the exact `len` valid UTF-8 bytes.
+        unsafe {
+            let src = blob.as_ptr().add(meta.text_offset as usize);
+            let vec = buf.as_mut_vec();
+            let old_len = vec.len();
+            let dst = vec.as_mut_ptr().add(old_len);
+            let word = core::ptr::read_unaligned(src as *const u64);
+            core::ptr::write_unaligned(dst as *mut u64, word);
+            vec.set_len(old_len + len);
+        }
+        return;
+    }
+    if len == 0 {
+        return;
+    }
+    let start = meta.text_offset as usize;
+    // SAFETY: `start..start + len` is a valid UTF-8 slice in `blob`.
+    let s = unsafe { blob.get_unchecked(start..start + len) };
+    push_str_fallback(buf, s);
+}
+
+#[inline(always)]
+pub(crate) fn push_krama_index_fast(buf: &mut String, script_data: &ScriptData, idx: usize) {
+    if let Some(&meta) = script_data.krama_meta.get(idx) {
+        push_krama_meta_fast(buf, &script_data.krama_text_blob, meta);
+    }
+}
+
 /// `String::push_str` specialised for the 1..=16 byte pieces that make up almost all
 /// transliteration output: overlapping fixed-size copies lower to a couple of unaligned
 /// moves instead of a call into libc `memcpy`.
 #[inline(always)]
-fn push_str_small(buf: &mut String, s: &str) {
+pub(crate) fn push_str_small(buf: &mut String, s: &str) {
     let len = s.len();
-    if len == 0 || len > 16 {
-        buf.push_str(s);
+    if len == 0 {
         return;
     }
-    buf.reserve(len);
-    // SAFETY: `reserve` guarantees `len` bytes of spare capacity after `buf.len()`.
+    if len > 16 || buf.capacity() - buf.len() < len {
+        push_str_fallback(buf, s);
+        return;
+    }
+    // SAFETY: `buf.capacity() - buf.len() >= len` and `1 <= len <= 16`.
     // Every read below stays within `s` (each fixed-size window starts at 0 or ends at
     // `len`, and is only used when `len` covers it), and the destination windows mirror
     // the source windows, so exactly the bytes `dst[0..len]` are written with `s`'s bytes.
@@ -134,6 +276,7 @@ impl ResultStringBuilder {
         start..end
     }
 
+    #[inline(always)]
     pub fn emit(&mut self, text: &str) {
         if text.is_empty() {
             return;
@@ -144,6 +287,7 @@ impl ResultStringBuilder {
         push_str_small(&mut self.buf, text);
     }
     /// Emit a single character without heap-allocating a String.
+    #[inline(always)]
     pub fn emit_char(&mut self, c: char) {
         if self.track_pieces {
             self.offsets.push(self.buf.len());
@@ -273,124 +417,79 @@ impl fmt::Display for ResultStringBuilder {
     }
 }
 
-pub type PrevContextItem<'a> = (Option<&'a str>, Option<&'a List>);
-
-/// Stand-in for list items synthesized at runtime; context consumers only inspect the variant.
-pub static ANYA_LIST_ITEM: List = List::Anya {
-    krama_ref: Vec::new(),
-};
+pub type PrevContextItem<'a> = (Option<&'a str>, ListMeta);
 
 pub const PREV_CONTEXT_MAX_LEN: usize = 3;
 
-/// Variant tag of a [`List`] item.
-///
-/// `List` is niche-packed into its `Vec` fields, so reading the variant through a
-/// `&List` costs a pointer chase plus niche decoding; context entries only ever need
-/// the variant, so they store this byte instead.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ListKind {
-    Anya,
-    Vyanjana,
-    Matra,
-    Svara,
-}
-
-impl ListKind {
-    #[inline]
-    pub fn of(list: &List) -> Self {
-        match list {
-            List::Anya { .. } => ListKind::Anya,
-            List::Vyanjana { .. } => ListKind::Vyanjana,
-            List::Matra { .. } => ListKind::Matra,
-            List::Svara { .. } => ListKind::Svara,
-        }
-    }
-    #[inline]
-    pub fn is_matra(self) -> bool {
-        self == ListKind::Matra
-    }
-    #[inline]
-    pub fn is_vyanjana(self) -> bool {
-        self == ListKind::Vyanjana
-    }
-}
-
-type PrevContextEntry<'a> = (Option<&'a str>, Option<ListKind>);
+const KIND_MASK: u32 = 0x0F;
+const VYANJANA_TAG: u32 = ListKind::Vyanjana as u32;
+const MATRA_TAG: u32 = ListKind::Matra as u32;
+const NUQTA_BIT: u32 = 0x10;
 
 /// Fixed-size sliding window over the last `PREV_CONTEXT_MAX_LEN` context items,
-/// kept inline to avoid a heap allocation per transliteration call.
-pub struct PrevContextBuilder<'a> {
-    arr: [PrevContextEntry<'a>; PREV_CONTEXT_MAX_LEN],
-    len: usize,
+/// packed into a 3-byte shift register (`state`: lowest byte = -1, byte 1 = -2, byte 2 = -3).
+///
+/// Each byte holds:
+/// - bits 0..3: `ListKind` tag (0 = None, 1 = Anya, 2 = Vyanjana, 3 = Matra, 4 = Svara)
+/// - bit 4 (`NUQTA_BIT`): whether the item's text equaled `brahmic_nuqta`
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PrevContextBuilder {
+    state: u32,
+    len: u8,
 }
 
-impl<'a> PrevContextBuilder<'a> {
-    pub fn new() -> PrevContextBuilder<'a> {
-        PrevContextBuilder {
-            arr: [(None, None); PREV_CONTEXT_MAX_LEN],
-            len: 0,
-        }
+impl PrevContextBuilder {
+    #[inline(always)]
+    pub fn new() -> PrevContextBuilder {
+        PrevContextBuilder { state: 0, len: 0 }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn clear(&mut self) {
+        self.state = 0;
         self.len = 0;
     }
 
+    #[inline(always)]
     pub fn length(&self) -> usize {
-        self.len
+        self.len as usize
     }
 
-    /// Entry at a given index (supports -ve indices).
-    #[inline]
-    fn at(&self, i: isize) -> Option<&PrevContextEntry<'a>> {
-        let len = self.len as isize;
-        let idx = if i < 0 { i + len } else { i };
-        if idx < 0 || idx >= len {
-            None
-        } else {
-            self.arr.get(idx as usize)
+    /// True if `-1` is `Vyanjana`.
+    #[inline(always)]
+    pub fn last_is_vyanjana(&self) -> bool {
+        (self.state & KIND_MASK) == VYANJANA_TAG
+    }
+
+    /// True if `-1` is `Vyanjana`, OR (`-2` is `Vyanjana` and `-1` is `nuqta`).
+    #[inline(always)]
+    pub fn ends_with_vyanjana(&self) -> bool {
+        let s = self.state;
+        (s & KIND_MASK) == VYANJANA_TAG
+            || (s & ((KIND_MASK << 8) | NUQTA_BIT)) == ((VYANJANA_TAG << 8) | NUQTA_BIT)
+    }
+
+    /// Clears the context if it ends with `Vyanjana + Matra` or `Vyanjana + Nuqta + Matra`.
+    #[inline(always)]
+    pub fn clear_if_vyanjana_matra(&mut self) {
+        let s = self.state;
+        if (s & ((KIND_MASK << 8) | KIND_MASK)) == ((VYANJANA_TAG << 8) | MATRA_TAG)
+            || (s & ((KIND_MASK << 16) | (NUQTA_BIT << 8) | KIND_MASK))
+                == ((VYANJANA_TAG << 16) | (NUQTA_BIT << 8) | MATRA_TAG)
+        {
+            self.clear();
         }
-    }
-
-    #[allow(dead_code)]
-    pub fn last_text(&self) -> Option<&'a str> {
-        self.text_at(-1)
-    }
-    #[allow(dead_code)]
-    pub fn last_type(&self) -> Option<ListKind> {
-        self.type_at(-1)
-    }
-
-    #[inline]
-    pub fn type_at(&self, i: isize) -> Option<ListKind> {
-        self.at(i).and_then(|(_, kind)| *kind)
-    }
-
-    /// Text at a given index (supports -ve indices).
-    #[inline]
-    pub fn text_at(&self, i: isize) -> Option<&'a str> {
-        self.at(i).and_then(|(text_opt, _)| *text_opt)
-    }
-
-    /// Check if the last context item has the given type.
-    #[allow(dead_code)]
-    pub fn is_last_type(&self, t: ListKind) -> bool {
-        self.last_type() == Some(t)
     }
 
     /// Push a new context item, enforcing the max length and skipping empty/None text.
-    #[inline]
-    pub fn push(&mut self, (text, list): PrevContextItem<'a>) {
+    #[inline(always)]
+    pub fn push(&mut self, text: Option<&str>, kind: Option<ListKind>, is_nuqta: bool) {
         if text.is_none_or(|s| s.is_empty()) {
             return;
         }
-        let entry = (text, list.map(ListKind::of));
-        if self.len == PREV_CONTEXT_MAX_LEN {
-            self.arr.copy_within(1.., 0);
-            self.arr[PREV_CONTEXT_MAX_LEN - 1] = entry;
-        } else {
-            self.arr[self.len] = entry;
+        let tag = kind.map_or(0u32, |k| k as u32) | ((is_nuqta as u32) << 4);
+        self.state = ((self.state << 8) & 0x00FF_FFFF) | tag;
+        if (self.len as usize) < PREV_CONTEXT_MAX_LEN {
             self.len += 1;
         }
     }
@@ -732,12 +831,6 @@ pub fn with_tail(text: &str, tail: Option<char>) -> String {
     s
 }
 
-/// `true` if any krama index is not `-1` (the krama writes something in the target script)
-#[inline]
-pub fn krama_has_output(krama: &[i16]) -> bool {
-    krama.iter().any(|&k| k != -1)
-}
-
 /// A krama that is read as a whole: not empty, and no `-1` (prefix only) entry
 #[inline]
 pub fn is_fully_read_krama(krama: Option<&[i16]>) -> bool {
@@ -746,7 +839,7 @@ pub fn is_fully_read_krama(krama: Option<&[i16]>) -> bool {
 
 /// Emit the target-script text of each krama index directly (negative/missing entries
 /// produce nothing), without first collecting the pieces into a buffer.
-#[inline]
+#[inline(always)]
 pub fn emit_krama_pieces(
     result: &mut ResultStringBuilder,
     to_script_data: &ScriptData,
@@ -760,24 +853,13 @@ pub fn emit_krama_pieces(
 }
 
 impl ScriptData {
-    /// The list item (type info) of the `krama_text_arr` entry `krama_index`
-    #[inline]
-    pub fn list_item_of_krama_index(&self, krama_index: usize) -> Option<&List> {
-        let list_ref = self.krama_text_arr.get(krama_index)?.1?;
-        self.list.get(list_ref as usize)
-    }
-
-    /// [`Self::list_item_of_krama_index`] for a krama index as it is stored (`-1`: none)
-    #[inline]
-    pub fn list_item_of_krama(&self, krama_index: i16) -> Option<&List> {
-        self.list_item_of_krama_index(krama_index as usize)
-    }
-
     /// Whether the character is a mAtrA (vowel sign) of the script
+    #[inline]
     pub fn is_matra_char(&self, c: char) -> bool {
         self.krama_index_of_char(c)
-            .and_then(|i| self.list_item_of_krama_index(i))
-            .is_some_and(|k| k.is_matra())
+            .and_then(|i| self.krama_meta.get(i))
+            .and_then(|m| m.kind)
+            .is_some_and(ListKind::is_matra)
     }
 }
 

@@ -73,15 +73,15 @@ pub(super) fn only_read_in_longer_text(
     let mut end = index + 1;
     let mut read = false;
     while let Some(i) = map_index {
-        match cursor.peek_at(end) {
-            Some(c) if script_data.text_to_krama_map[i].1.next_chars.contains(&c) => {}
-            _ => break,
-        }
+        let Some(next_idx) = cursor
+            .peek_at(end)
+            .and_then(|c| script_data.text_to_krama_map[i].1.next_transitions.get(c))
+        else {
+            break;
+        };
         end += 1;
-        map_index = cursor
-            .slice(index, end)
-            .and_then(|text| script_data.text_to_krama_map_index(text, false));
-        if map_index.is_some_and(has_krama) {
+        map_index = Some(next_idx);
+        if has_krama(next_idx) {
             read = true;
         }
     }
@@ -158,8 +158,8 @@ where
         if !is_latin_combining_mark(mark)
             || self.text_to_krama_map[match_index]
                 .1
-                .next_chars
-                .contains(&mark)
+                .next_transitions
+                .contains(mark)
         {
             return None;
         }
@@ -178,13 +178,10 @@ where
         Some(head_index)
     }
 
-    /// Follows the `next` characters of the entries of the map to the longest text at
-    /// `text_index`, where the character is `ch`.
-    ///
-    /// Returns the index in `text_to_krama_map` (and from Tamil-Extended the superscript read
-    /// with it)
-    #[inline(always)]
-    fn scan_longest_match(&self, ch: char, text_index: usize) -> TextMatch {
+    /// Slow path of [`Self::scan_longest_match`] when a Tamil-Extended superscript is being
+    /// skipped (`ta_ext_skip_index != -1`).
+    #[inline(never)]
+    fn scan_longest_match_with_ta_ext_skip(&self, text_index: usize) -> TextMatch {
         let from_script_data = self.from_script_data;
         let to_script_data = self.to_script_data;
         let lookup_data = self.lookup_data;
@@ -198,34 +195,19 @@ where
 
         loop {
             let next_char = self.cursor.peek_at(text_index + scan_units + 1);
-            if self.ta_ext_skip_index != -1
-                && next_char.is_some()
-                && is_ta_ext_superscript_tail(next_char)
-            {
-                scan_units += 1; // each char is 1 unit
+            if next_char.is_some() && is_ta_ext_superscript_tail(next_char) {
+                scan_units += 1;
             }
 
             let end_index = text_index + scan_units + 1;
-            let single_char_lookup = scan_units == 0 && self.ta_ext_skip_index == -1;
-            // The single-char fast path never reads `char_to_search` unless the match
-            // has a `next` list, so build the slice lazily.
-            let char_to_search: Cow<'_, str> = if single_char_lookup {
-                Cow::Borrowed("")
-            } else {
-                self.scan_text(text_index, end_index)
-            };
-            let match_index = if single_char_lookup {
-                // more scan units only needed in case ta-ext so safe to do
-                lookup_data.text_to_krama_map_char_index(ch, use_typing_map)
-            } else {
+            let char_to_search = self.scan_text(text_index, end_index);
+            let Some(match_index) =
                 lookup_data.text_to_krama_map_index(char_to_search.as_ref(), use_typing_map)
-            };
-            let Some(match_index) = match_index else {
+            else {
                 return TextMatch::NONE;
             };
             let potential_match = &text_to_krama_map[match_index].1;
 
-            // vowel retraction support (kAUM etc.)
             if check_vowel_retraction
                 && let Some(krama) = &potential_match.krama
                 && !krama.is_empty()
@@ -234,7 +216,7 @@ where
                 if krama_id >= 0 {
                     let is_single_vowel = krama.len() == 1
                         && to_script_data
-                            .list_item_of_krama(krama_id)
+                            .krama_kind(krama_id)
                             .is_some_and(|t| t.is_svara() || t.is_matra());
                     if is_single_vowel {
                         last_valid_vowel_match_index = Some(match_index);
@@ -247,24 +229,15 @@ where
                 }
             }
 
-            // extend match if `next` allows it
-            let next_chars = &potential_match.next_chars;
-            if !next_chars.is_empty() {
+            let next_transitions = &potential_match.next_transitions;
+            if !next_transitions.is_empty() {
                 let nth_next_character = self.cursor.peek_at(end_index);
-
-                // Tamil-Extended special handling (superscript numbers after matra/halant/svara)
                 if self.is_from_tamil_ext
                     && let ScriptData::Brahmic { halant, .. } = from_script_data
                 {
-                    let char_to_search: Cow<'_, str> = if single_char_lookup {
-                        Cow::Borrowed(self.cursor.slice(text_index, end_index).unwrap_or_default())
-                    } else {
-                        char_to_search
-                    };
                     if let Some((index, superscript)) = self.ta_ext_match_with_superscript(
                         halant,
-                        next_chars,
-                        &char_to_search,
+                        next_transitions,
                         end_index,
                         nth_next_character,
                     ) {
@@ -275,7 +248,7 @@ where
                     }
                     if let Some(index) = self.ta_ext_split_before_halant_matra(
                         halant,
-                        next_chars,
+                        next_transitions,
                         &char_to_search,
                         end_index,
                         nth_next_character,
@@ -283,19 +256,125 @@ where
                         return TextMatch::of(index);
                     }
                 }
-
-                // Generic: if the next character is in the next list, extend scan and continue
                 if let Some(nth_ch) = nth_next_character
-                    && next_chars.contains(&nth_ch)
+                    && next_transitions.contains(nth_ch)
                 {
-                    scan_units += 1; // each char is 1 unit
+                    scan_units += 1;
+                    continue;
+                }
+            }
+
+            return TextMatch::of(match_index);
+        }
+    }
+
+    /// Follows the `next` characters of the entries of the map to the longest text at
+    /// `text_index`, where the character is `ch`.
+    ///
+    /// Returns the index in `text_to_krama_map` (and from Tamil-Extended the superscript read
+    /// with it)
+    #[inline(always)]
+    fn scan_longest_match(&self, ch: char, text_index: usize) -> TextMatch {
+        if self.ta_ext_skip_index != -1 {
+            return self.scan_longest_match_with_ta_ext_skip(text_index);
+        }
+
+        let from_script_data = self.from_script_data;
+        let to_script_data = self.to_script_data;
+        let lookup_data = self.lookup_data;
+        let text_to_krama_map = self.text_to_krama_map;
+        let use_typing_map = self.use_typing_map;
+
+        let Some(mut match_index) = lookup_data.text_to_krama_map_char_index(ch, use_typing_map)
+        else {
+            return TextMatch::NONE;
+        };
+
+        let mut scan_units: usize = 0;
+        let mut last_valid_vowel_match_index: Option<usize> = None;
+        let check_vowel_retraction =
+            self.mode == ContextMode::OtherToBrahmic && self.prev_ends_with_vyanjana();
+
+        loop {
+            let end_index = text_index + scan_units + 1;
+            let potential_match = &text_to_krama_map[match_index].1;
+
+            let next_transitions = &potential_match.next_transitions;
+
+            // vowel retraction support (kAUM etc.)
+            if check_vowel_retraction
+                && (last_valid_vowel_match_index.is_some() || !next_transitions.is_empty())
+            {
+                if potential_match.single_krama >= 0 {
+                    let is_single_vowel = to_script_data
+                        .krama_kind(potential_match.single_krama)
+                        .is_some_and(|t| t.is_svara() || t.is_matra());
+                    if is_single_vowel {
+                        last_valid_vowel_match_index = Some(match_index);
+                    } else if last_valid_vowel_match_index.is_some() {
+                        return TextMatch {
+                            index: last_valid_vowel_match_index,
+                            superscript: None,
+                        };
+                    }
+                } else if last_valid_vowel_match_index.is_some()
+                    && let Some(krama) = &potential_match.krama
+                    && krama.first().is_some_and(|&id| id >= 0)
+                {
+                    return TextMatch {
+                        index: last_valid_vowel_match_index,
+                        superscript: None,
+                    };
+                }
+            }
+
+            // extend match if `next_transitions` allows it
+            if !next_transitions.is_empty() {
+                let nth_next_character = self.cursor.peek_at(end_index);
+
+                // Tamil-Extended special handling (superscript numbers after matra/halant/svara)
+                if self.is_from_tamil_ext
+                    && let ScriptData::Brahmic { halant, .. } = from_script_data
+                {
+                    if let Some((index, superscript)) = self.ta_ext_match_with_superscript(
+                        halant,
+                        next_transitions,
+                        end_index,
+                        nth_next_character,
+                    ) {
+                        return TextMatch {
+                            index: Some(index),
+                            superscript: Some(superscript),
+                        };
+                    }
+                    let char_to_search = text_to_krama_map[match_index].0.as_str();
+                    if let Some(index) = self.ta_ext_split_before_halant_matra(
+                        halant,
+                        next_transitions,
+                        char_to_search,
+                        end_index,
+                        nth_next_character,
+                    ) {
+                        return TextMatch::of(index);
+                    }
+                }
+
+                // Generic: direct trie transition to the next entry index (no HashMap lookup)
+                if let Some(nth_ch) = nth_next_character
+                    && let Some(next_idx) = next_transitions.get(nth_ch)
+                {
+                    match_index = next_idx;
+                    scan_units += 1;
                     continue;
                 }
             }
 
             if scan_units > 0
-                && self.ta_ext_skip_index == -1
                 && self.from_is_other
+                && self
+                    .cursor
+                    .peek_at(end_index)
+                    .is_some_and(is_latin_combining_mark)
                 && let Some(head_index) =
                     self.nfd_split_before_marked_letter(match_index, text_index, end_index)
             {

@@ -5,8 +5,8 @@
 //! the result.
 
 use super::context::TransliterateCtx;
-use super::helpers::{char_eq_str, is_ta_ext_superscript_tail, is_vedic_svara_tail, with_tail};
-use crate::script_data::{Rule, TextToKramaMap};
+use super::helpers::{char_eq_str, is_ta_ext_superscript_tail, is_vedic_svara_tail};
+use crate::script_data::{NextTransitions, Rule, TextToKramaMap};
 use alloc::string::String;
 use core::borrow::Borrow;
 
@@ -44,8 +44,7 @@ where
     pub(super) fn ta_ext_match_with_superscript(
         &self,
         halant: &str,
-        next_chars: &[char],
-        char_to_search: &str,
+        next_transitions: &NextTransitions,
         end_index: usize,
         nth_next_character: Option<char>,
     ) -> Option<(usize, TaExtSuperscript)> {
@@ -72,7 +71,6 @@ where
         let sup_character = self.cursor.peek_at(sup_index);
         if !(sign.is_some() || sup_index > svaras_start)
             || !is_ta_ext_superscript_tail(sup_character)
-            || !sup_character.is_some_and(|c| next_chars.contains(&c))
             // no superscript is being skipped, or (with only svaras in between)
             // the skipped one is inside this match: the ² of க்² in க்²ரு॑² (खृ॑)
             || !(self.ta_ext_skip_index == -1
@@ -80,8 +78,7 @@ where
         {
             return None;
         }
-        let match_index = from_script_data
-            .text_to_krama_map_index(&with_tail(char_to_search, sup_character), false)?;
+        let match_index = sup_character.and_then(|c| next_transitions.get(c))?;
         // With only svaras in between, a superscript already skipped inside
         // this match (the ² of க்² in க்²ரு॑²) makes up for the one after the
         // svaras in the match length, so the whole match is advanced over.
@@ -103,7 +100,7 @@ where
     pub(super) fn ta_ext_split_before_halant_matra(
         &self,
         halant: &str,
-        next_chars: &[char],
+        next_transitions: &NextTransitions,
         char_to_search: &str,
         end_index: usize,
         nth_next_character: Option<char>,
@@ -118,7 +115,7 @@ where
         };
         let nth_ch = nth_next_character?;
         if tail_start == 0
-            || next_chars.contains(&nth_ch)
+            || next_transitions.contains(nth_ch)
             || end_index < back
             || self.cursor.slice(end_index - back, end_index) != Some(&char_to_search[tail_start..])
         {
@@ -155,7 +152,7 @@ where
             .text_to_krama_map_index(&tail, false)
             .and_then(|i| from_script_data.text_to_krama_map[i].1.krama.as_deref())
             .and_then(|krama| match krama {
-                &[k] => from_script_data.list_item_of_krama(k),
+                &[k] => from_script_data.krama_kind(k),
                 _ => None,
             })
             .is_some_and(|k| k.is_matra());
@@ -185,7 +182,7 @@ where
                     .krama
                     .as_ref()
                     .and_then(|k| k.first())
-                    .and_then(|&ki| self.from_script_data.list_item_of_krama(ki))
+                    .and_then(|&ki| self.from_script_data.krama_kind(ki))
                     .is_some_and(|l| l.is_vyanjana())
                 && is_ta_ext_superscript_tail(matched_text.chars().last()))
         {
@@ -218,7 +215,7 @@ where
         if pieces.len() == 1 && pieces[0] == to_halant
             || krama
                 .last()
-                .and_then(|&last| to_script_data.list_item_of_krama(last))
+                .and_then(|&last| to_script_data.krama_kind(last))
                 .is_some_and(|k| k.is_matra())
         {
             self.result
@@ -247,7 +244,8 @@ where
         let pieces = [to_script_data.krama_text_or_empty(krama_index as i16)];
         if pieces[0] == to_halant
             || to_script_data
-                .list_item_of_krama_index(krama_index)
+                .krama_meta_of(krama_index)
+                .kind
                 .is_some_and(|k| k.is_matra())
         {
             self.result
