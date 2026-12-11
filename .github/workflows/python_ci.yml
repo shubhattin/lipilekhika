@@ -67,8 +67,10 @@ jobs:
           uv sync --no-install-project
           uv build
           uv pip install --force-reinstall dist/*.whl
+          # Copy the compiled extension from the built wheel into the source package so
+          # `pytest` (which adds `packages/python` to sys.path via `tests/__init__.py`) loads it
+          # without a second Rust/maturin build.
+          unzip -j -o dist/*.whl 'lipilekhika/_lipilekhika*.so' -d lipilekhika/
           uvx ruff check .
           uvx ty check
-          # Run pytest from `tests/` with `-c /dev/null` so `packages/python` on sys.path
-          # does not shadow the installed wheel in `.venv` with the unbuilt source directory.
-          (cd tests && ../.venv/bin/pytest -c /dev/null)
+          uv run --no-sync pytest
