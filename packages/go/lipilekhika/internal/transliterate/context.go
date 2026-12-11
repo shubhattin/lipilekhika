@@ -157,18 +157,8 @@ func (ctx *transliterateCtx) init(
 }
 
 // prevEndsWithVyanjana reports whether the last context item is a vyanjana, or a vyanjana + nuqta
-//
-// (It and resultEndsWithTaExtSuperscript run for every character. The Go compiler only inlines
-// small functions, so each is the cheap test, with the rare one in a function of its own.)
 func (ctx *transliterateCtx) prevEndsWithVyanjana() bool {
-	return ctx.prevCtx.lastKind() == scriptdata.ListKindVyanjana || ctx.prevEndsWithVyanjanaNuqta()
-}
-
-// prevEndsWithVyanjanaNuqta reports whether the last two context items are a vyanjana + nuqta
-func (ctx *transliterateCtx) prevEndsWithVyanjanaNuqta() bool {
-	return ctx.hasNuqta &&
-		ctx.prevCtx.typeAt(-2) == scriptdata.ListKindVyanjana &&
-		ctx.prevCtx.textAt(-1) == ctx.brahmicNuqta
+	return ctx.prevCtx.endsWithVyanjana()
 }
 
 // resultEndsWithTaExtSuperscript reports whether the result ends with a Tamil-Extended
@@ -183,8 +173,11 @@ func (ctx *transliterateCtx) resultLastCharIsTaExtSuperscript() bool {
 
 // emitHalant emits the (skipped) halant in other -> brahmic conversion
 func (ctx *transliterateCtx) emitHalant() {
-	shouldReorder := ctx.resultEndsWithTaExtSuperscript()
-	ctx.result.emitPiecesWithReorder([]string{ctx.brahmicHalant}, ctx.toData.Halant, shouldReorder)
+	if ctx.resultEndsWithTaExtSuperscript() {
+		ctx.result.emitPiecesWithReorder([]string{ctx.brahmicHalant}, ctx.toData.Halant, true)
+	} else {
+		ctx.result.emit(ctx.brahmicHalant)
+	}
 	if ctx.sinhalaConjunctHalant {
 		if lp, ok := ctx.result.lastPiece(); ok {
 			ctx.result.rewriteAt(-1, lp+zwj)
@@ -196,7 +189,8 @@ func (ctx *transliterateCtx) emitHalant() {
 // halant (a halant variant matched as a whole, or the halant typed by its own key) is stored as
 // the halant itself
 func contextTextOfMatch(s *scriptdata.ScriptData, krama []int16, matchedText, halant string) string {
-	if len(krama) == 1 && kramaTextOrEmpty(s, int(krama[0])) == halant {
+	if len(krama) == 1 && krama[0] >= 0 && int(krama[0]) < len(s.KramaMeta) &&
+		(s.KramaMeta[krama[0]].Flags&scriptdata.KramaFlagHalant) != 0 {
 		return halant
 	}
 	return matchedText
@@ -205,15 +199,7 @@ func contextTextOfMatch(s *scriptdata.ScriptData, krama []int16, matchedText, ha
 // clearContextAfterMatra: vyanjana (+ nuqta) + mAtrA in the context, the syllable is complete,
 // an `anya` after it starts with an empty context
 func (ctx *transliterateCtx) clearContextAfterMatra() {
-	prev := &ctx.prevCtx
-	if (ctx.hasNuqta &&
-		prev.typeAt(-3) == scriptdata.ListKindVyanjana &&
-		prev.textAt(-2) == ctx.brahmicNuqta &&
-		prev.typeAt(-1) == scriptdata.ListKindMatra) ||
-		(prev.typeAt(-2) == scriptdata.ListKindVyanjana &&
-			prev.typeAt(-1) == scriptdata.ListKindMatra) {
-		prev.clear()
-	}
+	ctx.prevCtx.clearIfVyanjanaMatra()
 }
 
 // emitPendingSchwa (brahmic -> other) writes the inherent vowel of the vyanjana before the item,
@@ -238,7 +224,7 @@ func (ctx *transliterateCtx) emitPendingSchwa(itemText string, itemKind scriptda
 // It returns `true` when the item (the mAtrA) was written to the result here
 func (ctx *transliterateCtx) joinToPrevVyanjana(itemText string, itemList *scriptdata.ListItem) bool {
 	itemKind := itemList.Kind()
-	prevIsVyanjana := ctx.prevCtx.lastKind() == scriptdata.ListKindVyanjana
+	prevIsVyanjana := ctx.prevCtx.lastIsVyanjana()
 	if prevIsVyanjana &&
 		(itemKind == scriptdata.ListKindMatra || itemKind == scriptdata.ListKindSvara) {
 		linkedMatra := itemText
@@ -249,8 +235,11 @@ func (ctx *transliterateCtx) joinToPrevVyanjana(itemText string, itemList *scrip
 			}
 			linkedMatra = kramaTextOrEmpty(ctx.toData, kr)
 		}
-		ctx.result.emitPiecesWithReorder([]string{linkedMatra}, ctx.toData.Halant,
-			ctx.resultEndsWithTaExtSuperscript())
+		if ctx.resultEndsWithTaExtSuperscript() {
+			ctx.result.emitPiecesWithReorder([]string{linkedMatra}, ctx.toData.Halant, true)
+		} else {
+			ctx.result.emit(linkedMatra)
+		}
 		return true
 	}
 	if
@@ -275,8 +264,9 @@ func (ctx *transliterateCtx) updatePrevContext(
 	next []string,
 	emitsTaExtSuperscriptTail bool,
 ) {
+	isNuqta := ctx.hasNuqta && itemText == ctx.brahmicNuqta
 	if !ctx.typingMode {
-		ctx.prevCtx.push(itemText, itemKind)
+		ctx.prevCtx.push(itemText, itemKind, isNuqta)
 		return
 	}
 	// custom typing mode context clear logic
@@ -289,7 +279,7 @@ func (ctx *transliterateCtx) updatePrevContext(
 		ctx.prevCtx.clear()
 		return
 	}
-	ctx.prevCtx.push(itemText, itemKind)
+	ctx.prevCtx.push(itemText, itemKind, isNuqta)
 }
 
 // prevContextCleanup is called before an item is written: it writes what the context still owes

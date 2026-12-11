@@ -4,7 +4,7 @@ use super::helpers::{
 };
 use super::transliterate::TransliterationFnOptions;
 use crate::custom_options::CustomOptions;
-use crate::script_data::{CheckInEnum, List, Rule, ScriptData, TextToKramaMap};
+use crate::script_data::{CheckInEnum, ListKind, ListMeta, Rule, ScriptData, TextToKramaMap};
 use crate::scripts::ScriptListEnum;
 use alloc::string::String;
 use core::borrow::Borrow;
@@ -52,8 +52,8 @@ pub(super) struct TransliterateCtx<'a, R> {
     pub(super) custom_rules: &'a [R],
     pub(super) cursor: &'a mut InputTextCursor<'a>,
     pub(super) result: &'a mut ResultStringBuilder,
-    /// The last items read (their text in the input and the type of the brahmic script)
-    pub(super) prev_context: &'a mut PrevContextBuilder<'a>,
+    /// The last items read (packed shift register of kind + nuqta flag)
+    pub(super) prev_context: &'a mut PrevContextBuilder,
     pub(super) mode: ContextMode,
     /// halant of the brahmic script of the pair
     pub(super) brahmic_halant: Option<&'a str>,
@@ -111,7 +111,7 @@ where
         opts: TransliterationFnOptions,
         cursor: &'a mut InputTextCursor<'a>,
         result: &'a mut ResultStringBuilder,
-        prev_context: &'a mut PrevContextBuilder<'a>,
+        prev_context: &'a mut PrevContextBuilder,
     ) -> Self {
         let (brahmic_nuqta, brahmic_halant) = match (from_script_data, to_script_data) {
             (ScriptData::Brahmic { nuqta, halant, .. }, ScriptData::Other { .. }) => {
@@ -183,17 +183,9 @@ where
     }
 
     /// The last context item is a vyanjana, or a vyanjana + nuqta
-    #[inline]
+    #[inline(always)]
     pub(super) fn prev_ends_with_vyanjana(&self) -> bool {
-        self.prev_context
-            .type_at(-1)
-            .is_some_and(|k| k.is_vyanjana())
-            || (self.brahmic_nuqta.is_some()
-                && self
-                    .prev_context
-                    .type_at(-2)
-                    .is_some_and(|k| k.is_vyanjana())
-                && self.prev_context.text_at(-1) == self.brahmic_nuqta)
+        self.prev_context.ends_with_vyanjana()
     }
 
     /// The result ends with a Tamil-Extended superscript (a mAtrA, halant or Vedic svara written
@@ -215,9 +207,12 @@ where
         else {
             return;
         };
-        let should_reorder = self.result_ends_with_ta_ext_superscript();
-        self.result
-            .emit_pieces_with_reorder(&[brahmic_halant], to_halant, should_reorder);
+        if self.result_ends_with_ta_ext_superscript() {
+            self.result
+                .emit_pieces_with_reorder(&[brahmic_halant], to_halant, true);
+        } else {
+            self.result.emit(brahmic_halant);
+        }
 
         if self.sinhala_conjunct_halant
             && let Some(last_piece) = self.result.last_piece()
@@ -235,34 +230,20 @@ where
     /// starts with an empty context
     #[inline(always)]
     fn clear_context_after_matra(&mut self) {
-        if (self.brahmic_nuqta.is_some()
-            && self
-                .prev_context
-                .type_at(-3)
-                .is_some_and(|k| k.is_vyanjana())
-            && self.prev_context.text_at(-2) == self.brahmic_nuqta
-            && self.prev_context.type_at(-1).is_some_and(|k| k.is_matra()))
-            || (self
-                .prev_context
-                .type_at(-2)
-                .is_some_and(|k| k.is_vyanjana())
-                && self.prev_context.type_at(-1).is_some_and(|k| k.is_matra()))
-        {
-            self.prev_context.clear();
-        }
+        self.prev_context.clear_if_vyanjana_matra();
     }
 
     /// brahmic -> other: the inherent vowel of the vyanjana before the item, when the item is
     /// not its mAtrA or halant
     #[inline(always)]
-    fn emit_pending_schwa(&mut self, item_text: Option<&'a str>, item_type: Option<&'a List>) {
+    fn emit_pending_schwa(&mut self, item_text: Option<&'a str>, item_meta: ListMeta) {
         // Short-circuit chain ordered cheapest/most selective first (all checks are pure).
         // Since `item_text != halant` is required, the former `to_anya_or_null`
         // (`(!matra && text != halant) || anya || none`) reduces to `!matra`.
         if let ScriptData::Other {
             schwa_character, ..
         } = self.to_script_data
-            && !item_type.is_some_and(|k| k.is_matra())
+            && !item_meta.kind.is_some_and(ListKind::is_matra)
             // vyanjana or vyanjana + nuqta
             && self.prev_ends_with_vyanjana()
             && item_text != self.brahmic_halant
@@ -280,32 +261,23 @@ where
     ///
     /// Returns `true` when the item (the mAtrA) was written to the result here
     #[inline(always)]
-    fn join_to_prev_vyanjana(
-        &mut self,
-        item_text: Option<&'a str>,
-        item_type: Option<&'a List>,
-    ) -> bool {
+    fn join_to_prev_vyanjana(&mut self, item_text: Option<&'a str>, item_meta: ListMeta) -> bool {
         let to_script_data = self.to_script_data;
-        let prev_is_vyanjana = self
-            .prev_context
-            .type_at(-1)
-            .is_some_and(|k| k.is_vyanjana());
-        if prev_is_vyanjana && item_type.is_some_and(|k| k.is_matra() || k.is_svara()) {
-            let linked_matra: &str = item_type
-                .and_then(|item_type| match item_type {
-                    List::Svara {
-                        matra_krama_ref, ..
-                    } => Some(
-                        to_script_data.krama_text_or_empty(*matra_krama_ref.first().unwrap_or(&-1)),
-                    ),
-                    _ => None,
-                })
-                .unwrap_or_else(|| item_text.unwrap_or(""));
+        let prev_is_vyanjana = self.prev_context.last_is_vyanjana();
+        if prev_is_vyanjana && item_meta.kind.is_some_and(|k| k.is_matra() || k.is_svara()) {
+            let linked_matra: &str = if item_meta.kind == Some(ListKind::Svara) {
+                to_script_data.krama_text_or_empty(item_meta.matra_krama_idx)
+            } else {
+                item_text.unwrap_or("")
+            };
 
             if let ScriptData::Brahmic { halant, .. } = to_script_data {
-                let should_reorder = self.result_ends_with_ta_ext_superscript();
-                self.result
-                    .emit_pieces_with_reorder(&[linked_matra], halant, should_reorder);
+                if self.result_ends_with_ta_ext_superscript() {
+                    self.result
+                        .emit_pieces_with_reorder(&[linked_matra], halant, true);
+                } else {
+                    self.result.emit(linked_matra);
+                }
                 return true;
             }
             return false;
@@ -314,11 +286,11 @@ where
         // default transliteration behavior (without schwa deletion)
         (!self.include_inherent_vowel
             && prev_is_vyanjana
-            && !item_type.is_some_and(|k| k.is_matra())
+            && !item_meta.kind.is_some_and(ListKind::is_matra)
             && item_text != self.brahmic_halant)
             // if to include inherent vowel then check when to add that skipped halant
             || (self.include_inherent_vowel
-                && item_type.is_some_and(|k| k.is_vyanjana())
+                && item_meta.kind.is_some_and(ListKind::is_vyanjana)
                 && self.prev_ends_with_vyanjana())
         {
             self.emit_halant();
@@ -334,8 +306,9 @@ where
         next: Option<&[String]>,
         emits_ta_ext_superscript_tail: bool,
     ) {
+        let is_nuqta = self.brahmic_nuqta.is_some() && item.0 == self.brahmic_nuqta;
         if !self.typing_mode {
-            self.prev_context.push(item);
+            self.prev_context.push(item.0, item.1.kind, is_nuqta);
             return;
         }
         // custom typing mode context clear logic
@@ -346,18 +319,18 @@ where
                 && (emits_ta_ext_superscript_tail
                     || is_ta_ext_superscript_tail(self.result.last_char())))
             // do not clear the context only if case where the current added element is a vyanjana
-            && !item.1.is_some_and(|k| k.is_vyanjana())
+            && !item.1.kind.is_some_and(ListKind::is_vyanjana)
         {
             self.prev_context.clear();
             return;
         }
-        self.prev_context.push(item);
+        self.prev_context.push(item.0, item.1.kind, is_nuqta);
     }
 
     /// Called before an item is written: writes what the context still owes (the inherent vowel,
     /// the halant, or the item itself as a mAtrA), then adds the item to the context.
     ///
-    /// - `item`: the text of the current item (stored in the context) and its list item (type)
+    /// - `item`: the text of the current item (stored in the context) and its list metadata
     /// - `next`: the keys that can follow the item (typing mode: the context is kept while more
     ///   keys can follow)
     ///
@@ -385,15 +358,15 @@ where
         next: Option<&[String]>,
         emits_ta_ext_superscript_tail: bool,
     ) -> bool {
-        let (item_text, item_type) = item;
-        if item_type.is_some_and(|k| k.is_anya()) {
+        let (item_text, item_meta) = item;
+        if item_meta.kind.is_some_and(ListKind::is_anya) {
             self.clear_context_after_matra();
         }
         let mut result_str_concat_status = false;
         match self.mode {
-            ContextMode::BrahmicToOther => self.emit_pending_schwa(item_text, item_type),
+            ContextMode::BrahmicToOther => self.emit_pending_schwa(item_text, item_meta),
             ContextMode::OtherToBrahmic => {
-                result_str_concat_status = self.join_to_prev_vyanjana(item_text, item_type);
+                result_str_concat_status = self.join_to_prev_vyanjana(item_text, item_meta);
             }
             ContextMode::TypingToOther | ContextMode::None => {}
         }
@@ -410,9 +383,9 @@ where
         // (the JS version does not clear the context here)
         self.clear_context_after_matra();
         match self.mode {
-            ContextMode::BrahmicToOther => self.emit_pending_schwa(None, None),
+            ContextMode::BrahmicToOther => self.emit_pending_schwa(None, ListMeta::EMPTY),
             ContextMode::OtherToBrahmic => {
-                self.join_to_prev_vyanjana(None, None);
+                self.join_to_prev_vyanjana(None, ListMeta::EMPTY);
             }
             ContextMode::TypingToOther | ContextMode::None => {}
         }
@@ -421,7 +394,7 @@ where
 
 /// The text of a match as it is stored in the context: a match which is the halant (a halant
 /// variant matched as a whole, or the halant typed by its own key) is stored as the halant itself
-#[inline]
+#[inline(always)]
 pub(super) fn context_text_of_match<'a>(
     script_data: &ScriptData,
     krama: &[i16],
@@ -429,9 +402,7 @@ pub(super) fn context_text_of_match<'a>(
     halant: Option<&'a str>,
 ) -> &'a str {
     match halant {
-        Some(halant) if krama.len() == 1 && script_data.krama_text_or_empty(krama[0]) == halant => {
-            halant
-        }
+        Some(halant) if krama.len() == 1 && script_data.krama_is_halant(krama[0]) => halant,
         _ => matched_text,
     }
 }

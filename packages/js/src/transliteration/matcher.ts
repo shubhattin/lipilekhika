@@ -6,7 +6,14 @@
  * them to the longest text. It does not back out of a longer text, the few cases where the
  * longest text is not the one to read are handled here by name.
  */
-import type { ScriptData } from '../utils/get_script_data';
+import {
+  COMPACT_FLAG_HAS_TRANS,
+  COMPACT_NO_OVERFLOW,
+  LIST_KIND_MATRA,
+  LIST_KIND_SVARA,
+  type CompactTrie,
+  type ScriptData
+} from '../utils/get_script_data';
 import { MODE_OTHER_TO_BRAHMIC, prev_ends_with_vyanjana, type TransliterateCtx } from './context';
 import { ta_ext_match_with_superscript, ta_ext_split_before_halant_matra } from './tamil_ext';
 import {
@@ -150,71 +157,55 @@ function nfd_split_before_marked_letter(
   return -1;
 }
 
-/**
- * Follows the `next` characters of the entries of the map to the longest text at `text_index`.
- *
- * Iterative matching with retraction support for vyanjana+vowel context.
- * Instead of lookahead, we save the last valid vowel (svara/mAtrA) match and retract if needed
- *
- * @returns index in `ctx.text_to_krama_map`, `-1` if no match
- */
-function scan_longest_match(
+function trie_next_target(trie: CompactTrie, match_index: number, next_cp: number): number {
+  if (trie.t0_cp[match_index] === next_cp) return trie.t0_target[match_index];
+  if (trie.t1_cp[match_index] === next_cp) return trie.t1_target[match_index];
+  const ov_idx = trie.overflow_idx[match_index];
+  if (ov_idx !== COMPACT_NO_OVERFLOW) {
+    const ov = trie.overflow[ov_idx];
+    if (ov.table !== null) return ov.table.get(next_cp);
+    const cps = ov.cps!;
+    for (let i = 0; i < cps.length; i++) {
+      if (cps[i] === next_cp) return ov.targets![i];
+    }
+  }
+  return -1;
+}
+
+function scan_longest_match_with_ta_ext_skip(
   ctx: TransliterateCtx,
-  cp: number,
   text_index: number,
   char_width: number
 ): number {
   const { cursor, lookup_data, use_typing_map, from_script_data } = ctx;
   let scan_units = 0;
   let last_valid_vowel_match_index = -1;
-  // Flag to track if we're in a vyanjana+vowel context where retraction may be needed
   const check_vowel_retraction = ctx.mode === MODE_OTHER_TO_BRAHMIC && prev_ends_with_vyanjana(ctx);
 
   while (true) {
-    if (
-      ctx.ta_ext_skip_index !== -1 &&
-      isTaExtSuperscriptTailCp(cursor.cpAt(text_index + char_width + scan_units))
-    ) {
+    if (isTaExtSuperscriptTailCp(cursor.cpAt(text_index + char_width + scan_units))) {
       scan_units += 1; // superscript numbers are single UTF-16 units
     }
     const end_index = text_index + char_width + scan_units;
-    // The single char lookup is done by code point, so the search text is only built when needed
-    const single_char_lookup = scan_units === 0 && ctx.ta_ext_skip_index === -1;
-    let char_to_search = '';
-    let match_index: number;
-    if (single_char_lookup) {
-      // more scan units only needed in case ta-ext so safe to do
-      match_index = textToKramaMapCharIndex(lookup_data, cp, use_typing_map);
-    } else {
-      char_to_search = scan_text(ctx, text_index, end_index);
-      match_index = textToKramaMapIndex(lookup_data, char_to_search, use_typing_map);
-    }
+    const char_to_search = scan_text(ctx, text_index, end_index);
+    const match_index = textToKramaMapIndex(lookup_data, char_to_search, use_typing_map);
     if (match_index === -1) return -1;
 
-    // When in vyanjana context, track single-vowel (svara/mAtrA) matches for potential retraction
-    // eg: for kAUM :- काऊं
     if (check_vowel_retraction) {
       const krama = ctx.text_to_krama_map[match_index][1].krama;
       if (krama && krama.length >= 1) {
         if (is_single_vowel_krama(ctx.to_script_data, krama)) {
-          // Save this as a valid retraction point
           last_valid_vowel_match_index = match_index;
         } else if (last_valid_vowel_match_index !== -1) {
-          // Current match is NOT a single vowel but we have a saved vowel match
-          // Retract to the last valid vowel match
           return last_valid_vowel_match_index;
         }
       }
     }
 
-    // `next` entries are single characters, so their code points are precomputed
     const next_cps = ctx.text_to_krama_next_cps[match_index];
     if (next_cps !== null) {
       const nth_next_cp = cursor.cpAt(end_index);
-
       if (ctx.is_from_tamil_ext && from_script_data.script_type === 'brahmic') {
-        // Tamil-Extended only: work with strings here (rare path)
-        if (single_char_lookup) char_to_search = cursor.slice(text_index, end_index);
         const halant = from_script_data.halant;
         let ta_ext_index = ta_ext_match_with_superscript(
           ctx,
@@ -234,15 +225,111 @@ function scan_longest_match(
           );
         if (ta_ext_index !== -1) return ta_ext_index;
       }
-      // Generic: if the next character is in the next list, extend scan and continue
       if (nth_next_cp !== -1 && next_cps.includes(nth_next_cp)) {
         scan_units += cpWidth(nth_next_cp);
         continue;
       }
     }
-    if (scan_units > 0 && ctx.ta_ext_skip_index === -1 && ctx.from_is_other) {
-      const head_index = nfd_split_before_marked_letter(ctx, match_index, text_index, end_index);
-      if (head_index !== -1) return head_index;
+    return match_index;
+  }
+}
+
+/**
+ * Follows the `next` characters of the entries of the map to the longest text at `text_index`.
+ *
+ * Iterative matching with retraction support for vyanjana+vowel context.
+ * Instead of lookahead, we save the last valid vowel (svara/mAtrA) match and retract if needed
+ *
+ * @returns index in `ctx.text_to_krama_map`, `-1` if no match
+ */
+function scan_longest_match(
+  ctx: TransliterateCtx,
+  cp: number,
+  text_index: number,
+  char_width: number
+): number {
+  if (ctx.ta_ext_skip_index !== -1) {
+    return scan_longest_match_with_ta_ext_skip(ctx, text_index, char_width);
+  }
+  const { cursor, lookup_data, use_typing_map, from_script_data } = ctx;
+  let match_index = textToKramaMapCharIndex(lookup_data, cp, use_typing_map);
+  if (match_index === -1) return -1;
+
+  const trie = use_typing_map ? lookup_data.compact_typing_map : lookup_data.compact_map;
+  const to_krama_kinds = ctx.to_script_data.krama_kinds;
+  const trie_flags = trie.flags;
+  const trie_single = trie.single_krama;
+
+  let scan_units = 0;
+  let last_valid_vowel_match_index = -1;
+  // Flag to track if we're in a vyanjana+vowel context where retraction may be needed
+  const check_vowel_retraction = ctx.mode === MODE_OTHER_TO_BRAHMIC && prev_ends_with_vyanjana(ctx);
+
+  while (true) {
+    const end_index = text_index + char_width + scan_units;
+    const has_trans = (trie_flags[match_index] & COMPACT_FLAG_HAS_TRANS) !== 0;
+
+    // When in vyanjana context, track single-vowel (svara/mAtrA) matches for potential retraction
+    // eg: for kAUM :- काऊं
+    if (check_vowel_retraction && (last_valid_vowel_match_index !== -1 || has_trans)) {
+      const sk = trie_single[match_index];
+      if (sk >= 0) {
+        const k = to_krama_kinds[sk];
+        if (k === LIST_KIND_SVARA || k === LIST_KIND_MATRA) {
+          last_valid_vowel_match_index = match_index;
+        } else if (last_valid_vowel_match_index !== -1) {
+          return last_valid_vowel_match_index;
+        }
+      } else if (last_valid_vowel_match_index !== -1) {
+        const krama = trie.kramas[match_index];
+        if (krama !== null && krama.length >= 1) {
+          return last_valid_vowel_match_index;
+        }
+      }
+    }
+
+    if (has_trans) {
+      const nth_next_cp = cursor.cpAt(end_index);
+
+      if (ctx.is_from_tamil_ext && from_script_data.script_type === 'brahmic') {
+        const char_to_search = trie.texts[match_index];
+        const next_cps = ctx.text_to_krama_next_cps[match_index]!;
+        const halant = from_script_data.halant;
+        let ta_ext_index = ta_ext_match_with_superscript(
+          ctx,
+          halant,
+          ctx.text_to_krama_map[match_index][1].next!,
+          char_to_search,
+          end_index
+        );
+        if (ta_ext_index === -1)
+          ta_ext_index = ta_ext_split_before_halant_matra(
+            ctx,
+            halant,
+            char_to_search,
+            end_index,
+            nth_next_cp,
+            next_cps
+          );
+        if (ta_ext_index !== -1) return ta_ext_index;
+      }
+
+      // Generic: direct trie transition without substring slicing or Map hashing
+      if (nth_next_cp !== -1) {
+        const next_idx = trie_next_target(trie, match_index, nth_next_cp);
+        if (next_idx !== -1) {
+          match_index = next_idx;
+          scan_units += cpWidth(nth_next_cp);
+          continue;
+        }
+      }
+    }
+    if (scan_units > 0 && ctx.from_is_other) {
+      const mark_cp = cursor.cpAt(end_index);
+      if (mark_cp !== -1 && isLatinCombiningMark(mark_cp)) {
+        const head_index = nfd_split_before_marked_letter(ctx, match_index, text_index, end_index);
+        if (head_index !== -1) return head_index;
+      }
     }
     return match_index;
   }

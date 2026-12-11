@@ -120,13 +120,7 @@ func (ctx *transliterateCtx) nfdSplitBeforeMarkedLetter(matchIndex, textIndex, e
 	return headIndex
 }
 
-// scanLongestMatch follows the `next` characters of the entries of the map to the longest text at
-// `textIndex`, where the character is `ch`.
-//
-// It returns the index in `ctx.textToKramaMap` (`-1` if no match), and from Tamil-Extended the
-// superscript read with the match (`supIndex`, `-1` if none, and `supDetached`, see
-// `taExtMatchWithSuperscript`)
-func (ctx *transliterateCtx) scanLongestMatch(ch rune, textIndex int) (matchIndex, supIndex int, supDetached bool) {
+func (ctx *transliterateCtx) scanLongestMatchWithTaExtSkip(textIndex int) (matchIndex, supIndex int, supDetached bool) {
 	cursor := &ctx.cursor
 	lookupData, useTypingMap := ctx.lookupData, ctx.useTypingMap
 	scanUnits := 0
@@ -134,28 +128,16 @@ func (ctx *transliterateCtx) scanLongestMatch(ch rune, textIndex int) (matchInde
 	checkVowelRetraction := ctx.mode == modeOtherToBrahmic && ctx.prevEndsWithVyanjana()
 
 	for {
-		if ctx.taExtSkipIndex != -1 && isTaExtSuperscriptTail(cursor.peekAt(textIndex+scanUnits+1)) {
-			scanUnits++ // each char is 1 unit
+		if isTaExtSuperscriptTail(cursor.peekAt(textIndex + scanUnits + 1)) {
+			scanUnits++
 		}
-
 		endIndex := textIndex + scanUnits + 1
-		singleCharLookup := scanUnits == 0 && ctx.taExtSkipIndex == -1
-		// The single-char fast path never reads `charToSearch` unless the match
-		// has a `next` list, so build the slice lazily.
-		charToSearch := ""
-		if singleCharLookup {
-			// more scan units only needed in case ta-ext so safe to do
-			matchIndex = lookupData.TextToKramaMapCharIndex(ch, useTypingMap)
-		} else {
-			charToSearch = ctx.scanText(textIndex, endIndex)
-			matchIndex = lookupData.TextToKramaMapIndex(charToSearch, useTypingMap)
-		}
+		charToSearch := ctx.scanText(textIndex, endIndex)
+		matchIndex = lookupData.TextToKramaMapIndex(charToSearch, useTypingMap)
 		if matchIndex < 0 {
 			return -1, -1, false
 		}
 		potentialMatch := &ctx.textToKramaMap[matchIndex].Value
-
-		// vowel retraction support (kAUM etc.)
 		if checkVowelRetraction && len(potentialMatch.Krama) > 0 {
 			kramaID := potentialMatch.Krama[0]
 			if kramaID >= 0 {
@@ -169,17 +151,83 @@ func (ctx *transliterateCtx) scanLongestMatch(ch rune, textIndex int) (matchInde
 				}
 			}
 		}
-
-		// extend match if `next` allows it
 		nextChars := potentialMatch.NextChars
 		if len(nextChars) > 0 {
+			nthCh, nthOk := cursor.peekAt(endIndex)
+			if ctx.isFromTamilExt && ctx.fromData.ScriptType == scriptdata.ScriptTypeBrahmic {
+				if index, sup, detached := ctx.taExtMatchWithSuperscript(nextChars, charToSearch, endIndex, nthCh, nthOk); index >= 0 {
+					return index, sup, detached
+				}
+				if index := ctx.taExtSplitBeforeHalantMatra(nextChars, charToSearch, endIndex, nthCh, nthOk); index >= 0 {
+					return index, -1, false
+				}
+			}
+			if nthOk && containsRune(nextChars, nthCh) {
+				scanUnits++
+				continue
+			}
+		}
+		return matchIndex, -1, false
+	}
+}
+
+// scanLongestMatch follows the `next` characters of the entries of the map to the longest text at
+// `textIndex`, where the character is `ch`.
+//
+// It returns the index in `ctx.textToKramaMap` (`-1` if no match), and from Tamil-Extended the
+// superscript read with the match (`supIndex`, `-1` if none, and `supDetached`, see
+// `taExtMatchWithSuperscript`)
+func (ctx *transliterateCtx) scanLongestMatch(ch rune, textIndex int) (matchIndex, supIndex int, supDetached bool) {
+	if ctx.taExtSkipIndex != -1 {
+		return ctx.scanLongestMatchWithTaExtSkip(textIndex)
+	}
+	cursor := &ctx.cursor
+	lookupData, useTypingMap := ctx.lookupData, ctx.useTypingMap
+	matchIndex = lookupData.TextToKramaMapCharIndex(ch, useTypingMap)
+	if matchIndex < 0 {
+		return -1, -1, false
+	}
+	compactMap := lookupData.CompactMap
+	if useTypingMap {
+		compactMap = lookupData.CompactTypingMap
+	}
+	overflow := lookupData.OverflowTransitions
+	toMeta := ctx.toData.KramaMeta
+
+	scanUnits := 0
+	lastValidVowelMatchIndex := -1
+	checkVowelRetraction := ctx.mode == modeOtherToBrahmic && ctx.prevEndsWithVyanjana()
+
+	for {
+		endIndex := textIndex + scanUnits + 1
+		entry := compactMap[matchIndex]
+		hasTrans := (entry.Flags & scriptdata.CompactFlagHasTran) != 0
+
+		// vowel retraction support (kAUM etc.)
+		if checkVowelRetraction && (lastValidVowelMatchIndex >= 0 || hasTrans) {
+			if entry.SingleKrama >= 0 {
+				kind := toMeta[entry.SingleKrama].Kind
+				if kind == scriptdata.ListKindSvara || kind == scriptdata.ListKindMatra {
+					lastValidVowelMatchIndex = matchIndex
+				} else if lastValidVowelMatchIndex >= 0 {
+					return lastValidVowelMatchIndex, -1, false
+				}
+			} else if lastValidVowelMatchIndex >= 0 {
+				krama := ctx.textToKramaMap[matchIndex].Value.Krama
+				if len(krama) > 0 && krama[0] >= 0 {
+					return lastValidVowelMatchIndex, -1, false
+				}
+			}
+		}
+
+		// extend match if transitions allow it
+		if hasTrans {
 			nthCh, nthOk := cursor.peekAt(endIndex)
 
 			// Tamil-Extended special handling (superscript numbers after matra/halant/svara)
 			if ctx.isFromTamilExt && ctx.fromData.ScriptType == scriptdata.ScriptTypeBrahmic {
-				if singleCharLookup {
-					charToSearch = cursor.slice(textIndex, endIndex)
-				}
+				nextChars := ctx.textToKramaMap[matchIndex].Value.NextChars
+				charToSearch := ctx.textToKramaMap[matchIndex].Text
 				if index, sup, detached := ctx.taExtMatchWithSuperscript(nextChars, charToSearch, endIndex, nthCh, nthOk); index >= 0 {
 					return index, sup, detached
 				}
@@ -188,16 +236,21 @@ func (ctx *transliterateCtx) scanLongestMatch(ch rune, textIndex int) (matchInde
 				}
 			}
 
-			// Generic: if the next character is in the next list, extend scan and continue
-			if nthOk && containsRune(nextChars, nthCh) {
-				scanUnits++ // each char is 1 unit
-				continue
+			// Generic: direct trie transition without map hashing
+			if nthOk {
+				if nextIdx := entry.NextTarget(nthCh, overflow); nextIdx >= 0 {
+					matchIndex = nextIdx
+					scanUnits++
+					continue
+				}
 			}
 		}
 
-		if scanUnits > 0 && ctx.taExtSkipIndex == -1 && ctx.fromIsOther {
-			if headIndex := ctx.nfdSplitBeforeMarkedLetter(matchIndex, textIndex, endIndex); headIndex >= 0 {
-				return headIndex, -1, false
+		if scanUnits > 0 && ctx.fromIsOther {
+			if mark, ok := cursor.peekAt(endIndex); ok && isLatinCombiningMark(mark) {
+				if headIndex := ctx.nfdSplitBeforeMarkedLetter(matchIndex, textIndex, endIndex); headIndex >= 0 {
+					return headIndex, -1, false
+				}
 			}
 		}
 		return matchIndex, -1, false

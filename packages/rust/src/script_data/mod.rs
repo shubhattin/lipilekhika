@@ -9,6 +9,7 @@ mod script_list;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+pub use char_table::{DIRECT_KRAMA_FLAG, SKIP_CHAR_TAG};
 pub use custom_options::*;
 pub use schema::*;
 pub use script_list::*;

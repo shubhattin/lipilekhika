@@ -19,7 +19,12 @@
  *
  * Tamil-Extended has its own handling in Step 1 and when writing (`tamil_ext.ts`).
  */
-import { getScriptData, type ScriptData } from '../utils/get_script_data';
+import {
+  KRAMA_KIND_NONE,
+  getScriptData,
+  getScriptDataSync,
+  type ScriptData
+} from '../utils/get_script_data';
 import type { script_list_type } from '../utils/lang_list';
 import {
   resolve_transliteration_rules,
@@ -48,10 +53,16 @@ import {
   ta_ext_unconsumed_superscript_units
 } from './tamil_ext';
 import {
+  transliterate_brahmic_to_brahmic_fast,
+  transliterate_brahmic_to_other_fast,
+  transliterate_other_to_brahmic_fast
+} from './fast_paths';
+import {
   kramaTextOrEmpty,
   kramaIndexOfText,
   kramaIndexOfChar,
   applyTypingInputAliases,
+  isScriptTamilExt,
   isTaExtSuperscriptTail,
   cpWidth,
   getCustomScriptCharsData,
@@ -121,7 +132,9 @@ function emit_ascii_digit(ctx: TransliterateCtx, char_index: number, char_width:
   const char = ctx.cursor.slice(char_index, char_index + char_width);
   ctx.cursor.advance(char_width);
   // cleanup first, so a pending halant/schwa goes before the digit (k0 -> क्0)
-  prev_context_cleanup(ctx, char, null);
+  if (ctx.mode !== MODE_NONE) {
+    prev_context_cleanup(ctx, char, null);
+  }
   ctx.result.emit(char);
 }
 
@@ -434,10 +447,19 @@ function emit_krama_char(
 ) {
   const { from_script_data } = ctx;
   const text_to_krama_item = match_index !== -1 ? ctx.text_to_krama_map[match_index] : null;
-  const index =
-    text_to_krama_item === null
-      ? kramaIndexOfChar(from_script_data, cp) // by code point, no string needed
-      : kramaIndexOfText(from_script_data, text_to_krama_item[0]);
+  let index: number;
+  if (text_to_krama_item === null) {
+    index = kramaIndexOfChar(from_script_data, cp); // by code point, no string needed
+  } else {
+    const trie = ctx.use_typing_map
+      ? ctx.lookup_data.compact_typing_map
+      : ctx.lookup_data.compact_map;
+    if (!ctx.use_typing_map && trie.krama_kind[match_index] === KRAMA_KIND_NONE) {
+      index = trie.fallback_krama_idx[match_index];
+    } else {
+      index = kramaIndexOfText(from_script_data, text_to_krama_item[0]);
+    }
+  }
   // only built when needed
   const char_to_search =
     text_to_krama_item === null
@@ -494,8 +516,92 @@ export const transliterate_text_core = (
   if (typing_mode && from_script_name === 'Normal') {
     text = applyTypingInputAliases(text, to_script_name);
   }
-  text = apply_custom_replace_rules(text, from_script_data, custom_rules, 'input');
+  if (custom_rules.length > 0) {
+    text = apply_custom_replace_rules(text, from_script_data, custom_rules, 'input');
+  }
 
+  const use_typing_chars = typing_mode || trans_options['normal_to_all:use_typing_chars'] === true;
+  const preserve_specific_chars =
+    trans_options['all_to_normal:preserve_specific_chars'] === true && to_script_name === 'Normal';
+  const sinhala_conjunct_halant =
+    to_script_name === 'Sinhala' &&
+    trans_options['all_to_sinhala:use_conjunct_enabling_halant'] === true;
+
+  if (
+    custom_rules.length === 0 &&
+    !sinhala_conjunct_halant &&
+    !isScriptTamilExt(from_script_name) &&
+    !isScriptTamilExt(to_script_name)
+  ) {
+    const from_brahmic = from_script_data.script_type === 'brahmic';
+    const to_brahmic = to_script_data.script_type === 'brahmic';
+    if (from_brahmic && to_brahmic && !use_typing_chars) {
+      return transliterate_brahmic_to_brahmic_fast(
+        text,
+        from_script_data,
+        to_script_data,
+        use_native_numerals
+      );
+    }
+    if (!from_brahmic && to_brahmic) {
+      if (typing_mode) {
+        return transliterate_other_to_brahmic_fast(
+          text,
+          from_script_data,
+          to_script_data,
+          use_native_numerals,
+          include_inherent_vowel,
+          true
+        );
+      }
+      if (!use_typing_chars) {
+        return transliterate_other_to_brahmic_fast(
+          text,
+          from_script_data,
+          to_script_data,
+          use_native_numerals,
+          include_inherent_vowel,
+          false
+        );
+      }
+    }
+    if (from_brahmic && !to_brahmic && !use_typing_chars && !preserve_specific_chars) {
+      return transliterate_brahmic_to_other_fast(
+        text,
+        from_script_data,
+        to_script_data,
+        use_native_numerals
+      );
+    }
+  }
+
+  return transliterate_text_core_generic(
+    text,
+    from_script_name,
+    to_script_name,
+    from_script_data,
+    to_script_data,
+    trans_options,
+    custom_rules,
+    typing_mode,
+    use_native_numerals,
+    include_inherent_vowel
+  );
+};
+
+/** Generic cursor-based transliteration loop (used for custom rules, Tamil-Extended, and tests). */
+export const transliterate_text_core_generic = (
+  text: string,
+  from_script_name: script_list_type,
+  to_script_name: script_list_type,
+  from_script_data: ScriptData,
+  to_script_data: ScriptData,
+  trans_options: CustomOptionType,
+  custom_rules: CustomRulesType,
+  typing_mode: boolean,
+  use_native_numerals: boolean,
+  include_inherent_vowel: boolean
+) => {
   const ctx = create_transliterate_ctx(
     text,
     from_script_name,
@@ -562,10 +668,14 @@ export const transliterate_text = async (
   if (typing_mode && from_script_name !== 'Normal') {
     throw new Error('Typing mode is only supported with Normal script as the input');
   }
-  const [from_script_data, to_script_data] = await Promise.all([
-    getScriptData(from_script_name),
-    getScriptData(to_script_name)
-  ]);
+  let from_script_data = getScriptDataSync(from_script_name);
+  let to_script_data = getScriptDataSync(to_script_name);
+  if (from_script_data === undefined || to_script_data === undefined) {
+    [from_script_data, to_script_data] = await Promise.all([
+      getScriptData(from_script_name),
+      getScriptData(to_script_name)
+    ]);
+  }
   // Keep only the custom options active for this script pair and flatten the rules of the
   // enabled ones into one list: the core reads these, not the input options.
   const { trans_options: active_resolved_trans_options, custom_rules: resolved_custom_rules } =

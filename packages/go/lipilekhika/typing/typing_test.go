@@ -414,3 +414,20 @@ func TestLongConsonantRunWithInherentVowel(t *testing.T) {
 		t.Errorf("typing 20000 keys took %v, it should be linear", elapsed)
 	}
 }
+
+func TestInvalidUTF8KeyMapsToReplacementChar(t *testing.T) {
+	ctx, err := typing.NewTypingContext("Devanagari", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"\xff", "\xe0\xa4"} {
+		ctx.ClearContext()
+		diff, err := ctx.TakeKeyInput(bad)
+		if err != nil {
+			t.Fatalf("TakeKeyInput(%q) error: %v", bad, err)
+		}
+		if diff.DiffAddText != "\ufffd" {
+			t.Errorf("TakeKeyInput(%q) DiffAddText = %q, want %q", bad, diff.DiffAddText, "\ufffd")
+		}
+	}
+}

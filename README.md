@@ -11,8 +11,8 @@
 - 🔄 **Bidirectional Transliteration** - Supports all the modern Indian scripts, along with the standard romanization schemes such as IAST, ITRANS, SLP1 and Harvard-Kyoto ([script guide](https://lipilekhika.in/reference/script_guide/))
 - ⚡ **Real-time Typing** - Type in any Indian language using English keyboard with a intuitive map
 - 🎯 **Highly Customizable** - Custom Transliteration and Typing Options
-- 🚀 **Blazing Fast** - Optimized for performance in JavaScript and Rust
-- 📚 **Multiple Language Bindings** - Available as packages for JavaScript, Rust and Python
+- 🚀 **Blazing Fast** - Optimized for performance in Rust, Go, and JavaScript
+- 📚 **Multiple Language Bindings** - Available as packages for JavaScript, Rust, Python, and Go
 - 🌐 **Multi-platform** - Use on multiple devices. Web, Windows, macOS, Linux, Android
 
 ## Apps
@@ -53,50 +53,41 @@ Get them all from **[lipilekhika.in/download](https://lipilekhika.in/download/)*
 
 ## ⚡ Performance
 
-Benchmarks on the shared [`test_data`](./test_data) corpus. **Speed** is how many times faster than pure JavaScript on Node.js (1.00×), higher is better. The multi-thread runs (10 threads) are compared with the same single-thread JavaScript time.
+Benchmarks on the shared [`test_data`](./test_data) corpus. **Speed** is how many times faster than pure JavaScript on Node.js (1.00×), higher is better. Multi-thread runs (10 threads) are compared with the same single-thread JavaScript time. See [**Performance & Architecture Notes**](./docs/PERFORMANCE.md) for per-category breakdowns, `p75`/`p99` latencies, memory usage, and optimization history.
 
 `Benchmark machine: Intel Core i5-12450H (12 threads, up to 4.40 GHz)`
 
-**Transliteration** (one pass over 9778 cases)
+**Transliteration** (one pass over 9,778 cases, ~2.41 MB)
 
 | Implementation          | Time (ms) |      Speed |
 | ----------------------- | --------: | ---------: |
-| **Rust**                |      25.3 |  **7.83×** |
-| **Rust**, multi-thread  |       5.7 | **34.90×** |
-| Go                      |      55.4 |      3.58× |
-| Go, multi-thread        |      16.0 |     12.39× |
-| Python ¹                |      37.4 |      5.31× |
-| Kotlin ¹ (JVM)          |      39.9 |      4.97× |
-| N-API ¹, Bun            |      44.1 |      4.49× |
-| N-API ¹, Node.js        |      53.2 |      3.73× |
-| WebAssembly ¹, Bun      |      50.8 |      3.90× |
-| WebAssembly ¹, Node.js  |      65.0 |      3.05× |
-| Dart ¹ ²                |     106.0 |      1.87× |
-| JavaScript, Bun         |     130.3 |      1.52× |
-| **JavaScript**, Node.js |     198.3 |      1.00× |
+| **Rust**, multi-thread  |       2.8 | **16.80×** |
+| Go, multi-thread        |       6.3 |      7.49× |
+| **Rust**                |      11.9 |  **3.96×** |
+| Python ¹                |      20.9 |      2.26× |
+| Go                      |      23.4 |      2.02× |
+| N-API ¹, Bun            |      30.0 |      1.57× |
+| WebAssembly ¹, Node.js  |      34.7 |      1.36× |
+| WebAssembly ¹, Bun      |      35.1 |      1.35× |
+| N-API ¹, Node.js        |      36.1 |      1.31× |
+| **JavaScript**, Node.js |      47.2 |      1.00× |
+| JavaScript, Bun         |      48.9 |      0.97× |
 
-**Typing** (the 4010 `Normal` cases, typed key by key)
+**Typing** (the 4,010 `Normal` cases, typed key by key)
 
-| Implementation          | Time (ms) |      Speed |
-| ----------------------- | --------: | ---------: |
-| **Rust**                |       112 | **15.31×** |
-| Kotlin ¹ (JVM)          |       243 |      7.06× |
-| Python ¹                |       250 |      6.87× |
-| Go                      |       267 |      6.43× |
-| N-API ¹, Node.js        |       408 |      4.20× |
-| N-API ¹, Bun            |       411 |      4.17× |
-| Dart ¹ ²                |       957 |      1.79× |
-| JavaScript, Bun         |      1254 |      1.37× |
-| **JavaScript**, Node.js |      1715 |      1.00× |
+| Implementation          | Time (ms) |     Speed |
+| ----------------------- | --------: | --------: |
+| **Rust**                |      56.8 | **6.04×** |
+| Go                      |     133.2 |     2.58× |
+| Python ¹                |     187.9 |     1.83× |
+| N-API ¹, Node.js        |     323.2 |     1.06× |
+| JavaScript, Bun         |     328.2 |     1.05× |
+| **JavaScript**, Node.js |     343.2 |     1.00× |
+| N-API ¹, Bun            |     349.4 |     0.98× |
 
-¹ via the Rust core. ² single cold pass [script](./packages/dart/lipilekhika/scripts/benchmark.dart).
+¹ via the Rust core. Kotlin (JVM/JNI) and Dart (FFI) also wrap the Rust core and inherit its ~2× speedup (not re-measured in this run).
 
-Averages of the statistical suites: Rust [criterion](./packages/rust/src/benches/benchmark.rs), JS / WASM / N-API [mitata](./packages/js/scripts/bench_suite.mjs) (the built package), Go [`testing.B`](./packages/go/lipilekhika/benchmark_test.go), Python [pytest-benchmark](./packages/python/benchmarks/bench_lipilekhika.py), Kotlin [`Benchmark.kt`](./packages/kotlin/lipilekhika/src/test/kotlin/com/shubhattin/lipilekhika/core/Benchmark.kt). See [Contributing](./CONTRIBUTING.md#benchmarks) for how to run them.
-
-> Even the initial Rust rewrite (almost line by line) was _439 ms_ (JS : 740 ms). But after some simple optmization like
-> using `HashMap` (over binary search for lookups) and `Vec<char>` (to iterate in string) it was at _155 ms_ (JS : 460 ms). But now after optimizations
-> (like avoid heap allocations and better data structures). Moving to `no_std` also improved performance (-12ms) for some reason.
-> That got it to _51 ms_, and later hot path work (dense char lookup tables, allocation free context, buffer reuse while typing) to **23 ms** (for the 8879 cases of then, the test data has grown since).
+Averages of the statistical suites: Rust [criterion](./packages/rust/src/benches/benchmark.rs), JS / WASM / N-API [mitata](./packages/js/scripts/bench_suite.mjs) (built package), Go [`testing.B`](./packages/go/lipilekhika/benchmark_test.go), Python [pytest-benchmark](./packages/python/benchmarks/bench_lipilekhika.py). See [Contributing](./CONTRIBUTING.md#benchmarks) for how to run them, and [docs/PERFORMANCE.md](./docs/PERFORMANCE.md) for full details.
 
 ## 🤝 Contributing
 

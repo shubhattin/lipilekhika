@@ -16,7 +16,8 @@ use std::time::Instant;
 use crate::script_data::{List, ScriptData};
 use crate::transliterate::transliterate::{
     TransliterateScratch, TransliterationFnOptions, TransliterationOutput,
-    resolve_transliteration_rules, transliterate_text_core_with,
+    resolve_transliteration_rules, transliterate_other_to_brahmic_fast,
+    transliterate_text_core_with,
 };
 
 /// Default time in milliseconds after which the context will be cleared automatically.
@@ -167,8 +168,24 @@ impl TypingContext {
     /// context, see `commit_context_start`) the inherent vowel option does not apply, it is only
     /// for the last vyanjana of the text (`kkk` is क्क्क, its head `kk` on its own would be क्क).
     fn transliterate_input(&mut self, input: &str, at_text_end: bool) -> TransliterationOutput {
+        let include_inherent_vowel = self.include_inherent_vowel & at_text_end;
+        if self.custom_rules.is_empty()
+            && self.typing_script != ScriptListEnum::TamilExtended
+            && let ScriptData::Brahmic { halant, nuqta, .. } = self.to_script_data
+        {
+            return transliterate_other_to_brahmic_fast::<true>(
+                input,
+                self.from_script_data,
+                self.to_script_data,
+                halant.as_str(),
+                nuqta.as_deref(),
+                self.use_native_numerals,
+                include_inherent_vowel,
+                core::mem::take(&mut self.scratch.out),
+            );
+        }
         let mut translit_options = self.build_translit_options();
-        translit_options.include_inherent_vowel &= at_text_end;
+        translit_options.include_inherent_vowel = include_inherent_vowel;
         transliterate_text_core_with(
             input,
             &ScriptListEnum::Normal,
@@ -331,13 +348,18 @@ impl TypingContext {
 ///
 /// Returns `(to_delete_chars_count, diff_add_text)`.
 fn compute_diff(prev_output: &str, output: &str) -> (usize, String) {
-    // Single pass: compute common prefix length in bytes using chars
-    let common_bytes: usize = prev_output
-        .chars()
-        .zip(output.chars())
-        .take_while(|(a, b)| a == b)
-        .map(|(a, _)| a.len_utf8())
-        .sum();
+    // Compare bytes first, then back up to a UTF-8 char boundary if two multi-byte chars
+    // share leading bytes.
+    let a = prev_output.as_bytes();
+    let b = output.as_bytes();
+    let min_len = a.len().min(b.len());
+    let mut common_bytes = 0;
+    while common_bytes < min_len && a[common_bytes] == b[common_bytes] {
+        common_bytes += 1;
+    }
+    while common_bytes > 0 && !prev_output.is_char_boundary(common_bytes) {
+        common_bytes -= 1;
+    }
 
     let to_delete_chars_count = prev_output[common_bytes..].chars().count();
     let diff_add_text = output[common_bytes..].to_string();

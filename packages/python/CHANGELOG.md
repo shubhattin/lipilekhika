@@ -5,6 +5,7 @@
 <!-- TODO before release: document `get_script_input_texts(script)` in the README and on the docs site (Realtime Typing page) -->
 
 - New `get_script_input_texts(script)`: every text a script reads, with the other spellings of its letters (ITRANS `R^i` for `RRi`)
+- Faster transliteration (~1.8×, 37.4 → 20.9 ms) and typing (~1.3×, 250 → 188 ms) via the optimized Rust core ([#247](https://github.com/shubhattin/lipilekhika/pull/247))
 
 ## python-lib@1.1.0
 
