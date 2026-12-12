@@ -167,6 +167,11 @@ const ISOLATED_CHECKS = {
     const bytes = WASM_BYTES();
     await slim.initWasm(new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength));
   },
+  'slim (Promise<bytes>)': async (slim) => {
+    await slim.initWasm(Promise.resolve(WASM_BYTES()));
+  },
+  // the default embedded module (`dist/esm/wasm.mjs`, base64 decoded to bytes)
+  'embedded (no undici)': null,
   // a native binary that can not be found (eg. an unsupported platform): the errors are reported
   // on the calls, the process is not ended by an unhandled rejection
   'napi missing binary': null,
@@ -183,6 +188,19 @@ const ISOLATED_CHECKS = {
   // environment): transliteration and typing work there too
   'napi worker_threads': null
 };
+
+/**
+ * Loading from a `WebAssembly.Module` or bytes must not touch the `Response` / `Request` globals:
+ * in Node.js their first access loads `undici` (~20 ms of cold start). Not `browser`: its `fetch`
+ * of a file URL loads `undici` on purpose.
+ */
+const NO_UNDICI_CHECKS = new Set([
+  'embedded (no undici)',
+  'slim (WebAssembly.Module)',
+  'slim (bytes)',
+  'slim (DataView)',
+  'slim (Promise<bytes>)'
+]);
 
 /** What the Worker of `napi worker_threads` runs (an ES module, given as a `data:` URL) */
 const WORKER_SOURCE = (nodeUrl) => `
@@ -307,12 +325,27 @@ async function isolated(mode) {
       loaded,
       typeof Bun !== 'undefined' ? 'file' : 'embedded fallback'
     );
+  } else if (mode === 'embedded (no undici)') {
+    const mod = await import(target('../dist/esm/wasm.mjs', ''));
+    await mod.preloadWasm();
+    actual = await mod.transliterate_wasm(text, from, to);
   } else {
     const slim = await import(target('../dist/esm/wasm_slim.mjs', ''));
     await ISOLATED_CHECKS[mode](slim);
     actual = await slim.transliterate_wasm(text, from, to);
   }
   check(`wasm ${mode}${mode === 'browser' ? ` (${loaded})` : ''}`, actual, expected);
+  if (
+    NO_UNDICI_CHECKS.has(mode) &&
+    typeof Bun === 'undefined' &&
+    Array.isArray(process.moduleLoadList)
+  ) {
+    check(
+      `wasm ${mode}: undici not loaded`,
+      process.moduleLoadList.some((m) => m.includes('undici')),
+      false
+    );
+  }
   process.exitCode = 0;
 }
 

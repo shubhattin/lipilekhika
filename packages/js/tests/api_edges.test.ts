@@ -7,6 +7,7 @@ import { getNormalizedScriptName, transliterate, transliterate_wasm } from '../s
 import { transliterate_node, createTypingContext as createTypingContextNode } from '../src/node';
 import { createTypingContext } from '../src/typing';
 import { initWasm, transliterate_wasm as transliterate_wasm_slim } from '../src/wasm_slim';
+import { bytesFromBase64 } from '../wasm/bind';
 
 const TRANSLITERATE = {
   js: transliterate,
@@ -296,5 +297,78 @@ describe('Runtimes without newer globals (review)', () => {
       if (file.includes(`${path.sep}pkg${path.sep}`)) continue;
       expect(readFileSync(file, 'utf8').includes('(?<'), file).toBe(false);
     }
+  });
+});
+
+describe('bytesFromBase64', () => {
+  // [name, bytes]: every base64 padding length (`==`, `=`, none), the WASM header, all bytes
+  const CASES: [string, number[]][] = [
+    ['empty', []],
+    ['1 byte (==)', [0xfb]],
+    ['2 bytes (=)', [0xfb, 0xff]],
+    ['3 bytes (no padding)', [0xfb, 0xff, 0x00]],
+    ['WASM header', [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]],
+    ['0..255', Array.from({ length: 256 }, (_, i) => i)]
+  ];
+  const ENCODED = CASES.map(([name, bytes]) => {
+    const base64 = Buffer.from(bytes).toString('base64');
+    return [name, base64, bytes] as const;
+  });
+
+  const fromBase64 = Object.getOwnPropertyDescriptor(Uint8Array, 'fromBase64');
+  const removeFromBase64 = () => {
+    // @ts-expect-error removed to test the fallbacks (restored in `afterEach`)
+    delete Uint8Array.fromBase64;
+    expect((Uint8Array as { fromBase64?: unknown }).fromBase64).toBeUndefined();
+  };
+  afterEach(() => {
+    if (fromBase64) {
+      Object.defineProperty(Uint8Array, 'fromBase64', fromBase64);
+    } else {
+      // @ts-expect-error remove stub installed on runtimes without `Uint8Array.fromBase64` (Node 22/24)
+      delete Uint8Array.fromBase64;
+    }
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  const PATHS = {
+    'Uint8Array.fromBase64': () => {
+      if (!fromBase64) {
+        // Node 22 / 24 LTS lack `Uint8Array.fromBase64`: stub it so the dispatch branch is still tested
+        Object.defineProperty(Uint8Array, 'fromBase64', {
+          value: (b: string) => {
+            const buf = Buffer.from(b, 'base64');
+            return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+          },
+          configurable: true,
+          writable: true
+        });
+      }
+    },
+    'globalThis.Buffer': removeFromBase64,
+    atob: () => {
+      removeFromBase64();
+      vi.stubGlobal('Buffer', undefined);
+    }
+  };
+
+  describe.each(Object.entries(PATHS))('%s', (path, setup) => {
+    it.each(ENCODED)('%s', (_, base64, bytes) => {
+      setup();
+      const fromBase64Spy =
+        path === 'Uint8Array.fromBase64'
+          ? vi.spyOn(Uint8Array as { fromBase64: (b: string) => Uint8Array }, 'fromBase64')
+          : null;
+      const bufferFrom = path === 'globalThis.Buffer' ? vi.spyOn(Buffer, 'from') : null;
+      const decoded = bytesFromBase64(base64);
+      if (fromBase64Spy) expect(fromBase64Spy).toHaveBeenCalledWith(base64);
+      if (bufferFrom) expect(bufferFrom).toHaveBeenCalledWith(base64, 'base64');
+      expect(decoded).toBeInstanceOf(Uint8Array);
+      // a plain `Uint8Array` (not a Node `Buffer`), as the glue expects
+      expect(Object.getPrototypeOf(decoded)).toBe(Uint8Array.prototype);
+      expect(Array.from(decoded)).toEqual(bytes);
+      if (path === 'atob') expect(globalThis.Buffer).toBeUndefined();
+    });
   });
 });

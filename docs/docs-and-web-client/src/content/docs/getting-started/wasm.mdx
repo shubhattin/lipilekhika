@@ -47,7 +47,7 @@ await preloadWasm();
 | --- | --- | --- |
 | `lipilekhika` | Embedded (base64) in a chunk loaded on first use | **Recommended.** Node.js, Bun, Deno, browsers, any bundler or CDN, no setup |
 | `lipilekhika/wasm` | Loaded the best way for the runtime (see below) | Cloudflare Workers and Vercel Edge (required there), and the separate `.wasm` file in browsers |
-| `lipilekhika/wasm/slim` | Nothing embedded, you pass the `.wasm` file to `initWasm()` | A strict CSP, hosting the file yourself, or a setup the others do not cover |
+| `lipilekhika/wasm/slim` | Nothing embedded, you pass the `.wasm` file to `initWasm()` | Hosting the `.wasm` file yourself (custom URL/CDN), or a setup the others do not cover |
 
 <Aside type="tip">
   Use `lipilekhika` unless your code runs on Cloudflare Workers or Vercel Edge. To switch, change only the import path: the functions and their types are the same.
@@ -144,7 +144,7 @@ Call `initWasm()` once with the `.wasm` file, exported as `lipilekhika/lipilekhi
 </Aside>
 
 <Aside type="caution">
-  **Content Security Policy:** WebAssembly in a browser needs `'wasm-unsafe-eval'` in `script-src`. `lipilekhika/wasm` and `slim` also fetch the `.wasm` file, so `connect-src` must allow its origin.
+  **Content Security Policy:** WebAssembly in a browser needs `'wasm-unsafe-eval'` in `script-src`, with every entry (the embedded `lipilekhika` too). `lipilekhika/wasm` and `slim` also fetch the `.wasm` file, so `connect-src` must allow its origin: the embedded `lipilekhika` fetches nothing.
 </Aside>
 
 ## Other Environments

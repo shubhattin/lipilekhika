@@ -44,8 +44,9 @@ const isWasmSource = (wasm: unknown) =>
   wasm instanceof ArrayBuffer ||
   ArrayBuffer.isView(wasm) ||
   wasm instanceof URL ||
-  (typeof Response !== 'undefined' && wasm instanceof Response) ||
-  typeof (wasm as PromiseLike<unknown> | null)?.then === 'function';
+  // before `Response`: in Node.js its first access loads `undici` (~20 ms)
+  typeof (wasm as PromiseLike<unknown> | null)?.then === 'function' ||
+  (typeof Response !== 'undefined' && wasm instanceof Response);
 
 export function initWasm(wasm: WasmSource): Promise<void> {
   if (!isWasmSource(wasm)) {
