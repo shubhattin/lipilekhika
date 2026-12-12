@@ -25,6 +25,8 @@ permissions:
 
 env:
   NODE_VERSION: '24'
+  # pinned (the version of local development): a new Bun release does not change a release silently
+  BUN_VERSION: '1.4.5'
   # Real releases build the commit of the tag; dry runs build the branch started from so a release
   # can be tested before pushing a tag (like the Rust/Python/app workflows).
   RELEASE_REF: ${{ github.event_name == 'workflow_dispatch' && !inputs.dry_run && inputs.tag || github.ref }}
@@ -32,6 +34,7 @@ env:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repo
@@ -41,6 +44,8 @@ jobs:
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
 
       # Resolve & validate tag
       - name: Resolve release tag
@@ -136,13 +141,21 @@ jobs:
           bun run check
           bun run test:run
 
-      # the built package (this platform's native binary only): every entry with `import` and
-      # `require` under Node and Bun, see `scripts/runtime_check.mjs` and `scripts/package_check.mjs`
-      - name: Runtime and Package Checks (dist)
+      # the built package (this platform's native binary only): JS, WASM and N-API under Node and
+      # Bun, see `scripts/runtime_check.mjs`. The packed tarball is checked (`package_check.mjs`) as it
+      # is published, with every native binary, in `package` and `verify-package`
+      - name: Runtime Check (dist)
         working-directory: packages/js
-        run: |
-          bun run test:runtime:dist
-          bun run test:package
+        run: bun run test:runtime:dist
+
+      # the optimized WASM build, reused by `package` (not built a second time)
+      - name: Upload WASM package
+        uses: actions/upload-artifact@v7
+        with:
+          name: wasm-pkg
+          path: packages/js/wasm/pkg
+          if-no-files-found: error
+          retention-days: 1
 
       # Profile-Guided Optimization for native N-API binaries (skipped for WASM, where PGO adds
       # size without improving TurboFan runtime speed). One IR-level profile is reused across all
@@ -218,6 +231,7 @@ jobs:
             target: aarch64-pc-windows-msvc
             node_file: index.win32-arm64-msvc.node
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
 
     steps:
       - name: Checkout repo
@@ -227,6 +241,8 @@ jobs:
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -294,10 +310,12 @@ jobs:
           name: native-binding-${{ matrix.name }}
           path: packages/js/binding/pkg/${{ matrix.node_file }}
 
-  # Builds the package with every native binary, checks it and packs the tarball that is published
+  # Builds the package with every native binary and packs the tarball; the tarball checks run in
+  # parallel downstream (`verify-package`, `bundler-check`, `browser-check`, `workerd-check`)
   package:
-    name: Build and check the package
+    name: Build and pack the package
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     needs: [test, build-native]
     env:
       REQUIRED_NATIVE_NODE_FILES: |
@@ -319,30 +337,26 @@ jobs:
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo registry + build
-        uses: actions/cache@v6
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-
-
-      # prebuilt wasm-pack (jetli/wasm-pack-action runs on the deprecated Node.js 16).
-      # `wasm-pack build --profile` needs wasm-pack >= 0.12; pinned to the version verified locally
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: wasm-pack@0.14.0
+          bun-version: ${{ env.BUN_VERSION }}
 
       - uses: actions/setup-node@v7
         with:
           node-version: ${{ env.NODE_VERSION }}
+
+      - name: Cache bun packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: ${{ runner.os }}-bun-
+
+      # the WASM build of `test` (the same commit), not compiled again
+      - name: Download WASM package
+        uses: actions/download-artifact@v8
+        with:
+          name: wasm-pkg
+          path: packages/js/wasm/pkg
 
       - name: Download native binding artifacts
         uses: actions/download-artifact@v8
@@ -369,11 +383,6 @@ jobs:
         run: |
           bun run make-script-data
 
-      - name: Build WASM
-        run: |
-          cd packages/js/wasm
-          ./gen_wasm.sh
-
       - name: Build package with merged native artifacts
         working-directory: packages/js
         run: |
@@ -397,14 +406,10 @@ jobs:
           npm pack --pack-destination ../../npm-package
           ls -la ../../npm-package
 
-      # the built package and the tarball as a user installs it, before anything is published
-      - name: Runtime, Package, Bundler and Workers Checks
+      # quick dist sanity check before uploading the tarball for the parallel verification jobs
+      - name: Runtime Check (dist)
         working-directory: packages/js
-        run: |
-          bun run test:runtime:dist
-          node scripts/package_check.mjs --tarball ../../npm-package/*.tgz
-          node scripts/bundler_check.mjs --tarball ../../npm-package/*.tgz
-          bun run test:workerd
+        run: bun run test:runtime:dist
 
       - name: Upload the package tarball
         uses: actions/upload-artifact@v7
@@ -413,21 +418,140 @@ jobs:
           path: npm-package/*.tgz
           if-no-files-found: error
 
+  bundler-check:
+    name: Bundler & framework checks (packed tarball)
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repo (for the check script)
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RELEASE_REF }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - name: Get pnpm store directory
+        id: pnpm-cache
+        shell: bash
+        run: echo "STORE_PATH=$(pnpm store path)" >> "$GITHUB_OUTPUT"
+      - name: Cache bundler tool downloads
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.bun/install/cache
+            ${{ steps.pnpm-cache.outputs.STORE_PATH }}
+          key: ${{ runner.os }}-bundlers-${{ hashFiles('packages/js/scripts/bundler_check.mjs') }}
+          restore-keys: ${{ runner.os }}-bundlers-
+      - name: Download the package tarball
+        uses: actions/download-artifact@v8
+        with:
+          name: npm-package
+          path: npm-package
+      - name: Bundler Check (Bun + pnpm strict)
+        shell: bash
+        run: |
+          TARBALL=$(ls npm-package/*.tgz)
+          node packages/js/scripts/bundler_check.mjs --tarball "$TARBALL" --pnpm-strict
+
+  browser-check:
+    name: Browser WASM check (headless Chrome)
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repo (for the check script)
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RELEASE_REF }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - name: Cache browser tool downloads
+        uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-browser-${{ hashFiles('packages/js/scripts/browser_wasm_check.mjs') }}
+          restore-keys: ${{ runner.os }}-browser-
+      - name: Download the package tarball
+        uses: actions/download-artifact@v8
+        with:
+          name: npm-package
+          path: npm-package
+      - name: Browser WASM Check (headless Chrome)
+        shell: bash
+        run: |
+          TARBALL=$(ls npm-package/*.tgz)
+          node packages/js/scripts/browser_wasm_check.mjs --tarball "$TARBALL" --require-browser
+
+  workerd-check:
+    name: Workers runtime check (workerd)
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repo (for the check script)
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RELEASE_REF }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Cache npm packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.npm
+          key: ${{ runner.os }}-npm-workerd-${{ hashFiles('packages/js/scripts/workerd_check.mjs') }}
+          restore-keys: ${{ runner.os }}-npm-workerd-
+      - name: Download the package tarball
+        uses: actions/download-artifact@v8
+        with:
+          name: npm-package
+          path: npm-package
+      - name: Workers Runtime Check (workerd)
+        shell: bash
+        run: |
+          TARBALL=$(ls npm-package/*.tgz)
+          node packages/js/scripts/workerd_check.mjs --tarball "$TARBALL"
+
   # The tarball installed and loaded on every platform with a GitHub runner: each loads its own
-  # native binary (`import` and `require` of every entry, see `scripts/package_check.mjs`)
+  # native binary (`import` and `require` of every entry, see `scripts/package_check.mjs`). The musl
+  # binaries (cross-compiled) are loaded in an Alpine container; Windows x64 also builds with the
+  # main bundlers (the Windows paths of the native binary in a bundle)
   verify-package:
     name: Verify the package (${{ matrix.name }})
     needs: package
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: linux-x64
             runner: ubuntu-latest
-            runtimes: node,bun
+            runtimes: node,bun,deno
           - name: linux-arm64
             runner: ubuntu-24.04-arm
             runtimes: node,bun
+          - name: linux-x64-musl
+            runner: ubuntu-latest
+            runtimes: node
+            alpine: true
+          - name: linux-arm64-musl
+            runner: ubuntu-24.04-arm
+            runtimes: node
+            alpine: true
           - name: macos-x64
             runner: macos-15-intel
             runtimes: node,bun
@@ -437,6 +561,7 @@ jobs:
           - name: windows-x64
             runner: windows-latest
             runtimes: node,bun
+            bundlers: esbuild,webpack,vite,next
           - name: windows-arm64
             runner: windows-11-arm
             # Bun is checked on the other platforms
@@ -450,12 +575,21 @@ jobs:
           ref: ${{ env.RELEASE_REF }}
 
       - uses: actions/setup-node@v7
+        if: ${{ !matrix.alpine }}
         with:
           node-version: ${{ env.NODE_VERSION }}
 
       - name: Setup Bun
         if: contains(matrix.runtimes, 'bun')
         uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Setup Deno
+        if: contains(matrix.runtimes, 'deno')
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
 
       - name: Download the package tarball
         uses: actions/download-artifact@v8
@@ -464,15 +598,33 @@ jobs:
           path: npm-package
 
       - name: Package Check
+        if: ${{ !matrix.alpine }}
         shell: bash
         run: |
           TARBALL=$(ls npm-package/*.tgz)
           node packages/js/scripts/package_check.mjs --tarball "$TARBALL" --runtimes ${{ matrix.runtimes }}
 
+      # Node on Alpine (musl libc) loads the `linux-*-musl` binary
+      - name: Package Check (Alpine, musl)
+        if: ${{ matrix.alpine }}
+        shell: bash
+        run: |
+          TARBALL=$(ls npm-package/*.tgz)
+          docker run --rm -v "$PWD:/work" -w /work "node:${NODE_VERSION}-alpine" \
+            node packages/js/scripts/package_check.mjs --tarball "$TARBALL" --runtimes ${{ matrix.runtimes }}
+
+      - name: Bundler Check (${{ matrix.bundlers }})
+        if: ${{ matrix.bundlers }}
+        shell: bash
+        run: |
+          TARBALL=$(ls npm-package/*.tgz)
+          node packages/js/scripts/bundler_check.mjs --tarball "$TARBALL" --only ${{ matrix.bundlers }}
+
   publish:
     name: Publish to npm
     runs-on: ubuntu-latest
-    needs: [package, verify-package]
+    timeout-minutes: 10
+    needs: [package, verify-package, bundler-check, browser-check, workerd-check]
     environment:
       name: release
 

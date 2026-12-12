@@ -173,13 +173,35 @@ const ISOLATED_CHECKS = {
   // the same with the opt-in JS fallback: `setNativeFallback('js')` (ESM) and
   // `LIPILEKHIKA_NATIVE_FALLBACK=js` (CommonJS), one warning in all
   'napi js fallback': null,
-  // the `browser` build fetches `../lipilekhika.wasm`: Bun can fetch a file URL, Node can not and
-  // falls back to the embedded module
+  // the `browser` build fetches `../lipilekhika.wasm`: Bun can fetch a file URL (loaded from the
+  // file), Node can not and falls back to the embedded module (asserted, not only logged)
   browser: null,
   // `lipilekhika` and `slim` called at the same time: the module is instantiated once (the second
   // entry waits for the first one's load)
-  'shared load': null
+  'shared load': null,
+  // `lipilekhika/node` in a `node:worker_threads` Worker (its own module graph and N-API
+  // environment): transliteration and typing work there too
+  'napi worker_threads': null
 };
+
+/** What the Worker of `napi worker_threads` runs (an ES module, given as a `data:` URL) */
+const WORKER_SOURCE = (nodeUrl) => `
+import { parentPort } from 'node:worker_threads';
+const node = await import(${JSON.stringify(nodeUrl)});
+const ctx = node.createTypingContext('Devanagari');
+await ctx.ready;
+let typed = '';
+for (const key of ${JSON.stringify(TYPING_INPUT)}) {
+  const { diff_add_text, to_delete_chars_count } = ctx.takeKeyInput(key);
+  if (to_delete_chars_count > 0) typed = typed.slice(0, -to_delete_chars_count);
+  typed += diff_add_text;
+}
+parentPort.postMessage({
+  native: await node.isNativeAvailable(),
+  result: await node.transliterate_node(...${JSON.stringify(CASES[0])}),
+  typed
+});
+`;
 
 async function isolated(mode) {
   const [text, from, to] = CASES[0];
@@ -250,12 +272,41 @@ async function isolated(mode) {
     process.exitCode = 0;
     return;
   }
+  if (mode === 'napi worker_threads') {
+    const { Worker } = await import('node:worker_threads');
+    const nodeUrl = target('../dist/esm/node.mjs', '');
+    const worker = new Worker(
+      new URL(`data:text/javascript,${encodeURIComponent(WORKER_SOURCE(nodeUrl))}`)
+    );
+    const out = await new Promise((resolve, reject) => {
+      worker.once('message', resolve);
+      worker.once('error', reject);
+      worker.once('exit', (code) => reject(new Error(`worker exited (${code}) without a result`)));
+    });
+    await worker.terminate();
+    const { createTypingContext } = await import(target('../dist/esm/typing.mjs', ''));
+    check('napi worker_threads: isNativeAvailable', out.native, true);
+    check('napi worker_threads: transliterate_node', out.result, expected);
+    check(
+      'napi worker_threads: typing',
+      out.typed,
+      await emulateTyping(createTypingContext, TYPING_INPUT, 'Devanagari')
+    );
+    process.exitCode = 0;
+    return;
+  }
   if (mode === 'browser') {
     const warn = console.warn;
     console.warn = () => (loaded = 'embedded fallback');
     const mod = await import(target('../dist/esm/wasm.browser.mjs', ''));
     actual = await mod.transliterate_wasm(text, from, to);
     console.warn = warn;
+    // Bun's `fetch` reads the file URL, Node's can not (so it must fall back, with one warning)
+    check(
+      'wasm browser: loaded from',
+      loaded,
+      typeof Bun !== 'undefined' ? 'file' : 'embedded fallback'
+    );
   } else {
     const slim = await import(target('../dist/esm/wasm_slim.mjs', ''));
     await ISOLATED_CHECKS[mode](slim);

@@ -1,10 +1,12 @@
 // API edges (#185): the pure JS, WASM and N-API functions check their arguments the same way
 // and give the same result for the same input.
+import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getNormalizedScriptName, transliterate, transliterate_wasm } from '../src/index';
 import { transliterate_node, createTypingContext as createTypingContextNode } from '../src/node';
 import { createTypingContext } from '../src/typing';
-import { initWasm } from '../src/wasm_slim';
+import { initWasm, transliterate_wasm as transliterate_wasm_slim } from '../src/wasm_slim';
 
 const TRANSLITERATE = {
   js: transliterate,
@@ -191,6 +193,16 @@ describe('initWasm (lipilekhika/wasm/slim) argument', () => {
   it.each([null, undefined, 5])('rejects %s with a TypeError', async (source) => {
     await expect(initWasm(source as never)).rejects.toThrow(TypeError);
     await expect(initWasm(source as never)).rejects.toThrow(/initWasm/);
+  });
+
+  // the Next.js edge sandbox: `import wasmModule from 'lipilekhika/lipilekhika.wasm?module'` gives
+  // a module compiled outside the sandbox, `instanceof WebAssembly.Module` is `false` for it
+  it('takes a WebAssembly.Module of another realm', async () => {
+    const bytes = readFileSync(new URL('../wasm/pkg/lipilekhika_wasm_bg.wasm', import.meta.url));
+    const module = runInNewContext('new WebAssembly.Module(bytes)', { bytes });
+    expect(module instanceof WebAssembly.Module).toBe(false);
+    await initWasm(module);
+    expect(await transliterate_wasm_slim('namaskAra', 'Normal', 'Devanagari')).toBe('नमस्कार');
   });
 });
 
