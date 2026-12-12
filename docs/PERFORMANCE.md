@@ -13,33 +13,37 @@ Benchmarks, latency distributions (`p75` / `p99`), memory, load time and package
 
 ### Transliteration (one pass over 9,778 cases, 2.41 MB)
 
+Shipped package builds are shown (LLVM PGO for N-API and Python release binaries; standard release builds for Rust, Go, Kotlin, WASM `-O3`, and pure JS — see [Section 6](#6-llvm-pgo--what-we-tested-and-skipped) for Non-PGO vs PGO).
+
 | Implementation | Time | Throughput | Notes |
 |---|---:|---:|---|
 | **Rust (10 threads)** | **2.8 ms** | ~864 MB/s | Criterion mean |
 | **Go (10 goroutines)** | **6.3 ms** | ~382 MB/s | `testing.B` avg, 7.96 MB / 22.1k allocs |
-| **Rust (1 thread)** | **11.7 ms** | ~206 MB/s | Criterion mean |
-| **Python** *(Rust/PyO3)* | **20.7 ms** | ~116 MB/s | pytest-benchmark mean |
+| **Rust (1 thread)** | **11.9 ms** | ~202 MB/s | Criterion mean (`11.3 ms` with PGO) |
+| **N-API, Node.js** *(Rust, PGO)* | **17.5 ms** | ~137 MB/s | mitata avg, 6.52 MB p75 |
+| **Kotlin** *(Rust/JNI, JVM)* | **18.8 ms** | ~128 MB/s | JUnit avg (10 passes, min `18.1 ms`) |
+| **Python** *(Rust/PyO3, PGO)* | **19.1 ms** | ~126 MB/s | pytest-benchmark mean |
+| **N-API, Bun** *(Rust, PGO)* | **21.1 ms** | ~114 MB/s | mitata avg, 4.05 MB p75 |
 | **Go (1 thread)** | **23.4 ms** | ~103 MB/s | 8.0 MB allocated per pass |
-| **N-API, Bun** *(Rust)* | **30.2 ms** | ~80 MB/s | mitata avg |
-| **WASM, Node.js** *(Rust)* | **35.0 ms** | ~69 MB/s | mitata avg |
-| **N-API, Node.js** *(Rust)* | **36.4 ms** | ~66 MB/s | mitata avg |
-| **WASM, Bun** *(Rust)* | **36.7 ms** | ~66 MB/s | mitata avg |
-| **JavaScript, Node.js** | **47.2 ms** | ~51 MB/s | 8.0 MB of GC allocations per pass |
-| **JavaScript, Bun** | **48.9 ms** | ~49 MB/s | mitata avg |
+| **WASM, Node.js** *(Rust, `-O3`)* | **26.0 ms** | ~93 MB/s | mitata avg, 4.98 MB p75 |
+| **WASM, Bun** *(Rust, `-O3`)* | **27.9 ms** | ~86 MB/s | mitata avg, 5.20 MB p75 |
+| **JavaScript, Bun** | **39.3 ms** | ~61 MB/s | mitata avg, 4.70 MB p75 |
+| **JavaScript, Node.js** | **40.4 ms** | ~60 MB/s | mitata avg, 1.73 MB p75 |
 
 ### Key-by-Key Typing (4,010 `Normal` cases, ~750k keystrokes)
 
 | Implementation | Time | Notes |
 |---|---:|---|
-| **Rust** | **56.8 ms** | Criterion mean (~76 ns/keystroke) |
-| **Go** | **133 ms** | `testing.B` avg |
-| **Python** *(Rust/PyO3)* | **187 ms** | pytest-benchmark mean (FFI-dominated) |
-| **N-API, Node.js** *(Rust)* | **326 ms** | mitata avg |
-| **JavaScript, Bun** | **328 ms** | Faster than Bun N-API (no per-key FFI crossing) |
-| **JavaScript, Node.js** | **343 ms** | 17.2 MB of GC allocations per pass, within 6% of N-API |
-| **N-API, Bun** *(Rust)* | **350 ms** | mitata avg |
+| **Rust** | **57.3 ms** | Criterion mean (~76 ns/keystroke; `49.8 ms` with PGO) |
+| **Go** | **133.2 ms** | `testing.B` avg |
+| **Kotlin** *(Rust/JNI, JVM)* | **154.1 ms** | JUnit avg (10 passes, min `152.1 ms`) |
+| **N-API, Node.js** *(Rust, PGO)* | **165.8 ms** | mitata avg, **2.04×** faster than pure JS Node |
+| **Python** *(Rust/PyO3, PGO)* | **167.7 ms** | pytest-benchmark mean |
+| **N-API, Bun** *(Rust, PGO)* | **194.4 ms** | mitata avg, **1.71×** faster than pure JS Bun |
+| **JavaScript, Bun** | **332.1 ms** | mitata avg |
+| **JavaScript, Node.js** | **338.9 ms** | mitata avg, 15.6 MB of GC allocations per pass |
 
-*Kotlin (JVM/JNI) and Dart (FFI) wrap the same Rust core. Kotlin has a JUnit benchmark (see [CONTRIBUTING.md#benchmarks](../CONTRIBUTING.md#benchmarks)); neither is in these tables.*
+*Dart (FFI) wraps the same Rust core (not measured in these tables).*
 
 ---
 
@@ -49,47 +53,49 @@ Benchmarks, latency distributions (`p75` / `p99`), memory, load time and package
 
 | Runtime / Suite | Avg | Min | p75 | p99 | Memory / Allocs per pass |
 |---|---:|---:|---:|---:|---|
-| Rust (Criterion) | 11.71 ms | 11.69 ms *(CI lo)* | — | 11.76 ms *(CI hi)* | ~1 output `String`/call |
-| Python (pytest-benchmark) | 20.72 ms | 20.15 ms | 20.56 ms *(med)* | 22.42 ms *(max)* | IQR 0.49 ms (44 rounds) |
+| Rust (Criterion) | 11.94 ms | 11.92 ms *(CI lo)* | — | 11.97 ms *(CI hi)* | ~1 output `String`/call |
+| N-API, Node.js (mitata, PGO) | 17.53 ms | 17.30 ms | 17.62 ms | 17.89 ms | 6.52 MB p75 |
+| Kotlin, JVM/JNI (JUnit, 10 passes) | 18.79 ms | 18.08 ms | — | — | Stack-buffered UTF-16 JNI |
+| Python (pytest-benchmark, PGO) | 19.09 ms | 18.43 ms | 18.99 ms *(med)* | 20.21 ms *(max)* | IQR 0.79 ms (47 rounds) |
+| N-API, Bun (mitata, PGO) | 21.09 ms | 20.49 ms | 21.21 ms | 22.05 ms | 4.05 MB p75 |
 | Go (`testing.B`, 5 runs) | 23.43 ms | 23.16 ms | 23.58 ms | 23.78 ms *(max)* | 7.96 MB, 22,107 allocs |
-| N-API, Bun (mitata) | 30.22 ms | 29.54 ms | 30.45 ms | 30.83 ms | 4.34 MB p75 |
-| WASM, Node.js (mitata) | 35.03 ms | 33.97 ms | 35.34 ms | 36.14 ms | 23.71 MB p75 |
-| N-API, Node.js (mitata) | 36.40 ms | 35.96 ms | 36.44 ms | 36.87 ms | 21.13 MB p75 |
-| WASM, Bun (mitata) | 36.66 ms | 35.17 ms | 36.90 ms | 38.32 ms | 7.62 MB p75 |
-| JS, Node.js (mitata) | 47.24 ms | 46.79 ms | 47.44 ms | 47.71 ms | 8.04 MB p75 |
-| JS, Bun (mitata) | 48.91 ms | 46.40 ms | 49.99 ms | 50.95 ms | 4.86 MB p75 |
+| WASM, Node.js (mitata, `-O3`) | 26.02 ms | 25.63 ms | 26.07 ms | 27.10 ms | 4.98 MB p75 |
+| WASM, Bun (mitata, `-O3`) | 27.93 ms | 27.01 ms | 28.02 ms | 29.68 ms | 5.20 MB p75 |
+| JS, Bun (mitata) | 39.29 ms | 35.73 ms | 40.37 ms | 42.16 ms | 4.70 MB p75 |
+| JS, Node.js (mitata) | 40.36 ms | 40.02 ms | 40.40 ms | 40.74 ms | 1.73 MB p75 |
 
 ### Typing (`typing_emulation_normal_to_others` & `typing_cases`)
 
 | Runtime / Suite | `normal_to_others` Avg (p75 / p99) | `typing_cases` Avg (p75 / p99) | Memory / Allocs (`normal_to_others`) |
 |---|---|---|---|
-| Rust (Criterion) | 56.79 ms *(56.32–57.96 ms CI)* | 75.3 µs *(74.7–76.0 µs CI)* | Reused scratch buffer |
+| Rust (Criterion) | 57.27 ms *(57.20–57.34 ms CI)* | 75.3 µs *(74.7–76.0 µs CI)* | Reused scratch buffer |
 | Go (`testing.B`) | 133.2 ms *(133.5 / 133.9 ms)* | 219 µs *(219 / 220 µs)* | 24.2 MB, 1.54M allocs |
-| Python (pytest-benchmark) | 187.1 ms *(med 186.6 / max 189.8 ms)* | 326 µs *(med 325 / max 399 µs)* | IQR 0.42 ms |
-| N-API, Node.js (mitata) | 326.2 ms *(320.6 / 323.2 ms)* | 780 µs *(710 µs / 1.99 ms)* | 5.14 MB p75 |
-| JS, Bun (mitata) | 328.2 ms *(339.3 / 345.4 ms)* | 743 µs *(749 µs / 1.29 ms)* | 17.37 MB p75 |
-| JS, Node.js (mitata) | 343.2 ms *(342.7 / 354.2 ms)* | 949 µs *(809 µs / 2.94 ms)* | 17.15 MB p75 |
-| N-API, Bun (mitata) | 349.9 ms *(350.9 / 353.8 ms)* | 810 µs *(800 µs / 1.33 ms)* | 9.42 MB p75 |
+| Kotlin, JVM/JNI (JUnit) | 154.1 ms *(min 152.1 ms)* | — | Packed `jlong` counts + `jchar` input |
+| N-API, Node.js (mitata, PGO) | 165.8 ms *(164.2 / 166.3 ms)* | 432 µs *(393 µs / 2.65 ms)* | 5.15 MB p75 |
+| Python (pytest-benchmark, PGO) | 167.7 ms *(med 167.8 / max 168.2 ms)* | 284 µs *(med 282 / max 385 µs)* | IQR 0.63 ms |
+| N-API, Bun (mitata, PGO) | 194.4 ms *(196.1 / 197.3 ms)* | 468 µs *(468 / 626 µs)* | 12.35 MB p75 |
+| JS, Bun (mitata) | 332.1 ms *(344.4 / 348.7 ms)* | 686 µs *(701 / 982 µs)* | 13.67 MB p75 |
+| JS, Node.js (mitata) | 338.9 ms *(338.7 / 345.5 ms)* | 904 µs *(777 µs / 3.00 ms)* | 15.63 MB p75 |
 
 ---
 
 ## 3. Per-Category Breakdown
 
-Breaking the 9,778-case corpus down by workload shows where each engine shines (15–20 warmed rounds per category):
+Breaking the 9,778-case corpus down by workload shows where each engine shines (15–20 warmed rounds per category; PGO builds for Python and N-API):
 
-| Category | Cases (UTF-8) | Rust avg (`p75`/`p99`, MB/s) | Go avg (`p75`/`p99`) | Python avg (`p75`/`p99`) | JS Node avg (`p75`/`p99`) | WASM Node avg | N-API Node avg |
+| Category | Cases (UTF-8) | Rust avg (`p75`/`p99`, MB/s) | Go avg (`p75`/`p99`) | Python PGO avg (`p75`/`p99`) | JS Node avg (`p75`/`p99`) | WASM Node avg | N-API Node PGO avg |
 |---|---:|---|---|---|---|---:|---:|
-| **Brahmic → Brahmic** *(plain)* | 3,946 (1,249 KB) | **2.94 ms** (`2.98`/`3.16`, **414 MB/s**) | 5.70 ms (`6.13`/`8.48`) | 6.41 ms (`6.77`/`7.26`) | **9.37 ms** (`9.72`/`11.18`) | 11.20 ms | 13.78 ms |
-| **Other → Brahmic** *(plain)* | 3,584 (496 KB) | **5.12 ms** (`5.16`/`5.27`, **95 MB/s**) | 10.44 ms (`10.49`/`11.56`) | 8.55 ms (`8.81`/`9.09`) | 15.24 ms (`15.71`/`15.89`) | 13.84 ms | 14.20 ms |
-| **Brahmic → Other** *(plain)* | 782 (250 KB) | **1.02 ms** (`1.05`/`1.06`, **239 MB/s**) | 1.75 ms (`1.76`/`2.41`) | 1.45 ms (`1.46`/`1.55`) | 2.84 ms (`3.32`/`3.68`) | 2.46 ms | 2.49 ms |
-| **Standard schemes** *(IAST/ITRANS/HK/SLP1)* | 775 (234 KB) | **0.90 ms** (`0.91`/`0.95`, **253 MB/s**) | 1.64 ms (`1.67`/`2.30`) | 1.34 ms (`1.36`/`1.44`) | 2.71 ms (`2.88`/`3.49`) | 2.40 ms | 2.43 ms |
-| **Custom options** *(generic path)* | 31 (0.8 KB) | **0.02 ms** (`0.02`/`0.02`, **44 MB/s**) | 0.05 ms (`0.05`/`0.06`) | 0.03 ms (`0.03`/`0.03`) | 0.35 ms (`0.41`/`0.49`) | 0.16 ms | 0.08 ms |
-| **Tamil-Extended** *(generic path)* | 448 (98 KB) | **1.04 ms** (`1.05`/`1.07`, **92 MB/s**) | 2.78 ms (`3.12`/`3.76`) | 1.46 ms (`1.46`/`1.51`) | 9.24 ms (`9.52`/`10.15`) | 2.36 ms | 2.43 ms |
+| **Brahmic → Brahmic** *(plain)* | 3,946 (1,249 KB) | **2.94 ms** (`2.98`/`3.16`, **414 MB/s**) | 5.70 ms (`6.13`/`8.48`) | **4.99 ms** (`5.02`/`5.34`) | 6.56 ms (`6.69`/`7.16`) | 8.55 ms | **5.20 ms** |
+| **Other → Brahmic** *(plain)* | 3,584 (496 KB) | **5.12 ms** (`5.16`/`5.27`, **95 MB/s**) | 10.44 ms (`10.49`/`11.56`) | **7.32 ms** (`7.36`/`7.51`) | 11.57 ms (`11.71`/`11.80`) | 10.26 ms | **7.07 ms** |
+| **Brahmic → Other** *(plain)* | 782 (250 KB) | **1.02 ms** (`1.05`/`1.06`, **239 MB/s**) | 1.75 ms (`1.76`/`2.41`) | **1.26 ms** (`1.27`/`1.29`) | 2.06 ms (`2.22`/`2.66`) | 2.00 ms | **1.38 ms** |
+| **Standard schemes** *(IAST/ITRANS/HK/SLP1)* | 775 (234 KB) | **0.90 ms** (`0.91`/`0.95`, **253 MB/s**) | 1.64 ms (`1.67`/`2.30`) | **1.13 ms** (`1.15`/`1.19`) | 1.96 ms (`2.07`/`2.31`) | 1.85 ms | **1.25 ms** |
+| **Custom options** *(generic path)* | 31 (0.8 KB) | **0.02 ms** (`0.02`/`0.02`, **44 MB/s**) | 0.05 ms (`0.05`/`0.06`) | **0.02 ms** (`0.02`/`0.02`) | 0.28 ms (`0.34`/`0.46`) | 0.14 ms | **0.05 ms** |
+| **Tamil-Extended** *(generic path)* | 448 (98 KB) | **1.04 ms** (`1.05`/`1.07`, **92 MB/s**) | 2.78 ms (`3.12`/`3.76`) | **1.31 ms** (`1.32`/`1.33`) | 8.52 ms (`8.75`/`9.26`) | 1.88 ms | **1.33 ms** |
 
 **Key takeaways from the per-category numbers:**
 - **Rust hits 414 MB/s single-threaded** on Brahmic → Brahmic (`2.94 ms` for 1.25 MB across 3,946 calls).
-- **Pure JS is faster than WASM and N-API on `Brahmic → Brahmic`** (`9.37 ms` vs `11.20 ms` / `13.78 ms`) because it runs directly on UTF-16 strings with a single `Uint16Array` load per character, avoiding JS↔Rust UTF-16/UTF-8 string marshalling.
-- **Rust/WASM/N-API still win decisively on heavy/complex paths** — ~3.9× faster than pure JS on Tamil-Extended (`2.36 ms` vs `9.24 ms`), ~2–4× faster on custom-option rules, and scalable across threads (2.8 ms on 10 threads in Rust).
+- **N-API Node (PGO) now beats pure JS in every single category** — including `Brahmic → Brahmic` (`5.20 ms` vs `6.56 ms`, down from `13.78 ms` before the UTF-16/Latin-1 N-API fast path) — and is **6.4× faster** than pure JS on `Tamil-Extended` (`1.33 ms` vs `8.52 ms`).
+- **Pure JS still edges out WASM on `Brahmic → Brahmic`** (`6.56 ms` vs `8.55 ms`) because JS operates directly on V8 UTF-16 strings without WASM linear-memory UTF-8 encoding/decoding, while WASM beats pure JS in every other category (**4.5× faster** on `Tamil-Extended`).
 
 ---
 
@@ -119,18 +125,18 @@ Go and JS build their derived tables **once per script on first load** and cache
 
 ### Package Size
 
-Gzip is `gzip -9`, brotli `brotli -q 11`, the WASM built by `packages/js/wasm/gen_wasm.sh` (with `wasm-opt -O`).
+Gzip is `gzip -9`, brotli `brotli -q 11`, the WASM built by `packages/js/wasm/gen_wasm.sh` (with `wasm-opt -O3`).
 
 | Artifact | Raw | Gzip | Brotli |
 |---|---:|---:|---:|
 | `lipi_data.bin` (embedded in every Rust build) | 231 KB | 36 KB | 25 KB |
-| **WASM** (`lipilekhika.wasm`) | 368 KB | **96 KB** | **74 KB** |
+| **WASM** (`lipilekhika.wasm`) | 370 KB | **96 KB** | **75 KB** |
 | ↳ code section | 126 KB | 50 KB | |
 | ↳ data section (mostly `lipi_data.bin`) | 240 KB | 46 KB | |
-| WASM as base64 in the npm package (`bind-*.js`) | 492 KB | 128 KB | 102 KB |
-| npm package (tarball / unpacked) | 3.07 MB unpacked | 841 KB tarball | |
-| N-API `.node` (linux-x64) | 1,018 KB | 362 KB | |
-| Python extension `.so` (linux-x64) | 1,081 KB | | |
+| WASM as base64 in the npm package (`bind-*.js`) | 493 KB | 128 KB | 102 KB |
+| npm package (tarball / unpacked) | 3.5 MB unpacked | 928 KB tarball | |
+| N-API `.node` (linux-x64, stripped, PGO) | 1,014 KB | 411 KB | |
+| Python extension `.so` (linux-x64, stripped, PGO) | 1,023 KB | | |
 | Native binary (stripped, minimal program) | 649 KB | | |
 
 - **The data compresses far better than the code.** The 240 KB data section is mostly sparse 128-slot `u16` blocks and fixed-size records and gzips about 5:1. The machine code gzips about 2.5:1. Prebuilt tables cost raw bytes, but little download.
@@ -168,24 +174,50 @@ Five shared algorithmic & data-layout techniques power Rust, Go, and JS alike (t
 | Zero-copy `unsafe.String` on unshared output buffer | N/A | ✅ | N/A | Matches Go stdlib `strings.Builder.String()`, halving one-shot allocations (-84% bytes) |
 | Synchronous cached-script lookup (skip `Promise.all`) | N/A | N/A | ✅ | Eliminates per-call `Promise.all` array + microtask hops on cached scripts |
 
+### FFI & Binding Layer
+
+Because the Rust core takes only ~12 ms on the whole corpus, binding overhead used to account for 50–70% of runtime in N-API, WASM, Kotlin, and Python. Each binding eliminates per-call string marshalling and allocations in its own way:
+
+- **N-API (`lipilekhika/node`):** Passes integer script IDs instead of script strings, decodes JS strings via stack-buffered `napi_get_value_string_utf16` + Rust UTF-16→UTF-8 (bypassing V8's slower scalar `napi_get_value_string_utf8`), returns outputs via `napi_create_string_latin1` (ASCII) / stack-buffered `napi_create_string_utf16` (non-ASCII), batches array inputs in one native call (`transliterateManyById`), and sends typing keystrokes as a single `u32` code point writing counts into a reused `Uint32Array(2)`.
+- **WASM (`lipilekhika/wasm`):** Passes integer script IDs and encodes plain inputs directly into a reused linear-memory scratch buffer (`TextEncoder.encodeInto` → `wasm_transliterate_buf` → `TextDecoder.decode`), cutting per-pass GC allocations by ~4.8× (`23.7 → 5.0 MB` p75) and compiled with `wasm-opt -O3`.
+- **Python (PyO3):** Fast-paths `None`/empty options without constructing a `HashMap`, skips `allow_threads` GIL detach/reattach below 2,048 bytes, returns a frozen `TypingDiff` reusing an interned empty string, and passes single-char typing keys directly to `take_key_input_char`.
+- **Kotlin (JVM/JNI):** Resolves script names to integer IDs in a cached ASCII-lowercase map on the JVM side, reads/writes Java UTF-16 strings through stack-buffered `GetStringRegion` + Rust UTF-16 transcoding (handling lone surrogates natively), and packs typing counts into a single `jlong` return.
+
 ---
 
-## 6. What We Tested and Intentionally Skipped
+## 6. LLVM PGO & What We Tested and Skipped
 
+### LLVM Profile-Guided Optimization (PGO)
+
+Shipped native **N-API** (`release_js.yml`, all 9 targets) and **Python** (`release_python.yml`, all wheel targets) release binaries are compiled with IR-level LLVM PGO (`-Cprofile-generate` → `llvm-profdata merge` → `-Cprofile-use`), trained on the shared corpus. Measured back-to-back on P-core 0 (`taskset -c 0`, `./scripts/bench-pgo.sh`):
+
+| Target | Workload | Standard release (`lto`, `cgu=1`) | LLVM PGO | Gain | Shipped in release? |
+|---|---|---:|---:|---:|---|
+| **Rust core** *(Criterion)* | Transliteration | 11.94 ms | **11.25 ms** | **−5.8%** | No *(user's `cargo build`)* |
+| **Rust core** *(Criterion)* | Typing (`Normal`) | 57.27 ms | **49.81 ms** | **−13.0%** | No *(user's `cargo build`)* |
+| **N-API, Node.js** *(mitata)* | Transliteration | 18.93 ms | **17.77 ms** | **−6.1%** | **Yes** (`release_js.yml`) |
+| **N-API, Node.js** *(mitata)* | Typing (`Normal`) | 186.11 ms | **172.41 ms** | **−7.4%** | **Yes** (`release_js.yml`) |
+| **Python (PyO3)** *(pytest-bench)* | Transliteration | 20.08 ms | **19.09 ms** | **−4.9%** | **Yes** (`release_python.yml`) |
+| **Python (PyO3)** *(pytest-bench)* | Typing (`Normal`) | 180.71 ms | **167.74 ms** | **−7.2%** | **Yes** (`release_python.yml`) |
+| **WASM** *(Node, `wasm-opt -O3`)* | Transliteration | **21.34 ms** *(med)* | 21.74 ms *(med)* | +1.9% *(+6 KB raw / +1.5 KB gz)* | **Skipped** |
+
+### Intentionally Skipped
+
+- **PGO for WebAssembly:** Cross-target PGO grew `lipilekhika.wasm` by +6 KB raw / +1.5 KB gzip (`369.5 → 375.4 KB`, `98.0 → 99.5 KB`) and slightly slowed median runtime in V8 TurboFan: WASM's structured control flow cannot use hardware block-placement layout the way native x86_64/arm64 binaries do, while aggressive PGO inlining bloated hot functions.
 - **Explicit SIMD (SWAR / SSE2 `movemask`):** Prototyped and benchmarked across 5 variants on the full corpus. Every SIMD cursor variant was **6.5–9% slower** end-to-end: Indic text is 3-byte UTF-8 (so ASCII probes fail on almost every block), 87% of skip/digit characters stand alone, and 99.93% of trie checks have ≤2 targets (nothing to vectorize).
-- **LLVM Profile-Guided Optimization (PGO):** Measured with `llvm-profdata` on the Rust core — delivered an additional **~7.5%** on transliteration (`12.0 → 11.1 ms`) and **~9.3%** on typing (`54.9 → 49.8 ms`). Not enabled in default release workflows because it adds a 2-pass instrumented build per target architecture (cross-compiled Android/WASM/macOS/Windows wheels) for a modest single-digit gain.
 
 ---
 
 ## 7. History
 
-| Milestone | Rust (translit) | JS Node (translit) | Key change |
-|---|---:|---:|---|
-| Initial Rust port | ~439 ms | ~740 ms | Line-by-line port of original binary-search JS engine |
-| HashMap + `Vec<char>` | ~155 ms | ~460 ms | O(1) hash lookups instead of binary search |
-| Fewer allocs + `no_std` | ~51 ms | ~340 ms | Removed heap churn, `no_std` + `alloc` (`-12 ms`) |
-| Dense char tables + buffer reuse | ~25.3 ms | ~198.3 ms | `CharIndexTable`, scratch buffers, split core modules |
-| Streaming fast paths + compact trie ([#247](https://github.com/shubhattin/lipilekhika/pull/247)) | 11.9 ms | 47.2 ms | Combined char tables, 2-slot inline trie, flat metadata, packed 3-byte context, zero-cursor streaming loops |
-| Zero-copy script data ([#248](https://github.com/shubhattin/lipilekhika/pull/248)) | 11.7 ms | — | Rust reads `lipi_data.bin` in place: first call ~2.4 → ~0.1 ms, 24,960 → 5 allocations, WASM gzip 108 → 96 KB (JS unchanged) |
+| Milestone | Rust (translit) | JS Node (translit) | N-API Node (translit) | Key change |
+|---|---:|---:|---:|---|
+| Initial Rust port | ~439 ms | ~740 ms | — | Line-by-line port of original binary-search JS engine |
+| HashMap + `Vec<char>` | ~155 ms | ~460 ms | — | O(1) hash lookups instead of binary search |
+| Fewer allocs + `no_std` | ~51 ms | ~340 ms | — | Removed heap churn, `no_std` + `alloc` (`-12 ms`) |
+| Dense char tables + buffer reuse | ~25.3 ms | ~198.3 ms | ~54 ms | `CharIndexTable`, scratch buffers, split core modules |
+| Streaming fast paths + compact trie ([#247](https://github.com/shubhattin/lipilekhika/pull/247)) | 11.9 ms | 47.2 ms | 36.1 ms | Combined char tables, 2-slot inline trie, flat metadata, packed 3-byte context, zero-cursor streaming loops |
+| Zero-copy script data ([#248](https://github.com/shubhattin/lipilekhika/pull/248)) | 11.7 ms | 47.2 ms | 36.4 ms | Rust reads `lipi_data.bin` in place: first call ~2.4 → ~0.1 ms, 24,960 → 5 allocs, WASM gzip 108 → 96 KB |
+| Binding FFI fast paths + LLVM PGO ([#249](https://github.com/shubhattin/lipilekhika/pull/249)) | 11.9 ms *(11.3 PGO)* | 40.4 ms | **17.5 ms** | N-API UTF-16/Latin-1 & codepoint typing (2.08× translit, 1.97× typing), WASM scratch buffer + `-O3` (`35 → 26 ms`), Kotlin JNI UTF-16/script-ID (`18.8 ms`), PyO3 & LLVM PGO release builds |
 
 *(Earlier corpus had 8,879 cases vs 9,778 today after adding IAST/ITRANS/HK/SLP1.)*

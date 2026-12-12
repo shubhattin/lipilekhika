@@ -61,33 +61,35 @@ Benchmarks on the shared [`test_data`](./test_data) corpus. **Speed** is how man
 
 | Implementation          | Time (ms) |      Speed |
 | ----------------------- | --------: | ---------: |
-| **Rust**, multi-thread  |       2.8 | **16.80×** |
-| Go, multi-thread        |       6.3 |      7.49× |
-| **Rust**                |      11.9 |  **3.96×** |
-| Python ¹                |      20.9 |      2.26× |
-| Go                      |      23.4 |      2.02× |
-| N-API ¹, Bun            |      30.0 |      1.57× |
-| WebAssembly ¹, Node.js  |      34.7 |      1.36× |
-| WebAssembly ¹, Bun      |      35.1 |      1.35× |
-| N-API ¹, Node.js        |      36.1 |      1.31× |
-| **JavaScript**, Node.js |      47.2 |      1.00× |
-| JavaScript, Bun         |      48.9 |      0.97× |
+| **Rust**, multi-thread  |       2.8 | **14.41×** |
+| Go, multi-thread        |       6.3 |      6.41× |
+| **Rust**                |      11.9 |  **3.38×** |
+| N-API ¹², Node.js       |      17.5 |      2.30× |
+| Kotlin ¹, JVM/JNI       |      18.8 |      2.15× |
+| Python ¹²               |      19.1 |      2.11× |
+| N-API ¹², Bun           |      21.1 |      1.91× |
+| Go                      |      23.4 |      1.72× |
+| WebAssembly ¹, Node.js  |      26.0 |      1.55× |
+| WebAssembly ¹, Bun      |      27.9 |      1.45× |
+| JavaScript, Bun         |      39.3 |      1.03× |
+| **JavaScript**, Node.js |      40.4 |      1.00× |
 
 **Typing** (the 4,010 `Normal` cases, typed key by key)
 
 | Implementation          | Time (ms) |     Speed |
 | ----------------------- | --------: | --------: |
-| **Rust**                |      56.8 | **6.04×** |
-| Go                      |     133.2 |     2.58× |
-| Python ¹                |     187.9 |     1.83× |
-| N-API ¹, Node.js        |     323.2 |     1.06× |
-| JavaScript, Bun         |     328.2 |     1.05× |
-| **JavaScript**, Node.js |     343.2 |     1.00× |
-| N-API ¹, Bun            |     349.4 |     0.98× |
+| **Rust**                |      57.3 | **5.92×** |
+| Go                      |     133.2 |     2.54× |
+| Kotlin ¹, JVM/JNI       |     154.1 |     2.20× |
+| N-API ¹², Node.js       |     165.8 |     2.04× |
+| Python ¹²               |     167.7 |     2.02× |
+| N-API ¹², Bun           |     194.4 |     1.74× |
+| JavaScript, Bun         |     332.1 |     1.02× |
+| **JavaScript**, Node.js |     338.9 |     1.00× |
 
-¹ via the Rust core. Kotlin (JVM/JNI) and Dart (FFI) also wrap the Rust core and inherit its ~2× speedup (not re-measured in this run).
+¹ via the Rust core. ² shipped release binaries built with LLVM PGO (Rust `crates.io` is shown without PGO since downstream Cargo builds compile without PGO by default; see [docs/PERFORMANCE.md](./docs/PERFORMANCE.md) for Non-PGO vs PGO numbers). Dart (FFI) also wraps the Rust core (not measured here).
 
-Averages of the statistical suites: Rust [criterion](./packages/rust/src/benches/benchmark.rs), JS / WASM / N-API [mitata](./packages/js/scripts/bench_suite.mjs) (built package), Go [`testing.B`](./packages/go/lipilekhika/benchmark_test.go), Python [pytest-benchmark](./packages/python/benchmarks/bench_lipilekhika.py). See [Contributing](./CONTRIBUTING.md#benchmarks) for how to run them, and [docs/PERFORMANCE.md](./docs/PERFORMANCE.md) for full details.
+Averages of the statistical suites: Rust [criterion](./packages/rust/src/benches/benchmark.rs), JS / WASM / N-API [mitata](./packages/js/scripts/bench_suite.mjs) (built package), Go [`testing.B`](./packages/go/lipilekhika/benchmark_test.go), Python [pytest-benchmark](./packages/python/benchmarks/bench_lipilekhika.py), Kotlin [JUnit](./packages/kotlin/lipilekhika/src/test/kotlin/com/shubhattin/lipilekhika/core/Benchmark.kt). See [Contributing](./CONTRIBUTING.md#benchmarks) for how to run them, and [docs/PERFORMANCE.md](./docs/PERFORMANCE.md) for full details.
 
 ## 🤝 Contributing
 
