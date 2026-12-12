@@ -349,6 +349,7 @@ Every package and app except Go is released by its own GitHub Actions workflow, 
 | --- | --- | --- | --- | --- | --- |
 | JS package | `js-lib@v1.2.3` | `packages/js/package.json` | [`packages/js/CHANGELOG.md`](packages/js/CHANGELOG.md) | [`release_js.yml`](.github/workflows/release_js.yml) | npm (`lipilekhika`) |
 | Rust crate | `rust-lib@v1.2.3` | `packages/rust/Cargo.toml` | [`packages/rust/CHANGELOG.md`](packages/rust/CHANGELOG.md) | [`release_rust.yml`](.github/workflows/release_rust.yml) | crates.io (`lipilekhika`), `parivartak` CLI binaries on the GitHub release |
+| Zig package | `zig-lib@v1.2.3` | `packages/zig/build.zig.zon` (`.version`) | [`packages/zig/CHANGELOG.md`](packages/zig/CHANGELOG.md) | [`release_zig.yml`](.github/workflows/release_zig.yml) | the package tarball `lipilekhika-zig-v1.2.3.tar.gz` on the GitHub release (see [Zig package](#zig-package-release)) |
 | Python package | `python-lib@v1.2.3` | `packages/python/pyproject.toml` | [`packages/python/CHANGELOG.md`](packages/python/CHANGELOG.md) | [`release_python.yml`](.github/workflows/release_python.yml) | PyPI (`lipilekhika`) |
 | PC app | `pc-app@v1.2.3` | `desktop-client/Cargo.toml` | [`desktop-client/CHANGELOG.md`](desktop-client/CHANGELOG.md) | [`release_pc_app.yml`](.github/workflows/release_pc_app.yml) | Windows MSI and portable zip, Lipi Parivartaka for Linux and macOS, on the GitHub release |
 | Mobile app (Android) | `mobile-app@v1.2.3` | `mobile-app/android/gradle.properties` (`app.versionName=1.2.3`, `app.versionCode=<build number>`) | [`mobile-app/CHANGELOG.md`](mobile-app/CHANGELOG.md) | [`release_mobile_app.yml`](.github/workflows/release_mobile_app.yml) | APKs (arm64-v8a, armeabi-v7a, x86_64, universal) on the GitHub release, the AAB as a run artifact |
@@ -357,7 +358,7 @@ npm, PyPI and crates.io are published with trusted publishing (OIDC), so there a
 
 ### Steps
 
-1. **Bump the version** in the version file and give the changelog a section for it: `## js-lib@1.2.3`, `## rust-lib@1.2.3`, `## python-lib@1.2.3`, `## pc-app@v1.2.3`, `## mobile-app@v1.2.3+<build number>`. For the mobile app, raise `app.versionCode` too (the build number after `+`). Commit this to `main`.
+1. **Bump the version** in the version file and give the changelog a section for it: `## js-lib@1.2.3`, `## rust-lib@1.2.3`, `## zig-lib@1.2.3`, `## python-lib@1.2.3`, `## pc-app@v1.2.3`, `## mobile-app@v1.2.3+<build number>`. For the mobile app, raise `app.versionCode` too (the build number after `+`). Commit this to `main`.
 
 2. **Dry run (optional, recommended)**: start the workflow by hand with `dry_run`. It runs everything (tests, every build, the package checks) but publishes and uploads nothing:
 
@@ -365,6 +366,7 @@ npm, PyPI and crates.io are published with trusted publishing (OIDC), so there a
    | --- | --- |
    | JS | `npm publish --dry-run` |
    | Rust | `cargo publish --dry-run`, the `parivartak` binaries as run artifacts |
+   | Zig | the package tarball as a run artifact (installed with `zig fetch` and tested first, like a real run) |
    | Python | `twine check --strict` on the wheels and the sdist (they stay as `wheels-*` run artifacts) |
    | PC app | the MSI as a run artifact |
    | Mobile app | no upload to the release (the APKs / AAB are run artifacts) |
@@ -383,7 +385,7 @@ npm, PyPI and crates.io are published with trusted publishing (OIDC), so there a
    gh release create js-lib@v1.2.3 --generate-notes --notes-file /tmp/notes.md --target main
    ```
 
-   The Rust, PC app and mobile app workflows upload their files to this release, so it has to exist (`gh release upload`). Create it this way instead of pushing only the tag.
+   The Rust, Zig, PC app and mobile app workflows upload their files to this release, so it has to exist (`gh release upload`). Create it this way instead of pushing only the tag.
 
 4. **Watch the run** and check what it published:
 
@@ -452,6 +454,18 @@ Steps:
    go mod init example.com/try
    go get github.com/shubhattin/lipilekhika/packages/go/lipilekhika@v1.2.3
    ```
+
+### Zig package release
+
+Zig has no package registry either: `zig fetch` downloads a tarball by URL and checks its hash. The package is in a subdirectory of this repo, and Zig needs `build.zig.zon` at the root of what it downloads, so a tarball of the repo or a `git+https://` URL does not work. Instead [`release_zig.yml`](.github/workflows/release_zig.yml) packs the `.paths` of [`build.zig.zon`](packages/zig/build.zig.zon) (`build.zig`, `build.zig.zon`, `src` with the committed `lipi_data.bin`, `LICENCE`, `README.md`) at the root of `lipilekhika-zig-v1.2.3.tar.gz`, always with the same bytes for a commit, and uploads it to the `zig-lib@v1.2.3` release. Before the upload it runs the tests (Debug and ReleaseSafe), then installs the tarball like a user (`zig fetch --save` in a new project) and builds and runs a test against it. The run summary shows the install command and the package hash.
+
+- Follow the [steps](#steps) above with the tag `zig-lib@v1.2.3` (the `.version` of `build.zig.zon`, `## zig-lib@1.2.3` in [`packages/zig/CHANGELOG.md`](packages/zig/CHANGELOG.md)). Create the GitHub release with `--latest=false`, so the PC app release stays the one GitHub shows as latest.
+- **A version can not be changed**: users pin the hash of the tarball in their `build.zig.zon`, so a re-uploaded tarball with other bytes fails their build. Fix a bad release with a new version.
+- Users install with:
+
+  ```sh
+  zig fetch --save=lipilekhika https://github.com/shubhattin/lipilekhika/releases/download/zig-lib%40v1.2.3/lipilekhika-zig-v1.2.3.tar.gz
+  ```
 
 ### Build tools
 

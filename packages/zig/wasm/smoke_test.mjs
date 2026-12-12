@@ -4,8 +4,11 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import YAML from 'yaml';
 import { loadLipi } from './lipi.mjs';
+
+// Bun parses YAML natively (CI installs no npm packages for Zig); Node falls back to the `yaml`
+// package of the JS workspace.
+const YAML = typeof Bun !== 'undefined' && Bun.YAML ? Bun.YAML : (await import('yaml')).default;
 
 const zigDir = path.resolve(import.meta.dirname, '..');
 const root = path.resolve(zigDir, '../..');
