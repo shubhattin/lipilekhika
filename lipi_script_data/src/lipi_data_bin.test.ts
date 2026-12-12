@@ -1,6 +1,7 @@
 // `lipi_data.bin` decoded again and compared with the JSON it is made from: every field of
-// every record, every lookup (each text finds its first index) and every trie transition. Run
-// `bun run make-script-data` first (it writes output/).
+// every record, every lookup (each text finds its first index) and every trie transition, and
+// the file committed for Rust is this one. Run `bun run make-script-data` first (it writes
+// output/ and the Rust copy).
 import { describe, expect, it } from 'bun:test';
 import * as fs from 'node:fs';
 import path from 'node:path';
@@ -31,6 +32,7 @@ import type { OutputScriptData } from './output_script_data_schema';
 import type { CustomOptions } from './_custom_options_type';
 
 const OUTPUT_DIR = path.resolve(import.meta.dir, '../output');
+const RUST_COPY = path.resolve(import.meta.dir, '../../packages/rust/src/generated/lipi_data.bin');
 const scripts: OutputScriptData[] = SCRIPT_LIST.map((name) =>
   JSON.parse(fs.readFileSync(path.join(OUTPUT_DIR, 'script_data', `${name}.json`), 'utf-8'))
 );
@@ -156,6 +158,11 @@ describe('lipi_data.bin', () => {
     expect(encodeLipiData(scripts, customOptions)).toEqual(bin);
   });
 
+  it('is the file committed for Rust', () => {
+    const committed: Uint8Array = new Uint8Array(fs.readFileSync(RUST_COPY));
+    expect(committed).toEqual(bin);
+  });
+
   scripts.forEach((data, si) => {
     it(`has the data of ${data.script_name}`, () => {
       const s = rec('scripts', si);
@@ -175,8 +182,10 @@ describe('lipi_data.bin', () => {
       const dead = view.getInt32(s + 28, true);
       expect(dead).toBeGreaterThanOrEqual(-1);
       expect(dead).toBeLessThan(data.text_to_krama_map.length);
-      if (data.script_name === 'Tamil') expect(dead).toBeGreaterThanOrEqual(0);
-      if (data.script_type !== 'brahmic') expect(dead).toBe(-1);
+      // a consonant + halant read as one sign: only the Tamil anusvAra
+      expect(dead >= 0 ? data.text_to_krama_map[dead][0] : null).toBe(
+        data.script_name === 'Tamil' ? 'ம்' : null
+      );
 
       // list and krama metadata
       const lists = table(s + 72);
@@ -344,6 +353,8 @@ describe('lipi_data.bin', () => {
       option.rules.forEach((rule, j) => {
         const r = rec('rules', rules.off + j);
         expect(u32(r)).toBe(rule.type === 'replace_prev_krama_keys' ? 0 : 1);
+        const useReplace = (rule as { use_replace?: boolean }).use_replace;
+        expect([undefined, false, true][u32(r + 4)]).toBe(useReplace);
         expect([undefined, 'input', 'output'][u32(r + 8)]).toBe(rule.check_in);
         expect(i16List(ref(r + 20))).toEqual(rule.replace_with);
         if (rule.type === 'replace_prev_krama_keys') {

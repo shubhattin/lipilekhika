@@ -4,7 +4,7 @@ use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use std::collections::HashSet;
 
-use crate::schema::ScriptListDataJson;
+use crate::json_schema::ScriptListDataJson;
 
 pub fn render_scripts_rs(script_list: &ScriptListDataJson) -> Result<TokenStream, String> {
     validate(script_list)?;

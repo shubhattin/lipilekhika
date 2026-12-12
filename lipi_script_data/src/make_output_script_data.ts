@@ -962,8 +962,8 @@ async function copy_script_data_json() {
     {
       id: 'rust',
       // JSON input of `lipilekhika-datagen` (gitignored). It writes the committed
-      // `src/generated/lipi_data.bin`, `src/scripts.rs` and `src/custom_options.rs`,
-      // rewriting a file only when its content changes.
+      // `src/scripts.rs` and `src/custom_options.rs`, rewriting a file only when its content
+      // changes (`src/generated/lipi_data.bin` is written here, by `write_lipi_data_bin`).
       target: path.resolve(PACKAGES_DIR, 'rust/data'),
       minify: true,
       cwd: path.resolve(PACKAGES_DIR, 'rust'),
@@ -1037,8 +1037,8 @@ async function copy_script_data_json() {
           // artifacts are now stale, so make that clearly visible
           console.warn(
             chalk.yellow(
-              '⚠  The committed Rust data (packages/rust/src/generated/lipi_data.bin, src/scripts.rs, ' +
-                'src/custom_options.rs) was NOT updated with the new script data.\n' +
+              '⚠  packages/rust/src/scripts.rs and src/custom_options.rs were NOT updated with the new ' +
+                'script data (src/generated/lipi_data.bin was, so the crate is now out of sync).\n' +
                 '   Install Rust/Cargo with the rustfmt component, then rerun `bun run make-script-data` ' +
                 '(or `cargo run -p lipilekhika-datagen` in packages/rust).'
             )

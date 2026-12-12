@@ -145,13 +145,14 @@ Five shared algorithmic & data-layout optimizations power Rust, Go, and JS alike
 | --- | --- | --- |
 | `lipi_data.bin` raw / gzip / brotli | 70 KB / 17 KB / 11 KB | 231 KB / 36 KB / 25 KB |
 | WASM raw / gzip / brotli | 315 KB / 108 KB / 84 KB | 366 KB / 96 KB / 74 KB |
+| Native binary (stripped, x86_64) | 654 KB | 698 KB |
 | Heap allocations on first call (`namaste`, Normal → Devanagari) | 24,960 (1.72 MB) | 5 (17 KB) |
 | Live heap after loading every script | 1.53 MB | 19 KB |
 | First call (cold process) | ~2.4 ms | ~0.1 ms |
 | First call (WASM in Node) | ~37 ms | ~8.5 ms |
 | WASM linear memory after loading every script | 2.5 MB | 1.3 MB |
 
-The WASM binary compresses smaller even though the data grew. The bincode/serde decoder and the table-building code are gone, and the tables (mostly empty 128-slot `u16` blocks) compress well.
+The WASM binary compresses smaller even though the data grew. Its code shrank by 101 KB (225 → 124 KB), because the bincode/serde decoder and the table-building code are gone. Its data grew by 153 KB (87 → 240 KB), but the tables (mostly empty 128-slot `u16` blocks) compress about 8:1, against about 2.8:1 for code. Native binaries, which are not downloaded compressed, are 44 KB larger.
 
 **Go and JS** still build their derived tables **once per script on first load** and cache them for the lifetime of the process:
 

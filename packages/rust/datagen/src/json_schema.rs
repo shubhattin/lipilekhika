@@ -1,6 +1,6 @@
-// The JSON types read by `lipilekhika-datagen` (it `include!`s this file): the script list and the
-// custom option keys, from which it writes `src/scripts.rs` and `src/custom_options.rs`. The
-// library itself reads `lipi_data.bin` (written by `make-script-data`) and does not compile this.
+//! The JSON types read here: the script list and the custom option keys, from which
+//! `src/scripts.rs` and `src/custom_options.rs` are written. The library itself reads
+//! `lipi_data.bin` (written by `make-script-data`).
 
 use foldhash::fast::RandomState as IndexMapHasher;
 use indexmap::IndexMap as IndexMapImpl;

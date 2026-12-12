@@ -98,7 +98,8 @@ export const ELEMENT_SIZE: Record<Section, number> = {
   compact_maps: 24,
   map_text_off: 2,
   map_text_len: 1,
-  // 0xffff: none; 0x0000..0x7fff: inline single i16 encoded as (val + 1); 0x8000|idx: ref in `refs`
+  // 0xffff: none; 0x0000..0x00ff: a list of one krama k (-1..=254) inline as k + 1;
+  // 0x8000|idx: any other list, `refs[idx]` (a list in `i16s`)
   map_krama: 2,
   // a u32, b u32, c u32, d u32 (bit 31 of d: 0 = linear slice, 1 = CharTable)
   ov_recs: 16,
@@ -108,15 +109,32 @@ export const ELEMENT_SIZE: Record<Section, number> = {
   customs: 8,
   // id u32, values u32 (offset in u16s)
   blocks: 8,
-  // see `writeScript`
+  // name Ref, id u32, kind u32 (1 brahmic 2 other), schwa_property u32, halant Ref, nuqta Ref,
+  // schwa_character Ref, dead_consonant_sign i32 (-1 none), then `[offset, count]` (2 x u32) of
+  // its records: kramas (krama_meta), maps and typing_maps (compact_maps and the map_* columns),
+  // ov_recs, customs, lists (list_meta), then `[offset, size]` in `u16s` of the hash tables
+  // krama_hash, map_hash, typing_hash, custom_hash (at 80..112), then 5 char tables (16 bytes
+  // each: ascii u32, primary_block_id u32, primary_block u32, extra_blocks Ref): krama_chars,
+  // map_chars, typing_chars, combined_chars, typing_combined_chars (at 112..192)
   scripts: 192,
-  // see `writeOption`
+  // key Ref, from_script_name Ref (a list of texts in `refs`), from_script_type u32 (0 none,
+  // 1 brahmic, 2 other, 3 all), to_script_name Ref, to_script_type u32, check_in u32 (1 input,
+  // 2 output), rules Ref (in `rules`)
   options: 28,
-  // see `writeRule`
+  // kind u32 (0 replace_prev_krama_keys, 1 direct_replace), use_replace u32 (0 none, 1 false,
+  // 2 true), check_in u32 (0 none, 1 input, 2 output), prev Ref, following Ref, replace_with
+  // Ref (lists in `i16s`), to_replace Ref (a list in `refs` of lists in `i16s`), replace_text Ref
   rules: 32
 };
 
 const LIST_KINDS = { anya: 1, vyanjana: 2, mAtrA: 3, svara: 4 } as const;
+
+/** `v`, checked to fit a `u16` (a `DataView` would wrap it) */
+function u16(v: number, what: string): number {
+  if (!Number.isInteger(v) || v < 0 || v > 0xffff)
+    throw new Error(`${what} does not fit a u16: ${v}`);
+  return v;
+}
 const SCRIPT_TYPES = { brahmic: 1, other: 2, all: 3 } as const;
 const CHECK_IN = { input: 1, output: 2 } as const;
 
@@ -245,11 +263,9 @@ class Writer {
   /** Compact `u16` encoding of a map entry's `krama` list */
   encodeMapKrama(items: readonly number[] | null | undefined): number {
     if (items == null) return EMPTY_U16;
-    if (items.length === 1) {
-      const v = items[0];
-      if (v < -1 || v > 254) throw new Error(`single krama out of inline range: ${v}`);
-      return (v + 1) & 0x7fff;
-    }
+    // one krama of -1..=254 inline (the readers' table of single kramas has 256 entries), any
+    // other list in `refs`
+    if (items.length === 1 && items[0] >= -1 && items[0] <= 254) return items[0] + 1;
     const key = items.join(',');
     let idx = this.multiKramaIndex.get(key);
     if (idx === undefined) {
@@ -306,7 +322,7 @@ class Writer {
   }
 
   /**
-   * codepoint -> value `u16` (first entry wins), matching `CharIndexTable::from_entries`:
+   * codepoint -> value `u16` (first entry wins), in the layout `CharIndexTable` reads:
    * ASCII 128 slots, most-populated non-ASCII block as `primaryBlock`, remaining in `extraBlocks`.
    */
   charTableFromEntries(entries: Iterable<[number, number]>): CharTableEncoded {
@@ -374,7 +390,7 @@ class Writer {
       const off = this.ov_chars.length;
       for (const [ch, target] of rest) {
         this.ov_chars.push(ch);
-        this.ov_targets.push(target);
+        this.ov_targets.push(u16(target, 'an overflow target'));
       }
       v.setUint32(0, off, true);
       v.setUint32(4, rest.length, true);
@@ -488,8 +504,8 @@ function writeMaps(
     const v = w.record('compact_maps');
     v.setUint32(0, t0Char, true);
     v.setUint32(4, t1Char, true);
-    v.setUint16(8, t0Target, true);
-    v.setUint16(10, t1Target, true);
+    v.setUint16(8, u16(t0Target, 't0_target'), true);
+    v.setUint16(10, u16(t1Target, 't1_target'), true);
     v.setUint16(12, overflowIdx, true);
     v.setInt16(14, singleKrama, true);
     v.setInt16(16, map.fallback_list_ref ?? -1, true);
@@ -507,6 +523,10 @@ function combinedCharEntries(
 ): [number, number][] {
   const entries: [number, number][] = [];
   for (const ch of ALWAYS_SKIP_CHARS) entries.push([ch.codePointAt(0)!, SKIP_CHAR_TAG]);
+  // map indexes below 0x8000, krama indexes tagged with DIRECT_KRAMA_FLAG below 0x7ffe (so
+  // neither is EMPTY_U16 or SKIP_CHAR_TAG)
+  if (mapTexts.length > 0x8000 || kramaTexts.length > 0x7ffe)
+    throw new Error('too many entries for a combined char table');
   mapTexts.forEach((t, i) => {
     const cp = singleCodepoint(t);
     if (cp !== null) entries.push([cp, i]);

@@ -12,7 +12,6 @@ use super::schema::{CompactMapEntry, KramaMeta, ListKind, ListMeta, MapTable};
 #[derive(Debug)]
 pub struct CommonScriptAttr {
     pub script_name: &'static str,
-    #[allow(dead_code)]
     pub script_id: u8,
     pub text_to_krama_map: MapTable,
     pub typing_text_to_krama_map: MapTable,
@@ -62,14 +61,12 @@ pub struct CommonScriptAttr {
 pub enum ScriptData {
     Brahmic {
         common_script_attr: CommonScriptAttr,
-        #[allow(dead_code)]
         schwa_property: bool,
         halant: &'static str,
         nuqta: Option<&'static str>,
     },
     Other {
         common_script_attr: CommonScriptAttr,
-        #[allow(dead_code)]
         schwa_character: &'static str,
     },
 }

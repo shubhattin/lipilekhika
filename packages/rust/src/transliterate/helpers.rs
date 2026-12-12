@@ -30,7 +30,8 @@ impl ScriptData {
             Some(meta) => {
                 let start = meta.text_offset as usize;
                 let end = start + meta.text_len as usize;
-                // SAFETY: built from valid UTF-8 strings concatenated into `krama_text_blob`.
+                // SAFETY: `krama_meta` and `krama_text_blob` come from one `lipi_data.bin`, whose
+                // load checked every krama text to be in bounds and on char boundaries.
                 unsafe { self.krama_text_blob.get_unchecked(start..end) }
             }
             None => "",
@@ -137,8 +138,8 @@ pub(crate) fn push_krama_meta_fast(buf: &mut String, blob: &str, meta: KramaMeta
     let len = meta.text_len as usize;
     if len <= 8 && buf.capacity() - buf.len() >= 8 {
         // SAFETY:
-        // - `krama_text_blob` has 8 trailing NUL bytes, so reading 8 bytes at `text_offset`
-        //   is always in-bounds of the initialized allocation.
+        // - the load of `lipi_data.bin` checked `text_offset + 8 <= blob.len()` for every
+        //   krama (`blob` ends with 8 NUL bytes), so the 8-byte read is in bounds of `blob`.
         // - `buf.capacity() - buf.len() >= 8`, so writing 8 bytes at `dst` is in-bounds.
         // - `set_len(old_len + len)` exposes only the exact `len` valid UTF-8 bytes.
         unsafe {
@@ -156,7 +157,7 @@ pub(crate) fn push_krama_meta_fast(buf: &mut String, blob: &str, meta: KramaMeta
         return;
     }
     let start = meta.text_offset as usize;
-    // SAFETY: `start..start + len` is a valid UTF-8 slice in `blob`.
+    // SAFETY: checked at load: `start..start + len` is in bounds and on char boundaries.
     let s = unsafe { blob.get_unchecked(start..start + len) };
     push_str_fallback(buf, s);
 }

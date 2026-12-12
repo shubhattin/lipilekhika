@@ -33,9 +33,16 @@ pub enum ListKind {
 // `KramaMeta` / `ListMeta` are cast from the bytes of `lipi_data.bin`, where `0` is a `None`
 // kind: the compiler must lay `Option<ListKind>` out that way (it does, checked at build time).
 const _: () = {
+    use core::mem::transmute;
     assert!(core::mem::size_of::<Option<ListKind>>() == 1);
     // SAFETY: `Option<ListKind>` is one byte (asserted above), any value of it is a valid `u8`.
-    assert!(unsafe { core::mem::transmute::<Option<ListKind>, u8>(None) } == 0);
+    unsafe {
+        assert!(transmute::<Option<ListKind>, u8>(None) == 0);
+        assert!(transmute::<Option<ListKind>, u8>(Some(ListKind::Anya)) == 1);
+        assert!(transmute::<Option<ListKind>, u8>(Some(ListKind::Vyanjana)) == 2);
+        assert!(transmute::<Option<ListKind>, u8>(Some(ListKind::Matra)) == 3);
+        assert!(transmute::<Option<ListKind>, u8>(Some(ListKind::Svara)) == 4);
+    }
 };
 
 impl ListKind {
@@ -256,14 +263,20 @@ impl MapTable {
     /// The key of entry `i`
     #[inline(always)]
     pub fn text(&self, i: usize) -> &'static str {
-        self.pools
-            .map_text(self.text_off[i] as usize, self.text_len[i] as usize)
+        // SAFETY: the columns of a `MapTable` are only built by `blob::load`, which checked every
+        // `(text_off, text_len)` pair (`check_texts`).
+        unsafe {
+            self.pools
+                .map_text(self.text_off[i] as usize, self.text_len[i] as usize)
+        }
     }
 
     /// The `krama` list of entry `i`
     #[inline(always)]
     pub fn krama(&self, i: usize) -> Option<&'static [i16]> {
-        self.pools.map_krama(self.krama[i])
+        // SAFETY: the columns of a `MapTable` are only built by `blob::load`, which checked every
+        // `map_krama` value (`check_texts`).
+        unsafe { self.pools.map_krama(self.krama[i]) }
     }
 
     #[inline(always)]
@@ -308,16 +321,14 @@ impl MapTable {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CustomOptionScriptTypeEnum {
     Brahmic,
     Other,
     All,
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckInEnum {
     Input,
     Output,
