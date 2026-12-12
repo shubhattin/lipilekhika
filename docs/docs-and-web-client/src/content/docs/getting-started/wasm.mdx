@@ -78,7 +78,7 @@ So in a full stack app (eg. Astro on Cloudflare) the same import works on the se
 
 ### In the Browser
 
-`lipilekhika/wasm` fetches the `.wasm` file from `new URL('../lipilekhika.wasm', import.meta.url)`: 80 KB gzipped instead of 114 KB of base64, cached on its own and compiled while it downloads. If the file can not be loaded, it falls back to the embedded module and logs a warning.
+`lipilekhika/wasm` fetches the `.wasm` file from `new URL('../lipilekhika.wasm', import.meta.url)`: 96 KB gzipped instead of 128 KB of base64, cached on its own and compiled while it downloads. If the file can not be loaded, it falls back to the embedded module and logs a warning.
 
 | Setup | Extra config |
 | --- | --- |

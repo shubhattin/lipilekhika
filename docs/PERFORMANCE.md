@@ -42,7 +42,75 @@ Detailed benchmarks, per-category latencies (`p75` / `p99`), memory footprint, a
 
 ---
 
-## 2. Latency Distributions (`min`, `avg`, `p75`, `p99`) & Memory
+## 2. Zero-Copy Script Data ([#248](https://github.com/shubhattin/lipilekhika/pull/248))
+
+The Rust core (and everything built on it: Python, WASM, N-API, Kotlin, Dart) now reads its script data **in place**. `lipi_data.bin` holds every lookup table in the layout the engine uses, so nothing is decoded and nothing is built per script. This is about **load time, memory and download size**: the hot loops do the same work as before.
+
+### Throughput: `main` vs #248 (same session, runs alternated)
+
+| Runtime / Suite | `main` | #248 | Change |
+|---|---:|---:|---:|
+| Rust, transliteration (Criterion, 1 thread) | 11.73 ms | 11.71 ms | -0.2% |
+| Rust, transliteration (Criterion, 10 threads) | 2.72 ms | 2.79 ms | +2.6% |
+| Rust, typing `normal_to_others` (Criterion) | 54.80 ms | 56.79 ms | +3.6% *(see below)* |
+| Rust, typing `typing_cases` (Criterion) | 73.0 µs | 75.3 µs | +3.2% *(see below)* |
+| Python, transliteration | 20.99 ms | 20.72 ms | -1.3% |
+| Python, typing `normal_to_others` | 187.4 ms | 187.1 ms | -0.2% |
+| Python, typing `typing_cases` | 334 µs | 326 µs | -2.4% |
+| WASM, Node.js, transliteration | 35.09 ms | 35.03 ms | -0.2% |
+| WASM, Bun, transliteration | 36.20 ms | 36.67 ms | +1.3% |
+| N-API, Node.js, transliteration | 36.46 ms | 36.40 ms | -0.2% |
+| N-API, Node.js, typing `normal_to_others` | 329.3 ms | 326.2 ms | -0.9% |
+| N-API, Bun, transliteration | 30.47 ms | 30.23 ms | -0.8% |
+| N-API, Bun, typing `normal_to_others` | 351.9 ms | 349.9 ms | -0.6% |
+
+Criterion runs were pinned to one P-core, 3 rounds each. Python is the pytest-benchmark mean of 2 runs, JS/WASM/N-API the mitata average of 2 runs.
+
+**The Rust typing gap is mostly code layout.** These are the same workloads run by fixed-work drivers and counted in user-mode CPU cycles (`perf stat`), which clock speed and other processes do not affect:
+
+| Fixed-work driver (cycles per pass) | Release build | Same build + line tables |
+|---|---:|---:|
+| Transliteration | -1.2% | -0.3% |
+| Typing `normal_to_others` | +4.4% | +0.8% |
+| Typing `typing_cases` | +2.8% | +1.1% |
+
+Adding line tables moves `main`'s own typing time by 3.3% without changing a single instruction, and it shrinks the gap to about 1%. #248 executes about 2–3% more instructions, because reads go through the file's offsets and columns instead of owned structs. Those cost about 1% of cycles. The 10-thread transliteration runs the same code as the single-thread one, which is at parity. It is not pinned, so it spreads over P- and E-cores and is noisier. Every binding (Python, WASM, N-API) is at parity, within run-to-run noise.
+
+### Load Time & Memory (all 24 scripts)
+
+| Rust | `main` (bincode + tables built on load) | #248 (read in place) |
+|---|---:|---:|
+| Heap allocations on first call (`namaste`, Normal → Devanagari) | 24,960 (1.72 MB) | **5 (17 KB)** |
+| Live heap after loading every script | 1.53 MB | **19 KB** |
+| First call, native (cold process) | ~2.4 ms | **~0.1 ms** |
+| First call, WASM in Node.js (after `initSync`) | ~25 ms | **~5 ms** |
+| WASM instantiate (`initSync`) | ~1.3 ms | ~1.0 ms |
+| WASM linear memory after every script pair | 2.5 MB | **1.3 MB** |
+
+On first use the whole file is validated once, about 0.1 ms. The checks cover the header, section bounds, UTF-8, enum bytes, every index and every hash table. The engine's unchecked reads rely on those checks.
+
+### WASM & Package Size
+
+Gzip is `gzip -9`, brotli `brotli -q 11`, the WASM built by `packages/js/wasm/gen_wasm.sh` (with `wasm-opt -O`).
+
+| Artifact | `main` | #248 |
+|---|---:|---:|
+| `lipi_data.bin` raw / gzip / brotli | 70 / 17 / 11 KB | 231 / 36 / 25 KB |
+| **WASM** raw / gzip / brotli | 315 / 108 / 84 KB | 368 / **96** / **74** KB |
+| WASM code section raw / gzip | 225 / 80 KB | **126 / 50 KB** |
+| WASM data section raw / gzip | 87 / 26 KB | 240 / 46 KB |
+| WASM as base64 in the npm package (`bind-*.js`) raw / gzip / brotli | 420 / 155 / 123 KB | 492 / **128** / **102** KB |
+| npm package tarball / unpacked | 941 KB / 2.86 MB | **841 KB** / 3.07 MB |
+| N-API `.node` (linux-x64) raw / gzip | 1,013 / 398 KB | 1,018 / **362** KB |
+| Python extension `.so` (linux-x64) | 1,070 KB | 1,081 KB |
+| Native binary (stripped, minimal program) | 616 KB | 649 KB |
+
+- **Compressed sizes went down.** The bincode/serde decoder and the table-building code are gone, so the WASM code section shrank by 99 KB (225 → 126 KB). The data grew by 153 KB, but the tables (mostly empty 128-slot `u16` blocks and fixed-size records) compress about 8:1, against about 2.8:1 for machine code. So the WASM downloads 11 KB smaller gzipped (9 KB brotli), the base64 copy in the npm package is 26 KB smaller gzipped, and the npm tarball is 100 KB smaller.
+- **Raw sizes went up.** That is what is stored on disk or in memory uncompressed: the npm package unpacked (+203 KB, the `.wasm` file plus its base64 copies in the ESM and CJS builds) and native binaries (+5 to +33 KB).
+
+---
+
+## 3. Latency Distributions (`min`, `avg`, `p75`, `p99`) & Memory
 
 ### Transliteration (`transliteration_all_cases`, 9,778 cases)
 
@@ -72,7 +140,7 @@ Detailed benchmarks, per-category latencies (`p75` / `p99`), memory footprint, a
 
 ---
 
-## 3. Per-Category Breakdown
+## 4. Per-Category Breakdown
 
 Breaking the 9,778-case corpus down by workload shows where each engine shines (15–20 warmed rounds per category):
 
@@ -92,7 +160,7 @@ Breaking the 9,778-case corpus down by workload shows where each engine shines (
 
 ---
 
-## 4. Historical Evolution
+## 5. Historical Evolution
 
 | Milestone | Rust (translit) | JS Node (translit) | Key change |
 |---|---:|---:|---|
@@ -100,13 +168,14 @@ Breaking the 9,778-case corpus down by workload shows where each engine shines (
 | HashMap + `Vec<char>` | ~155 ms | ~460 ms | O(1) hash lookups instead of binary search |
 | Fewer allocs + `no_std` | ~51 ms | ~340 ms | Removed heap churn, `no_std` + `alloc` (`-12 ms`) |
 | Dense char tables + buffer reuse | ~25.3 ms | ~198.3 ms | `CharIndexTable`, scratch buffers, split core modules |
-| **Streaming fast paths + compact trie ([#247](https://github.com/shubhattin/lipilekhika/pull/247))** | **11.9 ms** | **47.2 ms** | Combined char tables, 2-slot inline trie, flat metadata, packed 3-byte context, zero-cursor streaming loops |
+| Streaming fast paths + compact trie ([#247](https://github.com/shubhattin/lipilekhika/pull/247)) | 11.9 ms | 47.2 ms | Combined char tables, 2-slot inline trie, flat metadata, packed 3-byte context, zero-cursor streaming loops |
+| **Zero-copy script data ([#248](https://github.com/shubhattin/lipilekhika/pull/248))** | **11.7 ms** | — | Rust reads `lipi_data.bin` in place: first call ~2.4 → ~0.1 ms, 24,960 → 5 allocations, WASM gzip 108 → 96 KB (JS engine unchanged) |
 
 *(Earlier corpus had 8,879 cases vs 9,778 today after adding IAST/ITRANS/HK/SLP1.)*
 
 ---
 
-## 5. How the Engine Works Under the Hood
+## 6. How the Engine Works Under the Hood
 
 Five shared algorithmic & data-layout optimizations power Rust, Go, and JS alike:
 
@@ -137,22 +206,9 @@ Five shared algorithmic & data-layout optimizations power Rust, Go, and JS alike
 
 ---
 
-## 6. Load-Time & Memory Trade-offs
+## 7. Load-Time & Memory Trade-offs
 
-**Rust (and everything built on it: Python, WASM, N-API, Kotlin, Dart)** reads its script data in place. `lipi_data.bin` already holds every lookup table in the layout the engine uses: the combined char tables, the compact trie entries, the hash tables, krama metadata, and the custom option rules. It is embedded 8-byte aligned and validated once, and the engine borrows `&'static` slices straight from it. Nothing is decoded and nothing is built per script. The format is described in [`lipi_data_bin.ts`](../lipi_script_data/src/lipi_data_bin.ts), which writes the file.
-
-| Rust, all 24 scripts | Before (bincode + tables built on load) | Now (read in place) |
-| --- | --- | --- |
-| `lipi_data.bin` raw / gzip / brotli | 70 KB / 17 KB / 11 KB | 231 KB / 36 KB / 25 KB |
-| WASM raw / gzip / brotli | 315 KB / 108 KB / 84 KB | 366 KB / 96 KB / 74 KB |
-| Native binary (stripped, x86_64) | 654 KB | 698 KB |
-| Heap allocations on first call (`namaste`, Normal → Devanagari) | 24,960 (1.72 MB) | 5 (17 KB) |
-| Live heap after loading every script | 1.53 MB | 19 KB |
-| First call (cold process) | ~2.4 ms | ~0.1 ms |
-| First call (WASM in Node) | ~37 ms | ~8.5 ms |
-| WASM linear memory after loading every script | 2.5 MB | 1.3 MB |
-
-The WASM binary compresses smaller even though the data grew. Its code shrank by 101 KB (225 → 124 KB), because the bincode/serde decoder and the table-building code are gone. Its data grew by 153 KB (87 → 240 KB), but the tables (mostly empty 128-slot `u16` blocks) compress about 8:1, against about 2.8:1 for code. Native binaries, which are not downloaded compressed, are 44 KB larger.
+**Rust (and everything built on it)** reads its script data in place from `lipi_data.bin`, with every lookup table prebuilt: no decoding, 5 allocations on the first call. See [§2](#2-zero-copy-script-data-248) for the numbers. The format is described in [`lipi_data_bin.ts`](../lipi_script_data/src/lipi_data_bin.ts), which writes the file.
 
 **Go and JS** still build their derived tables **once per script on first load** and cache them for the lifetime of the process:
 
@@ -162,7 +218,7 @@ The WASM binary compresses smaller even though the data grew. Its code shrank by
 
 ---
 
-## 7. What We Tested and Intentionally Skipped
+## 8. What We Tested and Intentionally Skipped
 
 - **Explicit SIMD (SWAR / SSE2 `movemask`):** Prototyped and benchmarked across 5 variants on the full corpus. Every SIMD cursor variant was **6.5–9% slower** end-to-end: Indic text is 3-byte UTF-8 (so ASCII probes fail on almost every block), 87% of skip/digit characters stand alone, and 99.93% of trie checks have ≤2 targets (nothing to vectorize).
 - **LLVM Profile-Guided Optimization (PGO):** Measured with `llvm-profdata` on the Rust core — delivered an additional **~7.5%** on transliteration (`12.0 → 11.1 ms`) and **~9.3%** on typing (`54.9 → 49.8 ms`). Not enabled in default release workflows because it adds a 2-pass instrumented build per target architecture (cross-compiled Android/WASM/macOS/Windows wheels) for a modest single-digit gain.
