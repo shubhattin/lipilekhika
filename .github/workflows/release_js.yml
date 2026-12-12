@@ -115,7 +115,7 @@ jobs:
       - name: Build WASM
         run: |
           cd packages/js/wasm
-          wasm-pack build --profile wasm-release --target web
+          ./gen_wasm.sh
 
       - name: Build Node Binding
         run: |
@@ -320,7 +320,7 @@ jobs:
       - name: Build WASM
         run: |
           cd packages/js/wasm
-          wasm-pack build --profile wasm-release --target web
+          ./gen_wasm.sh
 
       - name: Build package with merged native artifacts
         working-directory: packages/js
