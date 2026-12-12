@@ -10,7 +10,20 @@ on:
       - "packages/zig/**"
       - ".github/workflows/zig_ci.yml"
       - "test_data/**"
+  pull_request:
+    paths:
+      - "lipi_script_data/**"
+      - "package.json"
+      - "bun.lock"
+      - "bunfig.toml"
+      - "packages/zig/**"
+      - ".github/workflows/zig_ci.yml"
+      - "test_data/**"
   workflow_dispatch:
+
+concurrency:
+  group: zig-ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
@@ -26,25 +39,34 @@ jobs:
         run: |
           bun install --frozen-lockfile --filter './'
           bun run gen:test-data
-      # writes packages/zig/data/ (gitignored) and runs `zig build gen-data` (the Rust and Go
-      # steps of it only warn here, without Cargo and Go)
+      # writes packages/zig/src/generated/lipi_data.bin and runs `zig build gen-data`
+      # (the Rust and Go steps only warn here without Cargo and Go)
       - name: Generate Script Data
         run: |
           bun install --frozen-lockfile --filter './' --filter '@lipilekhika/script-data'
           bun run make-script-data
       - name: Format
         working-directory: packages/zig
-        run: zig fmt --check build.zig src datagen tests bench
-      # `make-script-data` above regenerated them: they must be the committed ones
+        run: zig fmt --check build.zig src datagen tests bench wasm
+      # `make-script-data` above regenerated `lipi_data.bin`, `scripts.zig`, and
+      # `custom_options.zig`: they must match the committed ones.
       - name: Verify Generated Files Are Current
         run: git diff --exit-code packages/zig/src/generated
-      - name: Test (Debug)
+      # Runs unit tests, full test_data corpus, YAML tests, and hardened DebugAllocator
+      # memory-safety tests (leaks, UAF, double-free, OOM recovery, concurrency).
+      - name: Test & Memory Safety Audit (Debug)
         working-directory: packages/zig
         run: zig build test --summary all
-      - name: Test (ReleaseSafe)
+      # LLVM-optimized build with runtime bounds, overflow, alignment, and safety checks.
+      - name: Test & Memory Safety Audit (ReleaseSafe)
         working-directory: packages/zig
         run: zig build test -Doptimize=ReleaseSafe --summary all
-      # a short fuzzing run (needs an LLVM build: ReleaseSafe, see CONTRIBUTING.md)
+      # Short fuzzing run (needs an LLVM build: ReleaseSafe, see CONTRIBUTING.md)
       - name: Fuzz
         working-directory: packages/zig
         run: zig build test-unit -Doptimize=ReleaseSafe --fuzz=100K
+      - name: Build & Verify WebAssembly
+        working-directory: packages/zig
+        run: |
+          zig build wasm
+          bun wasm/smoke_test.mjs

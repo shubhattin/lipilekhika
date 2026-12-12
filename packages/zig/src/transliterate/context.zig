@@ -1,14 +1,12 @@
 //! Port of `transliterate/context.rs`: the state of a transliteration pass (`Ctx`) and the
 //! previous context handling.
-//!
-//! The other steps (`matcher.zig`, `tamil_ext.zig`, `custom_rules.zig`, `core.zig`) are free
-//! functions taking `*Ctx`, aliased here as methods.
 
 const std = @import("std");
 const helpers = @import("helpers.zig");
 const schema = @import("../script_data/schema.zig");
 const ScriptData = schema.ScriptData;
-const List = schema.List;
+const ListMeta = schema.ListMeta;
+const MapTable = schema.MapTable;
 const Rule = schema.Rule;
 const Script = @import("../scripts.zig").Script;
 const CustomOptions = @import("../custom_options.zig").CustomOptions;
@@ -18,19 +16,13 @@ const InputTextCursor = helpers.InputTextCursor;
 const PrevContextBuilder = helpers.PrevContextBuilder;
 const optEql = helpers.optEql;
 
-/// How the previous context (`prev_context`) is used, from the types of the two scripts.
-/// It is in use in every mode but `none`.
 pub const ContextMode = enum {
-    /// brahmic -> brahmic, or other -> other without typing: no context
     none,
-    /// the inherent vowel (schwa) is written after a vyanjana
     brahmic_to_other,
-    /// a vowel after a vyanjana is its mAtrA, a vyanjana without a vowel takes the halant
     other_to_brahmic,
-    /// typing (`Normal`) into an `other` script: only the length of the context is used
     typing_to_other,
 
-    pub fn of(from_script: Script, from_script_data: *const ScriptData, to_script_data: *const ScriptData, typing_mode: bool) ContextMode {
+    pub inline fn of(from_script: Script, from_script_data: *const ScriptData, to_script_data: *const ScriptData, typing_mode: bool) ContextMode {
         if (from_script_data.isBrahmic() and to_script_data.isOther()) return .brahmic_to_other;
         if (from_script_data.isOther() and to_script_data.isBrahmic()) return .other_to_brahmic;
         if (to_script_data.isOther() and typing_mode and from_script == .normal) return .typing_to_other;
@@ -44,59 +36,35 @@ pub const TransliterationFnOptions = struct {
     include_inherent_vowel: bool = false,
 };
 
-/// The keys that can follow an item (typing mode keeps the context while more can follow).
-pub const Next = ?[]const []const u8;
-
-/// Everything a transliteration call works with: the data, the options resolved once, and the
-/// state of the pass over the input. Created once per call and only used through a pointer (it
-/// is never copied after `init`).
 pub const Ctx = struct {
     from_script: Script,
     to_script: Script,
     from_script_data: *const ScriptData,
     to_script_data: *const ScriptData,
-    custom_rules: []const *const Rule,
+    custom_rules: []const Rule,
     cursor: InputTextCursor,
     result: ResultStringBuilder,
-    /// The last items read (their text in the input and the type of the brahmic script)
     prev_context: PrevContextBuilder = .{},
     mode: ContextMode,
-    /// halant of the brahmic script of the pair
     brahmic_halant: ?[]const u8,
-    /// nuqta of the brahmic script of the pair, `null` if it has none (or no brahmic side)
     brahmic_nuqta: ?[]const u8,
     typing_mode: bool,
     include_inherent_vowel: bool,
     use_native_numerals: bool,
     is_from_tamil_ext: bool,
     is_to_tamil_ext: bool,
-    /// typing mode, or the `normal_to_all:use_typing_chars` option
     use_typing_chars: bool,
-    /// the typing map of the target script is used (`Normal` as the input)
     use_typing_map: bool,
-    /// the script data whose (typing) text to krama map is looked up
     lookup_data: *const ScriptData,
-    /// The map whose indices the lookups (`textToKramaMapIndex`, ...) return
-    text_to_krama_map: []const schema.TextToKramaEntry,
+    text_to_krama_map: MapTable,
     from_is_other: bool,
-    /// `~` is a letter in some romanization schemes (Harvard-Kyoto candrabindu, ITRANS `~N`),
-    /// there it is read instead of skipped
     tilde_is_text: bool,
-    /// Between two romanizations, one of them a standard scheme, ॐ is read only at the start of
-    /// a word.
     om_only_at_word_start: bool,
-    /// the `all_to_normal:preserve_specific_chars` option, to `Normal`
     preserve_specific_chars: bool,
-    /// `direct_replace` and input side `replace_prev_krama_keys` rules are applied after every
-    /// piece of a match
     has_in_match_rules: bool,
-    /// the `all_to_sinhala:use_conjunct_enabling_halant` option, to `Sinhala`
     sinhala_conjunct_halant: bool,
-    /// Index of a Tamil-Extended superscript that was read with the match before it, to be
-    /// skipped when the cursor gets there. `-1` if none.
     ta_ext_skip_index: isize = -1,
 
-    /// `opts` with the custom options that turn them on already applied
     pub fn init(
         mode: ContextMode,
         from_script: Script,
@@ -104,7 +72,7 @@ pub const Ctx = struct {
         from_script_data: *const ScriptData,
         to_script_data: *const ScriptData,
         trans_options: *const CustomOptions,
-        custom_rules: []const *const Rule,
+        custom_rules: []const Rule,
         opts: TransliterationFnOptions,
         cursor: InputTextCursor,
         result: ResultStringBuilder,
@@ -131,7 +99,7 @@ pub const Ctx = struct {
         const text_to_krama_map = if (use_typing_map) to_script_data.typing_text_to_krama_map else from_script_data.text_to_krama_map;
         var has_in_match_rules = false;
         for (custom_rules) |rule| {
-            if (switch (rule.*) {
+            if (switch (rule) {
                 .direct_replace => |r| r.use_replace != true,
                 .replace_prev_krama_keys => |r| r.use_replace != true and r.check_in != .output,
             }) has_in_match_rules = true;
@@ -168,7 +136,6 @@ pub const Ctx = struct {
         };
     }
 
-    // ---- the other steps, as methods ----
     const matcher = @import("matcher.zig");
     const tamil_ext = @import("tamil_ext.zig");
     const custom_rules_mod = @import("custom_rules.zig");
@@ -181,24 +148,15 @@ pub const Ctx = struct {
     pub const emitPieceAfterTaExtSuperscript = tamil_ext.emitPieceAfterTaExtSuperscript;
     pub const applyCustomTransRules = custom_rules_mod.applyCustomTransRules;
 
-    // ---- context.rs ----
-
-    /// The last context item is a vyanjana, or a vyanjana + nuqta
     pub inline fn prevEndsWithVyanjana(ctx: *const Ctx) bool {
-        return ctx.prev_context.isTypeAt(-1, .vyanjana) or
-            (ctx.brahmic_nuqta != null and
-                ctx.prev_context.isTypeAt(-2, .vyanjana) and
-                optEql(ctx.prev_context.textAt(-1), ctx.brahmic_nuqta));
+        return ctx.prev_context.endsWithVyanjana();
     }
 
-    /// The result ends with a Tamil-Extended superscript (a mAtrA, halant or Vedic svara written
-    /// next goes before it)
     pub inline fn resultEndsWithTaExtSuperscript(ctx: *const Ctx) bool {
         return ctx.is_to_tamil_ext and helpers.isTaExtSuperscriptTail(ctx.result.lastChar());
     }
 
-    /// Emits the (skipped) halant in other -> brahmic conversion
-    inline fn emitHalant(ctx: *Ctx) Error!void {
+    fn emitHalant(ctx: *Ctx) Error!void {
         const brahmic_halant = ctx.brahmic_halant orelse return;
         const to_halant = ctx.to_script_data.halant() orelse return;
         const should_reorder = ctx.resultEndsWithTaExtSuperscript();
@@ -209,28 +167,16 @@ pub const Ctx = struct {
         }
     }
 
-    /// vyanjana (+ nuqta) + mAtrA in the context: the syllable is complete, an `anya` after it
-    /// starts with an empty context
     inline fn clearContextAfterMatra(ctx: *Ctx) void {
-        const p = &ctx.prev_context;
-        if ((ctx.brahmic_nuqta != null and
-            p.isTypeAt(-3, .vyanjana) and
-            optEql(p.textAt(-2), ctx.brahmic_nuqta) and
-            p.isTypeAt(-1, .matra)) or
-            (p.isTypeAt(-2, .vyanjana) and p.isTypeAt(-1, .matra)))
-        {
-            p.clear();
-        }
+        ctx.prev_context.clearIfVyanjanaMatra();
     }
 
-    /// brahmic -> other: the inherent vowel of the vyanjana before the item, when the item is
-    /// not its mAtrA or halant
-    inline fn emitPendingSchwa(ctx: *Ctx, item_text: ?[]const u8, item_type: ?*const List) Error!void {
+    fn emitPendingSchwa(ctx: *Ctx, item_text: ?[]const u8, item_meta: ListMeta) Error!void {
         const schwa_character = switch (ctx.to_script_data.kind) {
             .other => |o| o.schwa_character,
             .brahmic => return,
         };
-        if (!(item_type != null and item_type.?.isMatra()) and
+        if (item_meta.kind != .matra and
             ctx.prevEndsWithVyanjana() and
             !optEql(item_text, ctx.brahmic_halant) and
             (ctx.brahmic_nuqta == null or !optEql(item_text, ctx.brahmic_nuqta)) and
@@ -241,32 +187,25 @@ pub const Ctx = struct {
         }
     }
 
-    /// other -> brahmic: a vowel after a vyanjana is written as its mAtrA, else the vyanjana
-    /// takes the halant.
-    ///
-    /// Returns `true` when the item (the mAtrA) was written to the result here
-    inline fn joinToPrevVyanjana(ctx: *Ctx, item_text: ?[]const u8, item_type: ?*const List) Error!bool {
+    fn joinToPrevVyanjana(ctx: *Ctx, item_text: ?[]const u8, item_meta: ListMeta) Error!bool {
         const to_script_data = ctx.to_script_data;
-        const prev_is_vyanjana = ctx.prev_context.isTypeAt(-1, .vyanjana);
-        if (prev_is_vyanjana and item_type != null and (item_type.?.isMatra() or item_type.?.isSvara())) {
-            const linked_matra: []const u8 = switch (item_type.?.*) {
-                .svara => |s| to_script_data.kramaTextOrEmpty(if (s.matra_krama_ref.len > 0) s.matra_krama_ref[0] else -1),
-                else => item_text orelse "",
-            };
+        const prev_is_vyanjana = ctx.prev_context.lastIsVyanjana();
+        if (prev_is_vyanjana and (item_meta.kind == .matra or item_meta.kind == .svara)) {
+            const linked_matra: []const u8 = if (item_meta.kind == .svara)
+                to_script_data.kramaTextOrEmpty(item_meta.matra_krama_idx)
+            else
+                item_text orelse "";
             const halant = to_script_data.halant() orelse return false;
             const should_reorder = ctx.resultEndsWithTaExtSuperscript();
             try ctx.result.emitPiecesWithReorder(&.{linked_matra}, halant, should_reorder);
             return true;
         }
-        if (
-        // default transliteration behavior (without schwa deletion)
-        (!ctx.include_inherent_vowel and
+        if ((!ctx.include_inherent_vowel and
             prev_is_vyanjana and
-            !(item_type != null and item_type.?.isMatra()) and
+            item_meta.kind != .matra and
             !optEql(item_text, ctx.brahmic_halant)) or
-            // if to include inherent vowel then check when to add that skipped halant
             (ctx.include_inherent_vowel and
-                item_type != null and item_type.?.isVyanjana() and
+                item_meta.kind == .vyanjana and
                 ctx.prevEndsWithVyanjana()))
         {
             try ctx.emitHalant();
@@ -274,57 +213,45 @@ pub const Ctx = struct {
         return false;
     }
 
-    /// The typing mode context clear, then the item is added to the context
-    inline fn updatePrevContext(ctx: *Ctx, item_text: ?[]const u8, item_type: ?*const List, next: Next, emits_ta_ext_superscript_tail: bool) void {
+    fn updatePrevContext(ctx: *Ctx, item_text: ?[]const u8, item_meta: ListMeta, has_next: bool, emits_ta_ext_superscript_tail: bool) void {
+        const is_nuqta = ctx.brahmic_nuqta != null and optEql(item_text, ctx.brahmic_nuqta);
         if (!ctx.typing_mode) {
-            ctx.prev_context.push(item_text, item_type);
+            ctx.prev_context.push(item_text, item_meta.kind, is_nuqta);
             return;
         }
-        // custom typing mode context clear logic
-        // only clear context if there are no next characters
-        if ((next == null or next.?.len == 0) and
-            // the case below is to enable typing of _, ' (Vedic svara chihnas too)
+        if (!has_next and
             !(ctx.is_to_tamil_ext and
                 (emits_ta_ext_superscript_tail or helpers.isTaExtSuperscriptTail(ctx.result.lastChar()))) and
-            // do not clear the context only if case where the current added element is a vyanjana
-            !(item_type != null and item_type.?.isVyanjana()))
+            item_meta.kind != .vyanjana)
         {
             ctx.prev_context.clear();
             return;
         }
-        ctx.prev_context.push(item_text, item_type);
+        ctx.prev_context.push(item_text, item_meta.kind, is_nuqta);
     }
 
-    /// Called before an item is written: writes what the context still owes (the inherent vowel,
-    /// the halant, or the item itself as a mAtrA), then adds the item to the context.
-    ///
-    /// Returns `true` when the current write already handled concatenation/reordering.
-    pub inline fn prevContextCleanup(ctx: *Ctx, item_text: ?[]const u8, item_type: ?*const List, next: Next) Error!bool {
-        return ctx.prevContextCleanupExt(item_text, item_type, next, false);
+    pub fn prevContextCleanup(ctx: *Ctx, item_text: ?[]const u8, item_meta: ListMeta, has_next: bool) Error!bool {
+        return ctx.prevContextCleanupExt(item_text, item_meta, has_next, false);
     }
 
-    /// `prevContextCleanup` with `emits_ta_ext_superscript_tail`: the text of the current item
-    /// (emitted after this call) ends with a Tamil-Extended superscript, eg `RR` -> `ரூ²`.
-    pub inline fn prevContextCleanupExt(ctx: *Ctx, item_text: ?[]const u8, item_type: ?*const List, next: Next, emits_ta_ext_superscript_tail: bool) Error!bool {
-        if (item_type != null and item_type.?.isAnya()) ctx.clearContextAfterMatra();
+    pub fn prevContextCleanupExt(ctx: *Ctx, item_text: ?[]const u8, item_meta: ListMeta, has_next: bool, emits_ta_ext_superscript_tail: bool) Error!bool {
+        if (item_meta.kind == .anya) ctx.clearContextAfterMatra();
         var result_str_concat_status = false;
         switch (ctx.mode) {
-            .brahmic_to_other => try ctx.emitPendingSchwa(item_text, item_type),
-            .other_to_brahmic => result_str_concat_status = try ctx.joinToPrevVyanjana(item_text, item_type),
+            .brahmic_to_other => try ctx.emitPendingSchwa(item_text, item_meta),
+            .other_to_brahmic => result_str_concat_status = try ctx.joinToPrevVyanjana(item_text, item_meta),
             .typing_to_other, .none => {},
         }
-        ctx.updatePrevContext(item_text, item_type, next, emits_ta_ext_superscript_tail);
+        ctx.updatePrevContext(item_text, item_meta, has_next, emits_ta_ext_superscript_tail);
         return result_str_concat_status;
     }
 
-    /// After the last character: the inherent vowel / halant still owed to a trailing vyanjana.
-    /// Nothing is added to the context.
     pub fn flushPrevContext(ctx: *Ctx) Error!void {
         if (ctx.mode == .none) return;
         ctx.clearContextAfterMatra();
         switch (ctx.mode) {
-            .brahmic_to_other => try ctx.emitPendingSchwa(null, null),
-            .other_to_brahmic => _ = try ctx.joinToPrevVyanjana(null, null),
+            .brahmic_to_other => try ctx.emitPendingSchwa(null, ListMeta.empty),
+            .other_to_brahmic => _ = try ctx.joinToPrevVyanjana(null, ListMeta.empty),
             .typing_to_other, .none => {},
         }
     }
@@ -334,11 +261,9 @@ inline fn optFirstCodepoint(s: ?[]const u8) ?u21 {
     return helpers.firstCodepoint(s orelse return null);
 }
 
-/// The text of a match as it is stored in the context: a match which is the halant (a halant
-/// variant matched as a whole, or the halant typed by its own key) is stored as the halant itself
 pub inline fn contextTextOfMatch(script_data: *const ScriptData, krama: []const i16, matched_text: []const u8, halant: ?[]const u8) []const u8 {
     if (halant) |h| {
-        if (krama.len == 1 and schema.eqlStr(script_data.kramaTextOrEmpty(krama[0]), h)) return h;
+        if (krama.len == 1 and script_data.kramaIsHalant(krama[0])) return h;
     }
     return matched_text;
 }

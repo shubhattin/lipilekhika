@@ -1,353 +1,495 @@
-//! Loads the embedded `lipi_data.json` (written by `zig build gen-data`) into `LipiData`.
+//! Zero-copy loader for the embedded `src/generated/lipi_data.bin` (written by
+//! `bun run make-script-data`, see `lipi_script_data/src/lipi_data_bin.ts` for the format).
 //!
-//! The data is parsed once, on first use, into memory that lives as long as the program (like
-//! the data of the Rust crate). The JSON tree is parsed into a temporary arena that is freed after
-//! the conversion; the data itself goes into a separate arena that is never freed.
+//! Records are cast directly from the 8-byte-aligned embedded bytes: nothing is decoded or
+//! copied, and zero heap allocations are made (`LipiData` lives in static storage). On first
+//! use every section, UTF-8 text, enum tag, index, char table, hash table and trie transition
+//! is validated once.
 
 const std = @import("std");
-const Allocator = std.mem.Allocator;
-const json = std.json;
+const builtin = @import("builtin");
 const schema = @import("schema.zig");
-const CharIndexTable = @import("char_table.zig").CharIndexTable;
 const scripts = @import("../scripts.zig");
 const CustomOptions = @import("../custom_options.zig").CustomOptions;
 
-const ScriptData = schema.ScriptData;
 const LipiData = schema.LipiData;
+const ScriptData = schema.ScriptData;
+const Pools = schema.Pools;
+const Ref = schema.Ref;
+const Table = schema.Table;
 
-const lipi_data_json = @embedFile("lipi_data.json");
+comptime {
+    if (builtin.cpu.arch.endian() != .little) {
+        @compileError("lipi_data.bin is little-endian: big-endian targets are not supported");
+    }
+}
+
+const raw_embed = @embedFile("../generated/lipi_data.bin");
+/// The embedded binary data, 8-byte aligned in `.rodata` for direct in-place section casts.
+const lipi_data_bytes: [raw_embed.len]u8 align(8) = raw_embed.*;
+
+const magic = "LIPIDATA";
+/// Must match `LIPI_DATA_VERSION` in `lipi_script_data/src/lipi_data_bin.ts`.
+pub const format_version: u32 = 2;
+const section_count: usize = 18;
+const header_size: usize = 16 + section_count * 8;
+
+const Sec = struct {
+    const strs = 0;
+    const i16s = 1;
+    const u16s = 2;
+    const refs = 3;
+    const krama_meta = 4;
+    const list_meta = 5;
+    const compact_maps = 6;
+    const map_text_off = 7;
+    const map_text_len = 8;
+    const map_krama = 9;
+    const ov_recs = 10;
+    const ov_chars = 11;
+    const ov_targets = 12;
+    const customs = 13;
+    const blocks = 14;
+    const scripts_sec = 15;
+    const options = 16;
+    const rules = 17;
+};
+
+// Catch a stale or foreign `lipi_data.bin` at compile time (full validation runs once on load).
+comptime {
+    std.debug.assert(lipi_data_bytes.len >= header_size);
+    for (magic, 0..) |m, i| std.debug.assert(lipi_data_bytes[i] == m);
+    const ver = std.mem.readInt(u32, lipi_data_bytes[8..12], .little);
+    if (ver != format_version) {
+        @compileError("lipi_data.bin has an incompatible format version: run `bun run make-script-data`");
+    }
+    const total = std.mem.readInt(u32, lipi_data_bytes[12..16], .little);
+    if (total != lipi_data_bytes.len) {
+        @compileError("lipi_data.bin has the wrong length: run `bun run make-script-data`");
+    }
+}
 
 const State = enum(u8) { uninit, initializing, done };
 var state: std.atomic.Value(State) = .init(.uninit);
 var lipi_data: LipiData = undefined;
 
-/// The data of all scripts, parsed on the first call (thread safe).
-pub fn get() *const LipiData {
+/// The data of all scripts, validated once on the first call (thread safe, zero heap allocations).
+pub inline fn get() *const LipiData {
     if (state.load(.acquire) == .done) return &lipi_data;
     return initSlow();
 }
 
-fn initSlow() *const LipiData {
+noinline fn initSlow() *const LipiData {
     @branchHint(.cold);
     if (state.cmpxchgStrong(.uninit, .initializing, .acquire, .acquire)) |current| {
-        // another thread is loading it
         if (current == .initializing) {
             while (state.load(.acquire) != .done) std.atomic.spinLoopHint();
         }
         return &lipi_data;
     }
-    // The data lives as long as the program: an arena that is never freed.
-    var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
-    load(arena.allocator(), &lipi_data) catch |err| {
-        std.debug.panic("loading the embedded lipi_data.json failed: {t}", .{err});
+    loadFromBytes(&lipi_data_bytes, &lipi_data) catch |err| {
+        std.debug.panic("loading embedded lipi_data.bin failed: {t}", .{err});
     };
     state.store(.done, .release);
     return &lipi_data;
 }
 
-pub const LoadError = Allocator.Error || json.ParseError(json.Scanner) || error{InvalidData};
+pub const LoadError = error{
+    InvalidMagic,
+    UnsupportedVersion,
+    WrongLength,
+    SectionOutOfBounds,
+    SectionUnaligned,
+    InvalidUtf8,
+    InvalidRecord,
+    OutOfSync,
+    MalformedData,
+};
 
-/// Parses `lipi_data.json` into `out`, allocating the data with `gpa` (free it all at once: use
-/// an arena).
-pub fn load(gpa: Allocator, out: *LipiData) LoadError!void {
-    var tmp_arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
-    defer tmp_arena.deinit();
-    const root = try json.parseFromSliceLeaky(json.Value, tmp_arena.allocator(), lipi_data_json, .{});
+fn readU32(b: []const u8, at: usize) u32 {
+    return std.mem.readInt(u32, b[at..][0..4], .little);
+}
 
-    const script_data = try field(root, "script_data", .array);
-    if (script_data.items.len != scripts.count) return error.InvalidData;
-    for (script_data.items, &out.script_data, 0..) |v, *data, i| {
-        data.* = try parseScriptData(gpa, v);
-        // the data is in `Script` order
-        if (!std.mem.eql(u8, data.script_name, scripts.script_names[i])) return error.InvalidData;
-        if (data.script_id != scripts.script_ids[i]) return error.InvalidData;
-        try initLookups(gpa, data);
+fn sectionBytes(b: []const u8, index: usize, elem_size: usize) LoadError![]const u8 {
+    const off: usize = readU32(b, 16 + index * 8);
+    const count: usize = readU32(b, 20 + index * 8);
+    const byte_len = std.math.mul(usize, count, elem_size) catch return error.SectionOutOfBounds;
+    const end = std.math.add(usize, off, byte_len) catch return error.SectionOutOfBounds;
+    if (end > b.len) return error.SectionOutOfBounds;
+    return b[off..end];
+}
+
+fn castSection(comptime T: type, b: []const u8, index: usize) LoadError![]const T {
+    const bytes = try sectionBytes(b, index, @sizeOf(T));
+    const addr = @intFromPtr(bytes.ptr);
+    if (addr % @alignOf(T) != 0) return error.SectionUnaligned;
+    const ptr: [*]const T = @ptrCast(@alignCast(bytes.ptr));
+    return ptr[0 .. bytes.len / @sizeOf(T)];
+}
+
+fn tableRange(t: Table, max_len: usize) LoadError!struct { off: usize, end: usize } {
+    const off: usize = t.off;
+    const end = std.math.add(usize, off, t.len) catch return error.SectionOutOfBounds;
+    if (end > max_len) return error.SectionOutOfBounds;
+    return .{ .off = off, .end = end };
+}
+
+fn checkRefRange(r: Ref, max_len: usize) LoadError!void {
+    const range = r.get() orelse return;
+    const end = std.math.add(usize, range.off, range.len) catch return error.MalformedData;
+    if (end > max_len) return error.MalformedData;
+}
+
+fn isUtf8Boundary(s: []const u8, i: usize) bool {
+    return i == s.len or (i < s.len and (s[i] & 0xC0) != 0x80);
+}
+
+fn checkStrRange(strs: []const u8, off: usize, len: usize) LoadError!void {
+    const end = std.math.add(usize, off, len) catch return error.MalformedData;
+    if (end > strs.len) return error.MalformedData;
+    if (!isUtf8Boundary(strs, off) or !isUtf8Boundary(strs, end)) return error.MalformedData;
+}
+
+fn checkStrRef(strs: []const u8, r: Ref) LoadError!void {
+    const range = r.get() orelse return;
+    try checkStrRange(strs, range.off, range.len);
+}
+
+fn checkSlots128(u16s: []const u16, off: u32, comptime ok: anytype, ctx: anytype) LoadError!void {
+    const start: usize = off;
+    const end = std.math.add(usize, start, schema.block_size) catch return error.MalformedData;
+    if (end > u16s.len) return error.MalformedData;
+    for (u16s[start..end]) |v| {
+        if (v != schema.empty_u16 and !ok(ctx, v)) return error.MalformedData;
     }
+}
 
-    const custom_options = try field(root, "custom_options", .object);
-    if (custom_options.count() != CustomOptions.keys.len) return error.InvalidData;
-    for (custom_options.keys(), custom_options.values(), &out.custom_options, CustomOptions.keys) |key, v, *info, expected_key| {
-        // in `CustomOptions.Key` order
-        if (!std.mem.eql(u8, key, expected_key)) return error.InvalidData;
-        info.* = try parseCustomOption(gpa, v);
+fn checkCharTable(pools: *const Pools, t: schema.CharTableRec, comptime ok: anytype, ctx: anytype) LoadError!void {
+    // `getRawBrahmic` assumes ASCII (block 0) never matches `primary_block_id`.
+    if (t.primary_block_id == 0) return error.MalformedData;
+    try checkSlots128(pools.u16s, t.ascii, ok, ctx);
+    try checkSlots128(pools.u16s, t.primary_block, ok, ctx);
+    try checkRefRange(t.extra_blocks, pools.blocks.len);
+    for (pools.blockSlice(t.extra_blocks)) |b| {
+        try checkSlots128(pools.u16s, b.values, ok, ctx);
     }
 }
 
-// ---- JSON helpers ----
-
-fn field(v: json.Value, name: []const u8, comptime tag: std.meta.Tag(json.Value)) !@FieldType(json.Value, @tagName(tag)) {
-    if (v != .object) return error.InvalidData;
-    const f = v.object.get(name) orelse return error.InvalidData;
-    return as(f, tag);
+fn checkBelow(limit: usize, v: u16) bool {
+    return v < limit;
 }
 
-fn optField(v: json.Value, name: []const u8, comptime tag: std.meta.Tag(json.Value)) !?@FieldType(json.Value, @tagName(tag)) {
-    if (v != .object) return error.InvalidData;
-    const f = v.object.get(name) orelse return null;
-    if (f == .null) return null;
-    return try as(f, tag);
+const CombinedLimits = struct { maps: usize, kramas: usize };
+
+fn checkCombined(lim: CombinedLimits, v: u16) bool {
+    if (v == schema.skip_char_tag) return true;
+    if ((v & schema.direct_krama_flag) != 0) {
+        return (v & ~schema.direct_krama_flag) < lim.kramas;
+    }
+    return v < lim.maps;
 }
 
-fn as(v: json.Value, comptime tag: std.meta.Tag(json.Value)) !@FieldType(json.Value, @tagName(tag)) {
-    if (v != tag) return error.InvalidData;
-    return @field(v, @tagName(tag));
+fn checkHashTable(u16s: []const u16, t: Table, records: usize) LoadError![]const u16 {
+    const r = try tableRange(t, u16s.len);
+    const slots = u16s[r.off..r.end];
+    if (slots.len == 0) return slots;
+    if (!std.math.isPowerOfTwo(slots.len)) return error.MalformedData;
+    var has_empty = false;
+    for (slots) |v| {
+        if (v == 0) has_empty = true;
+        if (v > records) return error.MalformedData;
+    }
+    if (!has_empty) return error.MalformedData;
+    return slots;
 }
 
-/// Fails on a key that is not in `allowed` (like `deny_unknown_fields` of the Rust crate).
-fn checkKeys(v: json.Value, allowed: []const []const u8) !void {
-    for (v.object.keys()) |k| {
-        for (allowed) |a| {
-            if (std.mem.eql(u8, k, a)) break;
-        } else return error.InvalidData;
+fn checkTransitions(maps: []const schema.CompactMapEntry, overflow: schema.Overflow) LoadError!void {
+    const pools = overflow.pools;
+    for (maps) |e| {
+        if (e.t0_char != schema.CompactMapEntry.no_char and e.t0_target >= maps.len) return error.MalformedData;
+        if (e.t1_char != schema.CompactMapEntry.no_char and e.t1_target >= maps.len) return error.MalformedData;
+        if (e.overflow_idx == schema.empty_u16) continue;
+        if (e.overflow_idx >= overflow.recs.len) return error.MalformedData;
+        const r = overflow.recs[e.overflow_idx];
+        if ((r.d & schema.overflow_table_flag) == 0) {
+            const off: usize = r.a;
+            const end = std.math.add(usize, off, r.b) catch return error.MalformedData;
+            if (end > pools.ov_targets.len) return error.MalformedData;
+            for (pools.ov_targets[off..end]) |t| {
+                if (t >= maps.len) return error.MalformedData;
+            }
+        } else {
+            try checkCharTable(pools, r.charTableRec(), checkBelow, maps.len);
+        }
     }
 }
 
-fn str(gpa: Allocator, v: json.Value) ![]const u8 {
-    return gpa.dupe(u8, try as(v, .string));
-}
-
-fn optI16(v: json.Value) !?i16 {
-    if (v == .null) return null;
-    return std.math.cast(i16, try as(v, .integer)) orelse error.InvalidData;
-}
-
-fn i16Array(gpa: Allocator, arr: json.Array) ![]const i16 {
-    const out = try gpa.alloc(i16, arr.items.len);
-    for (arr.items, out) |item, *o| o.* = (try optI16(item)) orelse return error.InvalidData;
-    return out;
-}
-
-fn strArray(gpa: Allocator, arr: json.Array) ![]const []const u8 {
-    const out = try gpa.alloc([]const u8, arr.items.len);
-    for (arr.items, out) |item, *o| o.* = try str(gpa, item);
-    return out;
-}
-
-// ---- script data ----
-
-fn parseScriptData(gpa: Allocator, v: json.Value) !ScriptData {
-    const script_type = try field(v, "script_type", .string);
-    const common = [_][]const u8{
-        "script_type",             "script_name",       "script_id",
-        "krama_text_arr",          "text_to_krama_map", "typing_text_to_krama_map",
-        "custom_script_chars_arr", "list",
+fn scriptTypeOf(v: u32) ?schema.CustomOptionScriptType {
+    return switch (v) {
+        1 => .brahmic,
+        2 => .other,
+        3 => .all,
+        else => null,
     };
-    const kind: ScriptData.Kind = if (std.mem.eql(u8, script_type, "brahmic")) blk: {
-        try checkKeys(v, &(common ++ [_][]const u8{ "schwa_property", "halant", "nuqta" }));
-        break :blk .{ .brahmic = .{
-            .schwa_property = try field(v, "schwa_property", .bool),
-            .halant = try gpa.dupe(u8, try field(v, "halant", .string)),
-            .nuqta = if (try optField(v, "nuqta", .string)) |n| try gpa.dupe(u8, n) else null,
-        } };
-    } else if (std.mem.eql(u8, script_type, "other")) blk: {
-        try checkKeys(v, &(common ++ [_][]const u8{"schwa_character"}));
-        break :blk .{ .other = .{
-            .schwa_character = try gpa.dupe(u8, try field(v, "schwa_character", .string)),
-        } };
-    } else return error.InvalidData;
+}
 
-    const krama_json = try field(v, "krama_text_arr", .array);
-    const krama_text_arr = try gpa.alloc(schema.KramaTextEntry, krama_json.items.len);
-    for (krama_json.items, krama_text_arr) |item, *o| {
-        const pair = try as(item, .array);
-        if (pair.items.len != 2) return error.InvalidData;
-        o.* = .{ .text = try str(gpa, pair.items[0]), .list_ref = try optI16(pair.items[1]) };
+/// Validates a `lipi_data.bin` buffer `b` and populates `out` with zero-copy views into `b`.
+/// `out` must stay pinned at its address while used (views store `&out.pools`).
+pub fn loadFromBytes(b: []align(8) const u8, out: *LipiData) LoadError!void {
+    if (b.len < header_size) return error.WrongLength;
+    if (!std.mem.eql(u8, b[0..8], magic)) return error.InvalidMagic;
+    if (readU32(b, 8) != format_version) return error.UnsupportedVersion;
+    if (readU32(b, 12) != b.len) return error.WrongLength;
+
+    const strs = try sectionBytes(b, Sec.strs, 1);
+    if (!std.unicode.utf8ValidateSlice(strs)) return error.InvalidUtf8;
+    if (strs.len < 8 or !std.mem.eql(u8, strs[strs.len - 8 ..], "\x00\x00\x00\x00\x00\x00\x00\x00")) {
+        return error.MalformedData;
     }
 
-    const custom_json = try field(v, "custom_script_chars_arr", .array);
-    const custom_script_chars_arr = try gpa.alloc(schema.CustomScriptChar, custom_json.items.len);
-    for (custom_json.items, custom_script_chars_arr) |item, *o| {
-        const t = try as(item, .array);
-        if (t.items.len != 3) return error.InvalidData;
-        o.* = .{
-            .text = try str(gpa, t.items[0]),
-            .list_ref = try optI16(t.items[1]),
-            .back_ref = try optI16(t.items[2]),
-        };
+    const pools = &out.pools;
+    pools.* = .{
+        .strs = strs,
+        .i16s = try castSection(i16, b, Sec.i16s),
+        .u16s = try castSection(u16, b, Sec.u16s),
+        .refs = try castSection(Ref, b, Sec.refs),
+        .blocks = try castSection(schema.BlockRec, b, Sec.blocks),
+        .ov_chars = try castSection(u32, b, Sec.ov_chars),
+        .ov_targets = try castSection(u16, b, Sec.ov_targets),
+        .rules = try castSection(schema.RuleRec, b, Sec.rules),
+    };
+
+    if (pools.ov_chars.len != pools.ov_targets.len) return error.MalformedData;
+    for (pools.ov_chars) |c| {
+        if (c > 0x10FFFF or (c >= 0xD800 and c <= 0xDFFF)) return error.MalformedData;
     }
 
-    const list_json = try field(v, "list", .array);
-    const list = try gpa.alloc(schema.List, list_json.items.len);
-    for (list_json.items, list) |item, *o| {
-        const t = try field(item, "type", .string);
-        const krama_ref = try i16Array(gpa, try field(item, "krama_ref", .array));
-        o.* = if (std.mem.eql(u8, t, "anya"))
-            .{ .anya = krama_ref }
-        else if (std.mem.eql(u8, t, "vyanjana"))
-            .{ .vyanjana = krama_ref }
-        else if (std.mem.eql(u8, t, "mAtrA"))
-            .{ .matra = krama_ref }
-        else if (std.mem.eql(u8, t, "svara"))
-            .{ .svara = .{
-                .krama_ref = krama_ref,
-                .matra_krama_ref = try i16Array(gpa, try field(item, "mAtrA_krama_ref", .array)),
+    // Validate enum bytes before casting sections holding enums.
+    {
+        const km_bytes = try sectionBytes(b, Sec.krama_meta, @sizeOf(schema.KramaMeta));
+        var i: usize = 0;
+        while (i < km_bytes.len) : (i += @sizeOf(schema.KramaMeta)) {
+            if (km_bytes[i + 3] > 4) return error.InvalidRecord;
+        }
+        const lm_bytes = try sectionBytes(b, Sec.list_meta, @sizeOf(schema.ListMeta));
+        i = 0;
+        while (i < lm_bytes.len) : (i += @sizeOf(schema.ListMeta)) {
+            if (lm_bytes[i] > 4) return error.InvalidRecord;
+        }
+        const cm_bytes = try sectionBytes(b, Sec.compact_maps, @sizeOf(schema.CompactMapEntry));
+        i = 0;
+        while (i < cm_bytes.len) : (i += @sizeOf(schema.CompactMapEntry)) {
+            if (cm_bytes[i + 22] > 2) return error.InvalidRecord;
+        }
+    }
+
+    const krama_meta = try castSection(schema.KramaMeta, b, Sec.krama_meta);
+    const list_meta = try castSection(schema.ListMeta, b, Sec.list_meta);
+    const compact_maps = try castSection(schema.CompactMapEntry, b, Sec.compact_maps);
+    const map_text_off = try castSection(u16, b, Sec.map_text_off);
+    const map_text_len = try sectionBytes(b, Sec.map_text_len, 1);
+    const map_krama = try castSection(u16, b, Sec.map_krama);
+    const ov_recs = try castSection(schema.OverflowRec, b, Sec.ov_recs);
+    const customs = try castSection(schema.CustomRec, b, Sec.customs);
+    const script_recs = try castSection(schema.ScriptRec, b, Sec.scripts_sec);
+    const option_recs = try castSection(schema.OptionRec, b, Sec.options);
+
+    if (script_recs.len != scripts.count) return error.OutOfSync;
+    if (map_text_off.len != map_text_len.len or map_text_off.len != map_krama.len or map_text_off.len != compact_maps.len) {
+        return error.MalformedData;
+    }
+
+    // Check every krama text is in bounds, on UTF-8 boundaries, and has >= 8 bytes readable
+    // (the fast 8-byte unaligned load relies on `text_offset + 8 <= strs.len`).
+    for (krama_meta) |m| {
+        const off: usize = m.text_offset;
+        try checkStrRange(strs, off, m.text_len);
+        if (off + 8 > strs.len) return error.MalformedData;
+    }
+    for (map_text_off, map_text_len) |off, len| {
+        try checkStrRange(strs, off, len);
+    }
+    for (map_krama) |v| {
+        if (v == schema.map_krama_none) continue;
+        if ((v & schema.map_krama_ref) == 0) {
+            if (v >= schema.single_krama_table.len) return error.MalformedData;
+        } else {
+            const idx: usize = v & ~schema.map_krama_ref;
+            if (idx >= pools.refs.len) return error.MalformedData;
+            const r = pools.refs[idx];
+            if (r.get() == null) return error.MalformedData;
+            try checkRefRange(r, pools.i16s.len);
+        }
+    }
+    for (customs) |c| {
+        try checkStrRef(strs, c.text);
+    }
+
+    var normal_kramas: usize = 0;
+    for (script_recs) |s| {
+        try checkStrRef(strs, s.name);
+        if (std.mem.eql(u8, pools.str(s.name), "Normal")) {
+            normal_kramas = s.kramas.len;
+            break;
+        }
+    }
+
+    for (script_recs, &out.script_data, 0..) |s, *dst, i| {
+        try checkStrRef(strs, s.name);
+        const script_name = pools.str(s.name);
+        if (!std.mem.eql(u8, script_name, scripts.script_names[i]) or s.id != scripts.script_ids[i]) {
+            return error.OutOfSync;
+        }
+        try checkStrRef(strs, s.halant);
+        try checkStrRef(strs, s.nuqta);
+        try checkStrRef(strs, s.schwa_character);
+
+        const kr = try tableRange(s.kramas, krama_meta.len);
+        const mr = try tableRange(s.maps, compact_maps.len);
+        const tr = try tableRange(s.typing_maps, compact_maps.len);
+        const ovr = try tableRange(s.ov_recs, ov_recs.len);
+        const cr = try tableRange(s.customs, customs.len);
+        const lr = try tableRange(s.lists, list_meta.len);
+
+        const overflow: schema.Overflow = .{ .recs = ov_recs[ovr.off..ovr.end], .pools = pools };
+        const script_maps = compact_maps[mr.off..mr.end];
+        const script_typing_maps = compact_maps[tr.off..tr.end];
+        const script_kramas = krama_meta[kr.off..kr.end];
+
+        try checkTransitions(script_maps, overflow);
+        try checkTransitions(script_typing_maps, overflow);
+
+        const krama_hash = try checkHashTable(pools.u16s, s.krama_hash, script_kramas.len);
+        const map_hash = try checkHashTable(pools.u16s, s.map_hash, script_maps.len);
+        const typing_hash = try checkHashTable(pools.u16s, s.typing_hash, script_typing_maps.len);
+        const custom_hash = try checkHashTable(pools.u16s, s.custom_hash, cr.end - cr.off);
+
+        try checkCharTable(pools, s.krama_chars, checkBelow, script_kramas.len);
+        try checkCharTable(pools, s.map_chars, checkBelow, script_maps.len);
+        try checkCharTable(pools, s.typing_chars, checkBelow, script_typing_maps.len);
+        try checkCharTable(pools, s.combined_chars, checkCombined, CombinedLimits{ .maps = script_maps.len, .kramas = script_kramas.len });
+        try checkCharTable(pools, s.typing_combined_chars, checkCombined, CombinedLimits{ .maps = script_typing_maps.len, .kramas = normal_kramas });
+
+        const kind: ScriptData.Kind = if (s.kind == 1)
+            .{ .brahmic = .{
+                .schwa_property = s.schwa_property != 0,
+                .halant = pools.str(s.halant),
+                .nuqta = pools.optStr(s.nuqta),
+            } }
+        else if (s.kind == 2)
+            .{ .other = .{
+                .schwa_character = pools.str(s.schwa_character),
             } }
         else
-            return error.InvalidData;
-    }
+            return error.InvalidRecord;
 
-    return .{
-        .script_name = try gpa.dupe(u8, try field(v, "script_name", .string)),
-        .script_id = std.math.cast(u8, try field(v, "script_id", .integer)) orelse return error.InvalidData,
-        .krama_text_arr = krama_text_arr,
-        .text_to_krama_map = try parseTextToKramaMap(gpa, try field(v, "text_to_krama_map", .array)),
-        .typing_text_to_krama_map = try parseTextToKramaMap(gpa, try field(v, "typing_text_to_krama_map", .array)),
-        .custom_script_chars_arr = custom_script_chars_arr,
-        .list = list,
-        .kind = kind,
-    };
-}
-
-fn parseTextToKramaMap(gpa: Allocator, arr: json.Array) ![]const schema.TextToKramaEntry {
-    const out = try gpa.alloc(schema.TextToKramaEntry, arr.items.len);
-    for (arr.items, out) |item, *o| {
-        const pair = try as(item, .array);
-        if (pair.items.len != 2) return error.InvalidData;
-        const m = pair.items[1];
-        if (m != .object) return error.InvalidData;
-        try checkKeys(m, &.{ "next", "krama", "fallback_list_ref", "custom_back_ref" });
-        o.* = .{
-            .text = try str(gpa, pair.items[0]),
-            .map = .{
-                .next = if (try optField(m, "next", .array)) |n| try strArray(gpa, n) else null,
-                .krama = if (try optField(m, "krama", .array)) |k| try i16Array(gpa, k) else null,
-                .fallback_list_ref = if (m.object.get("fallback_list_ref")) |f| try optI16(f) else null,
-                .custom_back_ref = if (m.object.get("custom_back_ref")) |f| try optI16(f) else null,
+        dst.* = .{
+            .script_name = script_name,
+            .script_id = scripts.script_ids[i],
+            .kind = kind,
+            .text_to_krama_map = .{
+                .compact = script_maps,
+                .text_off = map_text_off[mr.off..mr.end],
+                .text_len = map_text_len[mr.off..mr.end],
+                .krama_col = map_krama[mr.off..mr.end],
+                .overflow = overflow,
+                .pools = pools,
             },
+            .typing_text_to_krama_map = .{
+                .compact = script_typing_maps,
+                .text_off = map_text_off[tr.off..tr.end],
+                .text_len = map_text_len[tr.off..tr.end],
+                .krama_col = map_krama[tr.off..tr.end],
+                .overflow = overflow,
+                .pools = pools,
+            },
+            .custom_script_chars_arr = .{
+                .recs = customs[cr.off..cr.end],
+                .pools = pools,
+            },
+            .krama_text_char_lookup = pools.charTable(s.krama_chars),
+            .text_to_krama_char_lookup = pools.charTable(s.map_chars),
+            .typing_text_to_krama_char_lookup = pools.charTable(s.typing_chars),
+            .combined_char_lookup = pools.charTable(s.combined_chars),
+            .typing_combined_char_lookup = pools.charTable(s.typing_combined_chars),
+            .krama_hash = krama_hash,
+            .map_hash = map_hash,
+            .typing_hash = typing_hash,
+            .custom_hash = custom_hash,
+            .compact_map = script_maps,
+            .compact_typing_map = script_typing_maps,
+            .overflow_transitions = overflow,
+            .dead_consonant_sign_index = if (s.dead_consonant_sign >= 0) blk: {
+                const idx: usize = @intCast(s.dead_consonant_sign);
+                if (idx >= script_maps.len) return error.MalformedData;
+                break :blk idx;
+            } else null,
+            .krama_text_blob = strs,
+            .krama_meta = script_kramas,
+            .list_meta = list_meta[lr.off..lr.end],
         };
     }
-    return out;
-}
 
-/// The codepoint of a text of exactly one codepoint.
-pub fn singleChar(text: []const u8) ?u21 {
-    if (text.len == 0) return null;
-    const len = std.unicode.utf8ByteSequenceLength(text[0]) catch return null;
-    if (len != text.len) return null;
-    return std.unicode.utf8Decode(text) catch null;
-}
+    if (option_recs.len != CustomOptions.keys.len) return error.OutOfSync;
+    for (option_recs, &out.custom_options, CustomOptions.keys) |o, *dst, expected_key| {
+        try checkStrRef(strs, o.key);
+        const k = pools.str(o.key);
+        if (!std.mem.eql(u8, k, expected_key)) return error.OutOfSync;
 
-fn stringIndexMap(gpa: Allocator, texts: anytype) !schema.StringIndexMap {
-    var map: schema.StringIndexMap = .empty;
-    try map.ensureTotalCapacity(gpa, @intCast(texts.len));
-    for (texts, 0..) |t, i| {
-        // keep the first index of a text
-        const gop = map.getOrPutAssumeCapacity(t.text);
-        if (!gop.found_existing) gop.value_ptr.* = @intCast(i);
-    }
-    return map;
-}
-
-fn charTable(gpa: Allocator, texts: anytype) !CharIndexTable {
-    var entries: std.ArrayList(CharIndexTable.Entry) = .empty;
-    defer entries.deinit(gpa);
-    for (texts, 0..) |t, i| {
-        if (singleChar(t.text)) |ch| try entries.append(gpa, .{ .ch = ch, .index = i });
-    }
-    return .init(gpa, entries.items);
-}
-
-/// Port of `ScriptData::init_lookups` of the Rust crate.
-fn initLookups(gpa: Allocator, data: *ScriptData) !void {
-    // `next_chars` of every map entry
-    for ([_][]const schema.TextToKramaEntry{ data.text_to_krama_map, data.typing_text_to_krama_map }) |entries| {
-        for (@constCast(entries)) |*e| {
-            const next = e.map.next orelse continue;
-            var chars: std.ArrayList(u21) = .empty;
-            for (next) |n| {
-                if (singleChar(n)) |c| try chars.append(gpa, c);
+        try checkRefRange(o.from_script_name, pools.refs.len);
+        if (pools.refSlice(o.from_script_name)) |rs| {
+            for (rs) |r| try checkStrRef(strs, r);
+        }
+        try checkRefRange(o.to_script_name, pools.refs.len);
+        if (pools.refSlice(o.to_script_name)) |rs| {
+            for (rs) |r| try checkStrRef(strs, r);
+        }
+        try checkRefRange(o.rules, pools.rules.len);
+        const opt_rules: []const schema.RuleRec = if (o.rules.get()) |rr| pools.rules[rr.off..][0..rr.len] else &.{};
+        for (opt_rules) |*r| {
+            try checkRefRange(r.prev, pools.i16s.len);
+            try checkRefRange(r.following, pools.i16s.len);
+            try checkRefRange(r.replace_with, pools.i16s.len);
+            try checkRefRange(r.to_replace, pools.refs.len);
+            if (pools.refSlice(r.to_replace)) |groups| {
+                for (groups) |g| try checkRefRange(g, pools.i16s.len);
             }
-            e.map.next_chars = try chars.toOwnedSlice(gpa);
+            try checkStrRef(strs, r.replace_text);
         }
-    }
 
-    data.krama_text_lookup = try stringIndexMap(gpa, data.krama_text_arr);
-    data.krama_text_char_lookup = try charTable(gpa, data.krama_text_arr);
-    data.text_to_krama_lookup = try stringIndexMap(gpa, data.text_to_krama_map);
-    data.text_to_krama_char_lookup = try charTable(gpa, data.text_to_krama_map);
-    data.typing_text_to_krama_lookup = try stringIndexMap(gpa, data.typing_text_to_krama_map);
-    data.typing_text_to_krama_char_lookup = try charTable(gpa, data.typing_text_to_krama_map);
-    data.custom_script_chars_lookup = try stringIndexMap(gpa, data.custom_script_chars_arr);
-
-    // a sign written as a consonant + halant (the Tamil anusvAra ம்)
-    data.dead_consonant_sign_index = null;
-    const halant = data.halant() orelse return;
-    for (data.text_to_krama_map, 0..) |e, i| {
-        const krama = e.map.krama orelse continue;
-        if (krama.len != 1) continue;
-        if (data.listItemOfKrama(krama[0])) |k| {
-            if (k.isVyanjana()) continue;
-        }
-        if (!std.mem.endsWith(u8, e.text, halant)) continue;
-        const consonant = e.text[0 .. e.text.len - halant.len];
-        if (singleChar(consonant) == null) continue;
-        // the first krama entry with that text
-        const ki = for (data.krama_text_arr, 0..) |k, j| {
-            if (std.mem.eql(u8, k.text, consonant)) break j;
-        } else continue;
-        const item = data.listItemOfKramaIndex(ki) orelse continue;
-        if (item.isVyanjana()) {
-            data.dead_consonant_sign_index = i;
-            return;
-        }
+        dst.* = .{
+            .key = k,
+            .from_script_name = if (pools.refSlice(o.from_script_name)) |rs| .{ .refs = rs, .pools = pools } else null,
+            .from_script_type = scriptTypeOf(o.from_script_type),
+            .to_script_name = if (pools.refSlice(o.to_script_name)) |rs| .{ .refs = rs, .pools = pools } else null,
+            .to_script_type = scriptTypeOf(o.to_script_type),
+            .rules = opt_rules,
+            .pools = pools,
+        };
     }
 }
 
-fn parseCustomOption(gpa: Allocator, v: json.Value) !schema.CustomOptionInfo {
-    try checkKeys(v, &.{ "from_script_name", "from_script_type", "to_script_name", "to_script_type", "check_in", "rules" });
-    const rules_json = try field(v, "rules", .array);
-    const rules = try gpa.alloc(schema.Rule, rules_json.items.len);
-    for (rules_json.items, rules) |r, *o| o.* = try parseRule(gpa, r);
-    return .{
-        .from_script_name = if (try optField(v, "from_script_name", .array)) |a| try strArray(gpa, a) else null,
-        .from_script_type = try optEnum(schema.CustomOptionScriptType, v, "from_script_type"),
-        .to_script_name = if (try optField(v, "to_script_name", .array)) |a| try strArray(gpa, a) else null,
-        .to_script_type = try optEnum(schema.CustomOptionScriptType, v, "to_script_type"),
-        .check_in = (try optEnum(schema.CheckIn, v, "check_in")) orelse return error.InvalidData,
-        .rules = rules,
-    };
-}
-
-fn optEnum(comptime E: type, v: json.Value, name: []const u8) !?E {
-    const s = (try optField(v, name, .string)) orelse return null;
-    return std.meta.stringToEnum(E, s) orelse error.InvalidData;
-}
-
-fn optBool(v: json.Value, name: []const u8) !?bool {
-    return optField(v, name, .bool);
-}
-
-fn parseRule(gpa: Allocator, v: json.Value) !schema.Rule {
-    const t = try field(v, "type", .string);
-    if (std.mem.eql(u8, t, "replace_prev_krama_keys")) {
-        try checkKeys(v, &.{ "type", "use_replace", "prev", "following", "replace_with", "check_in" });
-        return .{ .replace_prev_krama_keys = .{
-            .use_replace = try optBool(v, "use_replace"),
-            .prev = try i16Array(gpa, try field(v, "prev", .array)),
-            .following = try i16Array(gpa, try field(v, "following", .array)),
-            .replace_with = try i16Array(gpa, try field(v, "replace_with", .array)),
-            .check_in = try optEnum(schema.CheckIn, v, "check_in"),
-        } };
-    }
-    if (std.mem.eql(u8, t, "direct_replace")) {
-        try checkKeys(v, &.{ "type", "use_replace", "to_replace", "replace_with", "replace_text", "check_in" });
-        const groups_json = try field(v, "to_replace", .array);
-        const groups = try gpa.alloc([]const i16, groups_json.items.len);
-        for (groups_json.items, groups) |g, *o| o.* = try i16Array(gpa, try as(g, .array));
-        return .{ .direct_replace = .{
-            .use_replace = try optBool(v, "use_replace"),
-            .to_replace = groups,
-            .replace_with = try i16Array(gpa, try field(v, "replace_with", .array)),
-            .replace_text = if (try optField(v, "replace_text", .string)) |s| try gpa.dupe(u8, s) else null,
-            .check_in = try optEnum(schema.CheckIn, v, "check_in"),
-        } };
-    }
-    return error.InvalidData;
-}
+// ---- tests ----
 
 const testing = std.testing;
 
-test "all scripts have data" {
+test "hashText matches lipi_data_bin.ts" {
+    const cases = [_]struct { []const u8, u32 }{
+        .{ "", 0x5db4_a501 },
+        .{ "a", 0xa6ee_99dd },
+        .{ "kSh", 0x562b_8cf1 },
+        .{ "क", 0x2d20_12ca },
+        .{ "क्ष", 0xfce5_db01 },
+        .{ "abcdefgh", 0xac45_4285 },
+        .{ "𑀓", 0x9ed3_c981 },
+        .{ "all_to_normal:replace_avagraha_with_a", 0x0c02_90a1 },
+    };
+    for (cases) |c| {
+        try testing.expectEqual(c[1], schema.hashText(c[0]));
+    }
+}
+
+test "all scripts load in place with zero heap allocations" {
     const data = get();
     for (scripts.script_names, 0..) |n, i| {
         const script: scripts.Script = @fromBackingInt(@intCast(i));
@@ -355,22 +497,163 @@ test "all scripts have data" {
         try testing.expectEqualStrings(n, d.script_name);
         try testing.expectEqual(script.id(), d.script_id);
     }
-    // the same data from a second call
     try testing.expectEqual(data, get());
 }
 
-test "load frees nothing it should keep, and leaks nothing on failure" {
-    // every allocation of `load` is freed with the arena: no leak with the testing allocator
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    var out: LipiData = undefined;
-    try load(arena.allocator(), &out);
-    try testing.expectEqualStrings("Devanagari", out.script_data[0].script_name);
+test "lookups agree with linear scan (first index wins) across every script" {
+    const data = get();
+    for (0..scripts.count) |si| {
+        const d = &data.script_data[si];
+        for (0..d.krama_meta.len) |i| {
+            const t = d.kramaTextOfIndex(i);
+            const first = for (0..d.krama_meta.len) |j| {
+                if (std.mem.eql(u8, d.kramaTextOfIndex(j), t)) break j;
+            } else unreachable;
+            try testing.expectEqual(@as(?usize, first), d.kramaIndexOfText(t));
+        }
+        for ([_]bool{ false, true }) |typing_flag| {
+            const map = if (typing_flag) d.typing_text_to_krama_map else d.text_to_krama_map;
+            for (0..map.len()) |i| {
+                const t = map.text(i);
+                const first = for (0..map.len()) |j| {
+                    if (std.mem.eql(u8, map.text(j), t)) break j;
+                } else unreachable;
+                try testing.expectEqual(@as(?usize, first), d.textToKramaMapIndex(t, typing_flag));
+            }
+        }
+        const customs = d.custom_script_chars_arr;
+        for (0..customs.len()) |i| {
+            const t = customs.text(i);
+            const first = for (0..customs.len()) |j| {
+                if (std.mem.eql(u8, customs.text(j), t)) break j;
+            } else unreachable;
+            try testing.expectEqual(@as(?usize, first), d.customScriptCharIndexOfText(t));
+        }
+        try testing.expectEqual(@as(?usize, null), d.kramaIndexOfText("\u{10FFFF}xyz"));
+    }
 }
 
 test "the Tamil anusvAra is the dead consonant sign" {
     const tamil = get().get(.tamil);
     const i = tamil.dead_consonant_sign_index.?;
-    try testing.expectEqualStrings("ம்", tamil.text_to_krama_map[i].text);
-    try testing.expectEqual(null, get().get(.devanagari).dead_consonant_sign_index);
+    try testing.expectEqualStrings("ம்", tamil.text_to_krama_map.text(i));
+    try testing.expectEqual(@as(?usize, null), get().get(.devanagari).dead_consonant_sign_index);
+}
+
+fn damagedCopy(gpa: std.mem.Allocator) ![]align(8) u8 {
+    const buf = try gpa.alignedAlloc(u8, .@"8", lipi_data_bytes.len);
+    @memcpy(buf, &lipi_data_bytes);
+    return buf;
+}
+
+fn sectionAt(b: []const u8, index: usize) struct { off: usize, count: usize } {
+    return .{ .off = readU32(b, 16 + index * 8), .count = readU32(b, 20 + index * 8) };
+}
+
+test "loadFromBytes rejects damaged copies cleanly" {
+    const gpa = testing.allocator;
+    var out: LipiData = undefined;
+
+    // Unchanged copy succeeds
+    {
+        const b = try damagedCopy(gpa);
+        defer gpa.free(b);
+        try loadFromBytes(b, &out);
+        try testing.expectEqualStrings("Devanagari", out.script_data[0].script_name);
+    }
+    // Bad magic
+    {
+        const b = try damagedCopy(gpa);
+        defer gpa.free(b);
+        b[0] = 'X';
+        try testing.expectError(error.InvalidMagic, loadFromBytes(b, &out));
+    }
+    // Unsupported version
+    {
+        const b = try damagedCopy(gpa);
+        defer gpa.free(b);
+        b[8] = 3;
+        try testing.expectError(error.UnsupportedVersion, loadFromBytes(b, &out));
+    }
+    // Truncated file
+    {
+        const b = try damagedCopy(gpa);
+        defer gpa.free(b);
+        try testing.expectError(error.WrongLength, loadFromBytes(b[0 .. b.len - 8], &out));
+    }
+    // Section out of bounds
+    {
+        const b = try damagedCopy(gpa);
+        defer gpa.free(b);
+        @memset(b[20 + Sec.i16s * 8 ..][0..4], 0xff);
+        try testing.expectError(error.SectionOutOfBounds, loadFromBytes(b, &out));
+    }
+    // Invalid enum byte
+    {
+        const b = try damagedCopy(gpa);
+        defer gpa.free(b);
+        const s = sectionAt(b, Sec.krama_meta);
+        b[s.off + 3] = 9;
+        try testing.expectError(error.InvalidRecord, loadFromBytes(b, &out));
+    }
+    // Krama text in trailing NUL bytes (8-byte read would overrun)
+    {
+        const b = try damagedCopy(gpa);
+        defer gpa.free(b);
+        const strs_s = sectionAt(b, Sec.strs);
+        const km_s = sectionAt(b, Sec.krama_meta);
+        std.mem.writeInt(u16, b[km_s.off..][0..2], @intCast(strs_s.count - 3), .little);
+        b[km_s.off + 2] = 0;
+        try testing.expectError(error.MalformedData, loadFromBytes(b, &out));
+    }
+    // Inline map_krama past table
+    {
+        const b = try damagedCopy(gpa);
+        defer gpa.free(b);
+        const mk_s = sectionAt(b, Sec.map_krama);
+        std.mem.writeInt(u16, b[mk_s.off..][0..2], 300, .little);
+        try testing.expectError(error.MalformedData, loadFromBytes(b, &out));
+    }
+    // Full hash table (no empty slot)
+    {
+        const b = try damagedCopy(gpa);
+        defer gpa.free(b);
+        const sc_s = sectionAt(b, Sec.scripts_sec);
+        const u16_s = sectionAt(b, Sec.u16s);
+        var found = false;
+        for (0..sc_s.count) |i| {
+            const at = sc_s.off + i * 192 + 88;
+            const off = readU32(b, at);
+            const len = readU32(b, at + 4);
+            if (len > 0) {
+                for (0..len) |j| {
+                    const slot_at = u16_s.off + (off + j) * 2;
+                    if (b[slot_at] == 0 and b[slot_at + 1] == 0) {
+                        std.mem.writeInt(u16, b[slot_at..][0..2], 1, .little);
+                    }
+                }
+                found = true;
+                break;
+            }
+        }
+        try testing.expect(found);
+        try testing.expectError(error.MalformedData, loadFromBytes(b, &out));
+    }
+    // Trie transition out of bounds
+    {
+        const b = try damagedCopy(gpa);
+        defer gpa.free(b);
+        const cm_s = sectionAt(b, Sec.compact_maps);
+        var patched = false;
+        for (0..cm_s.count) |i| {
+            const at = cm_s.off + i * 24;
+            if (readU32(b, at) != schema.CompactMapEntry.no_char) {
+                std.mem.writeInt(u16, b[at + 8 ..][0..2], 0xfff0, .little);
+                patched = true;
+                break;
+            }
+        }
+        try testing.expect(patched);
+        try testing.expectError(error.MalformedData, loadFromBytes(b, &out));
+    }
 }

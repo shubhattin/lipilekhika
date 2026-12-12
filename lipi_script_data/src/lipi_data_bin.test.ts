@@ -1,7 +1,7 @@
 // `lipi_data.bin` decoded again and compared with the JSON it is made from: every field of
 // every record, every lookup (each text finds its first index) and every trie transition, and
-// the file committed for Rust is this one. Run `bun run make-script-data` first (it writes
-// output/ and the Rust copy).
+// the files committed for Rust and Zig are this one. Run `bun run make-script-data` first (it
+// writes output/ and the Rust and Zig copies).
 import { describe, expect, it } from 'bun:test';
 import * as fs from 'node:fs';
 import path from 'node:path';
@@ -33,6 +33,7 @@ import type { CustomOptions } from './_custom_options_type';
 
 const OUTPUT_DIR = path.resolve(import.meta.dir, '../output');
 const RUST_COPY = path.resolve(import.meta.dir, '../../packages/rust/src/generated/lipi_data.bin');
+const ZIG_COPY = path.resolve(import.meta.dir, '../../packages/zig/src/generated/lipi_data.bin');
 const scripts: OutputScriptData[] = SCRIPT_LIST.map((name) =>
   JSON.parse(fs.readFileSync(path.join(OUTPUT_DIR, 'script_data', `${name}.json`), 'utf-8'))
 );
@@ -160,6 +161,11 @@ describe('lipi_data.bin', () => {
 
   it('is the file committed for Rust', () => {
     const committed: Uint8Array = new Uint8Array(fs.readFileSync(RUST_COPY));
+    expect(committed).toEqual(bin);
+  });
+
+  it('is the file committed for Zig', () => {
+    const committed: Uint8Array = new Uint8Array(fs.readFileSync(ZIG_COPY));
     expect(committed).toEqual(bin);
   });
 

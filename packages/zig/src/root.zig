@@ -18,13 +18,11 @@
 //!   allocator).
 //! - `Transliterator` and `TypingContext` reuse their buffers between calls and return text
 //!   borrowed from them: valid until their next call (copy it to keep it). `deinit` frees them.
-//! - The script data is embedded and loaded once, on first use (thread safe).
+//! - The script data (`src/generated/lipi_data.bin`) is embedded 8-byte aligned and read in place
+//!   with zero heap allocations (validated once on first use, thread safe).
 //!
 //! Errors leave things as they were: a `Transliterator` is usable after one, and a
 //! `TypingContext` is in the state before the key, so the key can be given again.
-//!
-//! Time: the typing idle auto-clear takes the time of each key from the caller
-//! (`TypingContext.takeKeyInputAt`, `typing.nowMs(io)`), the library itself does no I/O.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -56,13 +54,54 @@ fn checkLength(text: []const u8) Error!void {
     if (text.len >= std.math.maxInt(u32)) return error.InputTooLong;
 }
 
+/// Stack used by one-shot `transliterate` for its working buffers (covers >90% of inputs with
+/// zero intermediate heap allocations).
+const one_shot_stack_bytes = 4096;
+
 /// Transliterates `text` from `from` to `to` with the custom transliteration `options`.
 ///
 /// Returns the text in memory owned by the caller (free it with `gpa.free`). The same script on
 /// both sides (Hindi -> Sanskrit) returns a copy of `text`.
 pub fn transliterate(gpa: Allocator, text: []const u8, from: Script, to: Script, options: ?CustomOptions) Error![]u8 {
-    // The working buffers come from the stack for a short text (`gpa` for a longer one), so the
-    // only allocation is the result, of its exact size.
+    try checkLength(text);
+    if (from == to) {
+        if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidUtf8;
+        return gpa.dupe(u8, text);
+    }
+
+    // Direct fast paths writing straight into a stack buffer (zero `BufferFirstAllocator`
+    // vtable overhead; promotes seamlessly to `gpa` only if output exceeds 4 KB).
+    if (options == null and from != .tamil_extended and to != .tamil_extended) {
+        const data = loader.get();
+        const from_data = data.get(from);
+        const to_data = data.get(to);
+        var stack_buf: [one_shot_stack_bytes]u8 = undefined;
+        var out: std.ArrayList(u8) = .empty;
+        defer if (out.items.ptr != &stack_buf) out.deinit(gpa);
+
+        if (from_data.isBrahmic() and to_data.isBrahmic()) {
+            _ = try core.transliterateBrahmicToBrahmicFast(gpa, &out, &stack_buf, text, from_data, to_data, true);
+            return if (out.items.ptr == &stack_buf) gpa.dupe(u8, out.items) else out.toOwnedSlice(gpa);
+        }
+        if (from_data.isOther() and to_data.isBrahmic()) {
+            const b = to_data.kind.brahmic;
+            _ = try core.transliterateOtherToBrahmicFast(false, false, false, true, gpa, &out, &stack_buf, text, 0, .{}, from_data, to_data, b.halant, b.nuqta, true, false);
+            return if (out.items.ptr == &stack_buf) gpa.dupe(u8, out.items) else out.toOwnedSlice(gpa);
+        }
+        if (from_data.isBrahmic() and to_data.isOther()) {
+            const b = from_data.kind.brahmic;
+            const o = to_data.kind.other;
+            _ = try core.transliterateBrahmicToOtherFast(gpa, &out, &stack_buf, text, from_data, to_data, b.halant, b.nuqta, o.schwa_character, true);
+            return if (out.items.ptr == &stack_buf) gpa.dupe(u8, out.items) else out.toOwnedSlice(gpa);
+        }
+        if (from_data.isOther() and to_data.isOther()) {
+            const helpers = @import("transliterate/helpers.zig");
+            const om_word_start = helpers.isStandardScheme(from) or helpers.isStandardScheme(to);
+            _ = try core.transliterateOtherToOtherFast(false, false, false, gpa, &out, &stack_buf, text, 0, .{}, from_data, to_data, true, om_word_start);
+            return if (out.items.ptr == &stack_buf) gpa.dupe(u8, out.items) else out.toOwnedSlice(gpa);
+        }
+    }
+
     var stack_buf: [one_shot_stack_bytes]u8 = undefined;
     var buffer_first: std.heap.BufferFirstAllocator = .init(&stack_buf, gpa);
     var t: Transliterator = .init(buffer_first.allocator());
@@ -70,9 +109,6 @@ pub fn transliterate(gpa: Allocator, text: []const u8, from: Script, to: Script,
     const out = try t.transliterate(text, from, to, options);
     return gpa.dupe(u8, out);
 }
-
-/// Stack used by `transliterate` for its working buffers: a text of a few hundred characters.
-const one_shot_stack_bytes = 4096;
 
 /// Transliterates many texts, reusing its buffers between the calls (no allocation once they
 /// are large enough). Not thread safe: use one per thread.
@@ -98,18 +134,50 @@ pub const Transliterator = struct {
     pub fn transliterate(t: *Transliterator, text: []const u8, from: Script, to: Script, options: ?CustomOptions) Error![]const u8 {
         try checkLength(text);
         if (from == to) {
-            // returned as it is: checked here (else the core checks it while reading it)
             if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidUtf8;
             return text;
+        }
+        // Catch accidental aliasing (passing a previous borrowed result back into the same
+        // `Transliterator`, whose buffer is overwritten during the call).
+        if (text.len > 0 and t.out.capacity > 0) {
+            const text_start = @intFromPtr(text.ptr);
+            const text_end = text_start + text.len;
+            const out_start = @intFromPtr(t.out.items.ptr);
+            const out_end = out_start + t.out.capacity;
+            std.debug.assert(text_end <= out_start or text_start >= out_end);
         }
         const data = loader.get();
         const from_data = data.get(from);
         const to_data = data.get(to);
+
+        // Ultra-fast direct dispatch when no custom options are passed.
+        if (options == null and from != .tamil_extended and to != .tamil_extended) {
+            if (from_data.isBrahmic() and to_data.isBrahmic()) {
+                _ = try core.transliterateBrahmicToBrahmicFast(t.gpa, &t.out, null, text, from_data, to_data, true);
+                return t.out.items;
+            }
+            if (from_data.isOther() and to_data.isBrahmic()) {
+                const b = to_data.kind.brahmic;
+                _ = try core.transliterateOtherToBrahmicFast(false, false, false, true, t.gpa, &t.out, null, text, 0, .{}, from_data, to_data, b.halant, b.nuqta, true, false);
+                return t.out.items;
+            }
+            if (from_data.isBrahmic() and to_data.isOther()) {
+                const b = from_data.kind.brahmic;
+                const o = to_data.kind.other;
+                _ = try core.transliterateBrahmicToOtherFast(t.gpa, &t.out, null, text, from_data, to_data, b.halant, b.nuqta, o.schwa_character, true);
+                return t.out.items;
+            }
+            if (from_data.isOther() and to_data.isOther()) {
+                const helpers = @import("transliterate/helpers.zig");
+                const om_word_start = helpers.isStandardScheme(from) or helpers.isStandardScheme(to);
+                _ = try core.transliterateOtherToOtherFast(false, false, false, t.gpa, &t.out, null, text, 0, .{}, from_data, to_data, true, om_word_start);
+                return t.out.items;
+            }
+        }
+
         const opts_ptr: ?*const CustomOptions = if (options) |*o| o else null;
-        // keep only the custom options active for this script pair, and the rules of the
-        // enabled ones in one list
         const active = try core.resolveTransliterationRules(t.gpa, data, from_data, to_data, opts_ptr, &t.scratch.rules);
-        _ = try core.transliterateTextCore(t.gpa, &t.scratch, &t.out, text, from, to, from_data, to_data, &active, t.scratch.rules.items, .{});
+        _ = try core.transliterateTextCore(false, t.gpa, &t.scratch, &t.out, text, from, to, from_data, to_data, &active, t.scratch.rules.items, .{});
         return t.out.items;
     }
 };
@@ -149,8 +217,7 @@ pub fn getSchwaStatusForScript(script: Script) ?bool {
     };
 }
 
-/// Loads the script data now (it is loaded on first use otherwise). All scripts are loaded
-/// together.
+/// Validates and initializes the embedded `lipi_data.bin` now (else on first use). Zero heap allocations.
 pub fn preloadScriptData() void {
     _ = loader.get();
 }
@@ -161,19 +228,18 @@ test {
     _ = scripts;
     _ = custom_options;
     _ = @import("script_data/char_table.zig");
+    _ = schema;
     _ = loader;
     _ = @import("transliterate/helpers.zig");
+    _ = core;
     _ = typing;
 }
 
-/// Internals for the tests and benchmarks of this package: not part of the API (they change
-/// without notice).
+/// Internals for the tests and benchmarks of this package: not part of the API.
 pub const internal = struct {
     pub const core_mod = core;
     pub const loader_mod = loader;
 
-    /// Transliterates `text` from Normal in typing mode, returns the output (owned) and the
-    /// context length at the end.
     pub fn transliterateTypingMode(gpa: Allocator, text: []const u8, to: Script, options: TypingContextOptions) !struct { output: []u8, context_length: usize } {
         var scratch: core.Scratch = .{};
         defer scratch.deinit(gpa);
@@ -181,7 +247,7 @@ pub const internal = struct {
         errdefer out.deinit(gpa);
         const data = loader.get();
         const no_options: CustomOptions = .{};
-        const context_length = try core.transliterateTextCore(gpa, &scratch, &out, text, .normal, to, data.get(.normal), data.get(to), &no_options, &.{}, .{
+        const context_length = try core.transliterateTextCore(true, gpa, &scratch, &out, text, .normal, to, data.get(.normal), data.get(to), &no_options, &.{}, .{
             .typing_mode = true,
             .use_native_numerals = options.use_native_numerals,
             .include_inherent_vowel = options.include_inherent_vowel,
@@ -234,11 +300,10 @@ test "invalid UTF-8 is an error, and the transliterator works after it" {
     const gpa = testing.allocator;
     var t: Transliterator = .init(gpa);
     defer t.deinit();
-    // a truncated sequence, an overlong encoding, a surrogate, a lone continuation byte, a byte
-    // that is never in UTF-8, a codepoint above U+10FFFF
-    for ([_][]const u8{ "\xE0\xA4", "ka\xE0", "\xC0\xAF", "\xED\xA0\x80", "\x80", "a\xffb", "\xF4\x90\x80\x80" }) |text| {
+    for ([_][]const u8{ "\xE0\xA4", "ka\xE0", "\xC0\xAF", "\xED\xA0\x80", "\x80", "a\xffb", "\xF4\x90\x80\x80", "क\xE0\xA4", "क\x80", "k\xFF" }) |text| {
         try testing.expectError(error.InvalidUtf8, t.transliterate(text, .normal, .devanagari, null));
-        // also for the same script on both sides (the text itself would be returned)
+        try testing.expectError(error.InvalidUtf8, t.transliterate(text, .devanagari, .telugu, null));
+        try testing.expectError(error.InvalidUtf8, t.transliterate(text, .devanagari, .normal, null));
         try testing.expectError(error.InvalidUtf8, t.transliterate(text, .devanagari, .devanagari, null));
     }
     try testing.expectEqualStrings("नमस्ते", try t.transliterate("namaste", .normal, .devanagari, null));
@@ -248,19 +313,15 @@ test "ownership: owned results and borrowed ones" {
     const gpa = testing.allocator;
     var t: Transliterator = .init(gpa);
     defer t.deinit();
-    // the same script returns the input itself (borrowed), other scripts the transliterator's buffer
     const input = "नमस्ते";
     try testing.expectEqual(input.ptr, (try t.transliterate(input, .devanagari, .devanagari, null)).ptr);
     const a = try t.transliterate("ka", .normal, .devanagari, null);
     try testing.expectEqual(t.out.items.ptr, a.ptr);
-    // `transliterate` always returns memory the caller owns, a copy for the same script
     const owned = try transliterate(gpa, input, .devanagari, .devanagari, null);
     defer gpa.free(owned);
     try testing.expect(owned.ptr != input.ptr);
 }
 
-/// Checks one transliteration (and typing) of `text`: no crash, no leak, valid UTF-8 out, or
-/// `error.InvalidUtf8` for an input that is not valid UTF-8.
 fn checkAnyInput(text: []const u8, from: Script, to: Script, options: ?CustomOptions) !void {
     const gpa = testing.allocator;
     const valid = std.unicode.utf8ValidateSlice(text);
@@ -287,7 +348,6 @@ fn fuzzOne(_: void, smith: *testing.Smith) anyerror!void {
     try checkAnyInput(text, from, to, options);
 }
 
-// `zig build test --fuzz` fuzzes it; a plain run checks the corpus and an empty input
 test "fuzz: any bytes, any script pair, any options" {
     try testing.fuzz({}, fuzzOne, .{ .corpus = &.{
         "namaste kRShNa",
@@ -304,13 +364,24 @@ test "random text of every script, between every pair" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // the pieces: every text of the script data, and characters that take special paths
     var pool: std.ArrayList([]const u8) = .empty;
     for (&lipi_data.script_data) |*d| {
-        for (d.krama_text_arr) |k| if (k.text.len != 0) try pool.append(arena, k.text);
-        for (d.text_to_krama_map) |e| if (e.text.len != 0) try pool.append(arena, e.text);
-        for (d.typing_text_to_krama_map) |e| if (e.text.len != 0) try pool.append(arena, e.text);
-        for (d.custom_script_chars_arr) |e| if (e.text.len != 0) try pool.append(arena, e.text);
+        for (0..d.krama_meta.len) |i| {
+            const t = d.kramaTextOfIndex(i);
+            if (t.len != 0) try pool.append(arena, t);
+        }
+        for (0..d.text_to_krama_map.len()) |i| {
+            const t = d.text_to_krama_map.text(i);
+            if (t.len != 0) try pool.append(arena, t);
+        }
+        for (0..d.typing_text_to_krama_map.len()) |i| {
+            const t = d.typing_text_to_krama_map.text(i);
+            if (t.len != 0) try pool.append(arena, t);
+        }
+        for (0..d.custom_script_chars_arr.len()) |i| {
+            const t = d.custom_script_chars_arr.text(i);
+            if (t.len != 0) try pool.append(arena, t);
+        }
     }
     for ([_][]const u8{ " ", "\n", "0", "7", "~", ".", "\u{200D}", "\u{200C}", "²", "³", "⁴", "॒", "॑", "᳚", "\u{0301}", "\u{0304}", "'", "_", "x", "𑀓" }) |s| {
         try pool.append(arena, s);

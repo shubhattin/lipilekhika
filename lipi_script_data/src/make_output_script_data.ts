@@ -929,7 +929,10 @@ function write_lipi_data_bin() {
   const customOptions = JSON.parse(fs.readFileSync(CUSTOM_OPTIONS_OUT_FOLDER, 'utf-8'));
   const bin = encodeLipiData(scripts, customOptions);
   fs.writeFileSync(path.resolve(OUTPUT_DIR, 'lipi_data.bin'), bin);
-  for (const target of [path.resolve(PACKAGES_DIR, 'rust/src/generated/lipi_data.bin')]) {
+  for (const target of [
+    path.resolve(PACKAGES_DIR, 'rust/src/generated/lipi_data.bin'),
+    path.resolve(PACKAGES_DIR, 'zig/src/generated/lipi_data.bin')
+  ]) {
     const rel = path.relative(PACKAGES_DIR, target);
     if (fs.existsSync(target) && Buffer.from(bin).equals(fs.readFileSync(target))) {
       console.log(`unchanged  ${rel}`);
@@ -981,7 +984,8 @@ async function copy_script_data_json() {
       id: 'zig',
       // JSON input of the Zig data generator (gitignored). It writes the committed
       // `src/generated/scripts.zig` and `src/generated/custom_options.zig` (rewriting a file
-      // only when its content changes), and the embedded `data/lipi_data.json`.
+      // only when its content changes; `src/generated/lipi_data.bin` is written above by
+      // `write_lipi_data_bin`).
       target: path.resolve(PACKAGES_DIR, 'zig/data'),
       minify: true,
       cwd: path.resolve(PACKAGES_DIR, 'zig'),
@@ -1057,8 +1061,8 @@ async function copy_script_data_json() {
         if (id === 'zig') {
           console.warn(
             chalk.yellow(
-              '⚠  The committed Zig data (packages/zig/src/generated/*.zig) was NOT updated with the new ' +
-                'script data.\n' +
+              '⚠  packages/zig/src/generated/scripts.zig and custom_options.zig were NOT updated ' +
+                'with the new script data (src/generated/lipi_data.bin was, so the package is now out of sync).\n' +
                 '   Install Zig (see packages/zig/build.zig.zon for the version), then rerun ' +
                 '`bun run make-script-data` (or `zig build gen-data` in packages/zig).'
             )

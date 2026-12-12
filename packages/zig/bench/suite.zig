@@ -115,6 +115,7 @@ pub fn main(init: std.process.Init) !void {
     var filter: ?[]const u8 = null;
     var save_name: ?[]const u8 = null;
     var baseline_name: []const u8 = "last";
+    var categories = false;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -133,8 +134,10 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, a, "--samples") and i + 1 < args.len) {
             i += 1;
             config.samples = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, a, "--categories")) {
+            categories = true;
         } else {
-            std.log.err("unknown argument {s} (--filter <text>, --save <name>, --baseline <name>, --samples <n>, --warmup-ms <n>)", .{a});
+            std.log.err("unknown argument {s} (--filter <text>, --save <name>, --baseline <name>, --samples <n>, --warmup-ms <n>, --categories)", .{a});
             std.process.exit(2);
         }
     }
@@ -175,16 +178,69 @@ pub fn main(init: std.process.Init) !void {
         }
     }.f;
 
-    if (selected(filter, "transliteration_all_cases"))
-        try results.append(arena, try harness.bench(io, arena, config, "transliteration_all_cases", true, transliterationAllCases, .{cases.items}));
-    if (selected(filter, "transliteration_reuse"))
-        try results.append(arena, try harness.bench(io, arena, config, "transliteration_reuse", true, transliterationReuse, .{cases.items}));
-    if (selected(filter, "transliter_multi"))
-        try results.append(arena, try harness.bench(io, arena, config, "transliter_multi", false, transliterationMulti, .{cases.items}));
-    if (selected(filter, "typing_emulation_normal_to_others"))
-        try results.append(arena, try harness.bench(io, arena, config, "typing_emulation_normal_to_others", true, typingNormalToOthers, .{cases.items}));
-    if (selected(filter, "typing_emulation_others_to_normal"))
-        try results.append(arena, try harness.bench(io, arena, config, "typing_emulation_others_to_normal", true, typingOthersToNormal, .{typing_cases.items}));
+    if (categories) {
+        const isStd = struct {
+            fn f(s: lipi.Script) bool {
+                return switch (s) {
+                    .slp1, .harvard_kyoto, .itrans, .iast => true,
+                    else => false,
+                };
+            }
+        }.f;
+        const isOther = struct {
+            fn f(s: lipi.Script) bool {
+                return switch (s) {
+                    .normal, .romanized, .slp1, .harvard_kyoto, .itrans, .iast => true,
+                    else => false,
+                };
+            }
+        }.f;
+        var b2b: std.ArrayList(Case) = .empty;
+        var o2b: std.ArrayList(Case) = .empty;
+        var b2o: std.ArrayList(Case) = .empty;
+        var std_cases: std.ArrayList(Case) = .empty;
+        var opt_cases: std.ArrayList(Case) = .empty;
+        var ta_cases: std.ArrayList(Case) = .empty;
+        for (cases.items) |c| {
+            if (c.options != null) {
+                try opt_cases.append(arena, c);
+            } else if (c.from == .tamil_extended or c.to == .tamil_extended) {
+                try ta_cases.append(arena, c);
+            } else if (isStd(c.from) or isStd(c.to)) {
+                try std_cases.append(arena, c);
+            } else if (!isOther(c.from) and !isOther(c.to)) {
+                try b2b.append(arena, c);
+            } else if (isOther(c.from) and !isOther(c.to)) {
+                try o2b.append(arena, c);
+            } else if (!isOther(c.from) and isOther(c.to)) {
+                try b2o.append(arena, c);
+            }
+        }
+        const cats = [_]struct { []const u8, []const Case }{
+            .{ "cat_brahmic_to_brahmic", b2b.items },
+            .{ "cat_other_to_brahmic", o2b.items },
+            .{ "cat_brahmic_to_other", b2o.items },
+            .{ "cat_standard_schemes", std_cases.items },
+            .{ "cat_custom_options", opt_cases.items },
+            .{ "cat_tamil_extended", ta_cases.items },
+        };
+        for (cats) |cat| {
+            if (selected(filter, cat[0])) {
+                try results.append(arena, try harness.bench(io, arena, config, cat[0], true, transliterationAllCases, .{cat[1]}));
+            }
+        }
+    } else {
+        if (selected(filter, "transliteration_all_cases"))
+            try results.append(arena, try harness.bench(io, arena, config, "transliteration_all_cases", true, transliterationAllCases, .{cases.items}));
+        if (selected(filter, "transliteration_reuse"))
+            try results.append(arena, try harness.bench(io, arena, config, "transliteration_reuse", true, transliterationReuse, .{cases.items}));
+        if (selected(filter, "transliter_multi"))
+            try results.append(arena, try harness.bench(io, arena, config, "transliter_multi", false, transliterationMulti, .{cases.items}));
+        if (selected(filter, "typing_emulation_normal_to_others"))
+            try results.append(arena, try harness.bench(io, arena, config, "typing_emulation_normal_to_others", true, typingNormalToOthers, .{cases.items}));
+        if (selected(filter, "typing_emulation_others_to_normal"))
+            try results.append(arena, try harness.bench(io, arena, config, "typing_emulation_others_to_normal", true, typingOthersToNormal, .{typing_cases.items}));
+    }
 
     const baseline_path = try std.fmt.allocPrint(arena, "bench-results/{s}.json", .{baseline_name});
     const baseline = harness.load(io, arena, baseline_path);

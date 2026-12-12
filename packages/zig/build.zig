@@ -10,8 +10,6 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    // The data of all scripts, written by `zig build gen-data` (from `bun run make-script-data`).
-    mod.addAnonymousImport("lipi_data.json", .{ .root_source_file = b.path("data/lipi_data.json") });
 
     // ---- zig build gen-data ----
     const datagen = b.addExecutable(.{
@@ -26,7 +24,7 @@ pub fn build(b: *std.Build) void {
     run_datagen.setCwd(b.path("."));
     run_datagen.has_side_effects = true;
     run_datagen.addPassthruArgs();
-    const gen_step = b.step("gen-data", "Generate src/generated/*.zig and data/lipi_data.json from data/ (--check: only check them)");
+    const gen_step = b.step("gen-data", "Generate src/generated/{scripts,custom_options}.zig from data/ (--check: only check them)");
     gen_step.dependOn(&run_datagen.step);
 
     // ---- zig build test ----
@@ -63,6 +61,23 @@ pub fn build(b: *std.Build) void {
     const yaml_tests = b.addTest(.{ .name = "yaml", .root_module = testCases(b, target, optimize) });
     test_step.dependOn(&b.addRunArtifact(yaml_tests).step);
 
+    // ---- zig build test-mem ----
+    // Dedicated memory-safety, leak, UAF/double-free, OOM-recovery, and concurrency audit
+    // using Zig's hardened DebugAllocator (safety + never_unmap + retain_metadata).
+    const mem_tests = b.addTest(.{
+        .name = "memory_safety",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/memory_safety.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "lipilekhika", .module = mod }},
+        }),
+    });
+    const run_mem_tests = b.addRunArtifact(mem_tests);
+    const mem_step = b.step("test-mem", "Run hardened memory-safety, leak, OOM, and concurrency tests");
+    mem_step.dependOn(&run_mem_tests.step);
+    test_step.dependOn(&run_mem_tests.step);
+
     // ---- zig build bench ----
     // Always optimized (ReleaseFast), whatever `-Doptimize` is.
     const bench_mod = b.addModule("lipilekhika_bench", .{
@@ -70,7 +85,6 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = .ReleaseFast,
     });
-    bench_mod.addAnonymousImport("lipi_data.json", .{ .root_source_file = b.path("data/lipi_data.json") });
     const bench_exe = b.addExecutable(.{
         .name = "bench",
         .root_module = b.createModule(.{
@@ -99,8 +113,9 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/root.zig"),
             .target = wasm_target,
             .optimize = v[1],
+            .strip = true,
+            .single_threaded = true,
         });
-        wasm_lib.addAnonymousImport("lipi_data.json", .{ .root_source_file = b.path("data/lipi_data.json") });
         const wasm = b.addExecutable(.{
             .name = b.fmt("lipilekhika-{s}", .{v[0]}),
             .root_module = b.createModule(.{
@@ -108,11 +123,13 @@ pub fn build(b: *std.Build) void {
                 .target = wasm_target,
                 .optimize = v[1],
                 .strip = true,
+                .single_threaded = true,
                 .imports = &.{.{ .name = "lipilekhika", .module = wasm_lib }},
             }),
         });
         wasm.entry = .disabled;
         wasm.rdynamic = true;
+        wasm.stack_size = 64 * 1024;
         wasm_step.dependOn(&b.addInstallArtifact(wasm, .{ .dest_dir = .{ .override = .{ .custom = "wasm" } } }).step);
     }
 

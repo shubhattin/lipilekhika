@@ -54,7 +54,7 @@ The script data that every package uses is defined in [`lipi_script_data`](lipi_
 | Rust | `src/generated/lipi_data.bin` (written by `make-script-data` itself), and the JSON in `packages/rust/data/`, from which `lipilekhika-datagen` writes `src/scripts.rs`, `src/custom_options.rs` | the generated files |
 | Go | the JSON in `packages/go/lipilekhika/data/`, from which `cmd/generate-data` writes `data/gob/*.gob` | the gob files |
 | Python | `packages/python/lipilekhika/types.py` | yes |
-| Zig | the JSON in `packages/zig/data/`, from which `zig build gen-data` writes `src/generated/scripts.zig`, `src/generated/custom_options.zig` and the embedded `data/lipi_data.json` | the `.zig` files |
+| Zig | `src/generated/lipi_data.bin` (written by `make-script-data` itself), and the JSON in `packages/zig/data/`, from which `zig build gen-data` writes `src/generated/scripts.zig`, `src/generated/custom_options.zig` | the generated files |
 
 So it also needs [**Rust**](https://www.rust-lang.org) / [**Cargo**](https://doc.rust-lang.org/cargo/) with the `rustfmt` component (included by default with rustup), [**Go**](https://go.dev) and [**Zig**](https://ziglang.org). Without them the rest of the data is still generated, but it warns that the committed Rust (or Go, Zig) data was not updated. Run it after changing the script data, and commit the updated files.
 
@@ -163,25 +163,27 @@ go test -run '^$' -bench . -benchmem       # statistical benchmark suite
 
 ## Zig package (`packages/zig`)
 
-Requires [**Zig**](https://ziglang.org) 0.17.1 (the `minimum_zig_version` of [`build.zig.zon`](packages/zig/build.zig.zon); Zig changes between versions, so use that one). Run `bun run make-script-data` (the package embeds `data/lipi_data.json`, which it writes) and `bun run gen:test-data` from the repo root first; the Zig build itself does not run Bun.
+Requires [**Zig**](https://ziglang.org) 0.17.1 (the `minimum_zig_version` of [`build.zig.zon`](packages/zig/build.zig.zon); Zig changes between versions, so use that one). The script data (`src/generated/lipi_data.bin`, `scripts.zig`, `custom_options.zig`) is committed, so building needs only Zig. Run `bun run gen:test-data` from the repo root before running the `test_data` tests.
 
 From `packages/zig`:
 
 ```sh
-zig build test                             # unit tests and the test_data cases (Debug)
-zig build test -Doptimize=ReleaseSafe      # the same, optimized with the safety checks on (CI runs both)
+zig build test                                  # unit tests, memory-safety suite, and test_data cases (Debug)
+zig build test -Doptimize=ReleaseSafe           # the same, optimized with runtime safety checks on (CI runs both)
+zig build test-mem -Doptimize=ReleaseSafe       # hardened DebugAllocator leak/UAF/OOM/concurrency audit only
 zig build test-unit -Doptimize=ReleaseSafe --fuzz=300K   # fuzz (300K inputs; without a limit until stopped)
-zig build bench                            # statistical benchmark suite (see Benchmarks below)
-zig build gen-data                         # the generated files from data/ (make-script-data runs it)
-zig build wasm                             # WebAssembly: zig-out/wasm/lipilekhika-{small,fast}.wasm
-node bench/wasm_compare.mjs                # Zig vs Rust WebAssembly: size, startup, speed (or bun)
-zig fmt build.zig src datagen tests bench  # format
+zig build bench                                 # statistical benchmark suite (--categories for per-category breakdown)
+zig build gen-data                              # regenerate src/generated/{scripts,custom_options}.zig from data/ (make-script-data runs it)
+zig build wasm                                  # WebAssembly: zig-out/wasm/lipilekhika-{small,fast}.wasm
+bun wasm/smoke_test.mjs                         # verify both Zig WASM builds on all test_data + error cases
+node bench/wasm_compare.mjs                     # Zig vs Rust WebAssembly: size, startup, speed, memory (or bun)
+zig fmt build.zig src datagen tests bench wasm  # format
 ```
 
 - Zig's std has no YAML parser: the tests and the benchmarks read the test data with their own small one, [`tests/yaml.zig`](packages/zig/tests/yaml.zig) (not part of the library). It reads the part of YAML the test data uses and fails with the file and line on anything else (flow collections, anchors, folded blocks, ...), so keep new test data to that part. The test_data tests always run (no cached result), as Zig does not see changes in those files.
-- Every test uses `std.testing.allocator`, which fails a test that leaks or frees twice, and the allocation tests (`checkAllAllocationFailures`) make each allocation fail in turn to check that nothing leaks on an error.
+- Every test uses `std.testing.allocator` (fails on any leak or double-free), and [`tests/memory_safety.zig`](packages/zig/tests/memory_safety.zig) (`zig build test-mem`, also part of `zig build test` and CI) runs a hardened `DebugAllocator` (`safety`, `never_unmap`, `retain_metadata`, `thread_safe`) across >16 KB heap spillover, exhaustive OOM injection (`checkAllAllocationFailures`), error recovery, 8-thread concurrency, and invalid UTF-8 boundary tests.
 - Fuzzing needs `-Doptimize=ReleaseSafe` (or ReleaseFast): a Debug build on x86_64 is compiled by Zig's own backend, which does not add the coverage the fuzzer needs (it fails with `corrupted coverage file ... pcs_len was zero`). The fuzz test (`fuzz: any bytes ...` in `src/root.zig`) checks random bytes, script pairs and options: no crash or leak, `error.InvalidUtf8` or valid UTF-8 out. A plain `zig build test` runs it on its seed inputs only.
-- The WebAssembly build is [`wasm/exports.zig`](packages/zig/wasm/exports.zig), a C ABI with a small JS loader ([`wasm/lipi.mjs`](packages/zig/wasm/lipi.mjs)) instead of generated glue. `bench/wasm_compare.mjs` compares it with the Rust one (`./gen_wasm.sh` in `packages/js/wasm` first): the same output on every case, then size, startup, speed and memory.
+- The WebAssembly build is [`wasm/exports.zig`](packages/zig/wasm/exports.zig), a minimal C ABI (`lipi_in_buf` + `lipi_transliterate_buf` + `lipi_result_ptr_addr`) with a 3 KB JS loader ([`wasm/lipi.mjs`](packages/zig/wasm/lipi.mjs)) instead of generated glue. `bench/wasm_compare.mjs` compares it with the Rust one (`./gen_wasm.sh` in `packages/js/wasm` first): the same output on every case, then binary/section size, startup, speed and linear memory.
 - `src/generated/alphabetic.zig` (the Unicode `Alphabetic` property, which Zig's std does not have) is written by `bun scripts/gen_alphabetic.ts`.
 
 ## Kotlin package (`packages/kotlin`)
@@ -265,7 +267,7 @@ Format your changes before committing. Run the formatter for each package you to
 | All Rust crates (one Cargo workspace) | [rustfmt](https://github.com/rust-lang/rustfmt) | repo root | `cargo fmt --all` (check: `cargo fmt --all --check`) |
 | Python package (`packages/python`) | [Ruff](https://docs.astral.sh/ruff/) | `packages/python` | `uvx ruff format .` (check: `uvx ruff format --check .`) |
 | Go package (`packages/go/lipilekhika`) | gofmt | `packages/go/lipilekhika` | `gofmt -w .` (check: `gofmt -l .` lists unformatted files) |
-| Zig package (`packages/zig`) | `zig fmt` | `packages/zig` | `zig fmt build.zig src datagen tests bench` (check: `zig fmt --check build.zig src datagen tests bench`) |
+| Zig package (`packages/zig`) | `zig fmt` | `packages/zig` | `zig fmt build.zig src datagen tests bench wasm` (check: `zig fmt --check build.zig src datagen tests bench wasm`) |
 | Kotlin package (`packages/kotlin`) | [ktfmt](https://github.com/facebook/ktfmt) (kotlinlang style) via [Spotless](https://github.com/diffplug/spotless) | `packages/kotlin` | `./gradlew spotlessApply` (check: `./gradlew spotlessCheck`) |
 | Android app (`mobile-app/android`) | [ktfmt](https://github.com/facebook/ktfmt) (kotlinlang style) via [Spotless](https://github.com/diffplug/spotless) | `mobile-app/android` | `./gradlew spotlessApply` (check: `./gradlew spotlessCheck`) |
 | Dart package & old Flutter app (`packages/dart/lipilekhika`, `mobile-app/flutter`) | [dart format](https://dart.dev/tools/dart-format) (ships with the Dart/Flutter SDK) | that directory | `dart format .` (check: `dart format --output=none --set-exit-if-changed .`) |
@@ -280,7 +282,7 @@ Notes:
 
 Every package has two kinds of benchmark over the same [`test_data/`](test_data/) cases (`bun run gen:test-data`), using the generated script data. **Run both**: the statistical suite to judge a change, the cold pass to see first-run latency and a quick cross-language table.
 
-The JS script data is gitignored (Rust and Go embed committed copies), so **after switching branches rerun `bun run make-script-data`** (from the repo root), otherwise you measure the previous branch's data.
+The JS script data is gitignored (Rust, Zig, and Go embed committed copies), so **after switching branches rerun `bun run make-script-data`** (from the repo root), otherwise you measure the previous branch's data.
 
 ### Statistical suites (use these to compare two versions)
 
@@ -293,7 +295,7 @@ Warm-up, many samples and statistics (spread / percentiles, memory or allocation
 | JS, Bun | `bun run bench:suite:bun` | same suite under Bun |
 | Go | `go test -run '^$' -bench . -benchmem -count 10` | `testing.B`, compare runs with [benchstat](https://pkg.go.dev/golang.org/x/perf/cmd/benchstat) |
 | Python | `uv run pytest benchmarks/bench_lipilekhika.py` | [pytest-benchmark](https://pytest-benchmark.readthedocs.io) |
-| Zig | `zig build bench` | [`bench/suite.zig`](packages/zig/bench/suite.zig) (own harness, ReleaseFast): median / mean / min / p95, allocations per iteration, change vs the previous run |
+| Zig | `zig build bench` | [`bench/suite.zig`](packages/zig/bench/suite.zig) (own harness, ReleaseFast): median / mean / min / p75 / p99, allocations per iteration, change vs the previous run (`--categories` for per-category breakdown) |
 | Kotlin | `./gradlew :lipilekhika:testDebugUnitTest --tests '*Benchmark*' -Plipilekhika.bench=true --rerun` | [`Benchmark.kt`](packages/kotlin/lipilekhika/src/test/kotlin/com/shubhattin/lipilekhika/core/Benchmark.kt) (JUnit, skipped in the normal test run), on this machine's JVM |
 
 Comparing two versions (eg. `main` and your branch):

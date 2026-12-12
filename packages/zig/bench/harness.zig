@@ -18,7 +18,9 @@ pub const Result = struct {
     mean_ns: f64,
     median_ns: f64,
     min_ns: f64,
+    p75_ns: f64 = 0,
     p95_ns: f64,
+    p99_ns: f64 = 0,
     stddev_ns: f64,
     allocs: u64,
     alloc_bytes: u64,
@@ -105,7 +107,9 @@ pub fn bench(
         .mean_ns = mean,
         .median_ns = percentile(times, 0.5),
         .min_ns = times[0],
+        .p75_ns = percentile(times, 0.75),
         .p95_ns = percentile(times, 0.95),
+        .p99_ns = percentile(times, 0.99),
         .stddev_ns = @sqrt(sq / @as(f64, @floatFromInt(times.len))),
         .allocs = counting.allocs,
         .alloc_bytes = counting.bytes,
@@ -126,9 +130,9 @@ fn ms(ns: f64) f64 {
 
 /// Prints the results, with the change of the median against `baseline` (same names).
 pub fn report(w: *Io.Writer, results: []const Result, baseline: ?[]const Result) !void {
-    try w.print("{s:<40} {s:>10} {s:>10} {s:>10} {s:>10} {s:>9} {s:>12} {s:>10}\n", .{ "benchmark", "median ms", "mean ms", "min ms", "p95 ms", "± sd %", "allocs/iter", "change" });
+    try w.print("{s:<40} {s:>10} {s:>10} {s:>10} {s:>10} {s:>10} {s:>9} {s:>12} {s:>10}\n", .{ "benchmark", "median ms", "mean ms", "min ms", "p75 ms", "p99 ms", "± sd %", "allocs/iter", "change" });
     for (results) |r| {
-        try w.print("{s:<40} {d:>10.3} {d:>10.3} {d:>10.3} {d:>10.3} {d:>9.1} ", .{ r.name, ms(r.median_ns), ms(r.mean_ns), ms(r.min_ns), ms(r.p95_ns), 100 * r.stddev_ns / r.mean_ns });
+        try w.print("{s:<40} {d:>10.3} {d:>10.3} {d:>10.3} {d:>10.3} {d:>10.3} {d:>9.1} ", .{ r.name, ms(r.median_ns), ms(r.mean_ns), ms(r.min_ns), ms(r.p75_ns), ms(r.p99_ns), 100 * r.stddev_ns / r.mean_ns });
         if (r.allocs == 0 and r.alloc_bytes == 0) try w.print("{s:>12} ", .{"-"}) else try w.print("{d:>12} ", .{r.allocs});
         const base: ?Result = if (baseline) |b| for (b) |x| {
             if (std.mem.eql(u8, x.name, r.name)) break x;

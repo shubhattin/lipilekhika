@@ -1,118 +1,120 @@
-//! Dense `codepoint -> index` lookup.
+//! Dense `codepoint -> index` lookup, read in place from `lipi_data.bin` (built by
+//! `lipi_data_bin.ts`, first index of a char wins).
 //!
 //! Each script's single-character keys live in ASCII plus a handful of 128-codepoint Unicode
 //! blocks (its own block, shared Devanagari punctuation, Vedic marks, ...), so a direct-indexed
-//! table per block replaces hashing with one or two array loads. Blocks are ordered by
-//! population so the script's primary block is probed first.
+//! table per block replaces hashing with one or two array loads. The most-populated non-ASCII
+//! block is probed inline as `primary_block`; any remaining blocks live in `extra_blocks`.
 
 const std = @import("std");
-const Allocator = std.mem.Allocator;
 
-const block_bits = 7;
-const block_size = 1 << block_bits;
-const block_mask = block_size - 1;
-const empty: u16 = std.math.maxInt(u16);
+pub const block_bits: u5 = 7;
+pub const block_size: usize = 1 << block_bits;
+pub const block_mask: usize = block_size - 1;
+pub const empty: u16 = std.math.maxInt(u16);
+/// Tag in `combined_char_lookup` for passthrough skip characters (`' '`, `'\n'`, `,`, etc.).
+pub const skip_char_tag: u16 = std.math.maxInt(u16) - 1;
+/// Tag bit in `combined_char_lookup`: when set (and value < `skip_char_tag`), the low 15 bits
+/// are a direct `krama_text_arr` index (meaning the char is not in `text_to_krama_map`).
+pub const direct_krama_flag: u16 = 1 << 15;
+/// Sentinel `primary_block_id` when a table has no non-ASCII blocks.
+pub const no_block_id: u32 = std.math.maxInt(u32);
 
-pub const Block = struct {
+/// A 128-codepoint block record in `lipi_data.bin` (`blocks` section).
+pub const BlockRec = extern struct {
     id: u32,
-    table: [block_size]u16,
+    /// Offset of the 128 slots in `u16s`.
+    values: u32,
 };
 
+comptime {
+    std.debug.assert(@sizeOf(BlockRec) == 8);
+    std.debug.assert(@offsetOf(BlockRec, "id") == 0);
+    std.debug.assert(@offsetOf(BlockRec, "values") == 4);
+}
+
 pub const CharIndexTable = struct {
-    /// codepoints 0..127
-    ascii: [block_size]u16 = @splat(empty),
-    blocks: []const Block = &.{},
+    ascii: *const [block_size]u16,
+    primary_block: *const [block_size]u16,
+    /// Always `>= 1` (ASCII lives in `ascii`, or `no_block_id` if none).
+    primary_block_id: u32,
+    extra_blocks: []const BlockRec,
+    u16s: [*]const u16,
 
-    pub const Entry = struct { ch: u21, index: usize };
-
-    /// Builds the table keeping the first index seen for each codepoint. The blocks are
-    /// allocated with `gpa` (free them with `deinit`).
-    pub fn init(gpa: Allocator, entries: []const Entry) Allocator.Error!CharIndexTable {
-        var ascii: [block_size]u16 = @splat(empty);
-        const Building = struct { block: Block, population: usize };
-        var blocks: std.ArrayList(Building) = .empty;
-        defer blocks.deinit(gpa);
-
-        for (entries) |e| {
-            const idx: u16 = @intCast(e.index);
-            std.debug.assert(idx != empty);
-            const c: u32 = e.ch;
-            const slot = if (c < block_size) &ascii[c] else blk: {
-                const block_id = c >> block_bits;
-                const pos = for (blocks.items, 0..) |b, i| {
-                    if (b.block.id == block_id) break i;
-                } else pos: {
-                    try blocks.append(gpa, .{ .block = .{ .id = block_id, .table = @splat(empty) }, .population = 0 });
-                    break :pos blocks.items.len - 1;
-                };
-                const b = &blocks.items[pos];
-                b.population += 1;
-                break :blk &b.block.table[c & block_mask];
-            };
-            if (slot.* == empty) slot.* = idx;
+    noinline fn getExtra(table: *const CharIndexTable, block_id: u32, slot: usize) u16 {
+        @branchHint(.cold);
+        for (table.extra_blocks) |b| {
+            if (b.id == block_id) return table.u16s[@as(usize, b.values) + slot];
         }
-
-        // stable, so equal populations keep their order of first appearance (like the Rust crate)
-        std.sort.insertion(Building, blocks.items, {}, struct {
-            fn lessThan(_: void, a: Building, b: Building) bool {
-                return a.population > b.population;
-            }
-        }.lessThan);
-
-        const out = try gpa.alloc(Block, blocks.items.len);
-        for (blocks.items, out) |b, *o| o.* = b.block;
-        return .{ .ascii = ascii, .blocks = out };
+        return empty;
     }
 
-    pub fn deinit(table: *CharIndexTable, gpa: Allocator) void {
-        gpa.free(table.blocks);
-        table.* = undefined;
+    /// Raw `u16` lookup optimized for ASCII-heavy inputs (Other -> Brahmic, typing).
+    pub inline fn getRawAscii(table: *const CharIndexTable, ch: u21) u16 {
+        const c: u32 = ch;
+        if (c < block_size) {
+            @branchHint(.likely);
+            return table.ascii[c];
+        }
+        const block_id = c >> block_bits;
+        if (block_id == table.primary_block_id) {
+            return table.primary_block[c & block_mask];
+        }
+        if (table.extra_blocks.len == 0) return empty;
+        return table.getExtra(block_id, c & block_mask);
+    }
+
+    /// Raw `u16` lookup optimized for Brahmic inputs (primary Unicode block probed first).
+    /// Relies on `primary_block_id != 0` (checked at load), so ASCII (`c >> 7 == 0`) never matches
+    /// `primary_block_id` and falls through to `ascii`.
+    pub inline fn getRawBrahmic(table: *const CharIndexTable, ch: u21) u16 {
+        const c: u32 = ch;
+        const block_id = c >> block_bits;
+        if (block_id == table.primary_block_id) {
+            @branchHint(.likely);
+            return table.primary_block[c & block_mask];
+        }
+        if (c < block_size) return table.ascii[c];
+        if (table.extra_blocks.len == 0) return empty;
+        return table.getExtra(block_id, c & block_mask);
+    }
+
+    pub inline fn getRaw(table: *const CharIndexTable, ch: u21) u16 {
+        return table.getRawAscii(ch);
     }
 
     pub inline fn get(table: *const CharIndexTable, ch: u21) ?usize {
-        const c: u32 = ch;
-        const v = if (c < block_size) table.ascii[c] else blk: {
-            const block_id = c >> block_bits;
-            for (table.blocks) |*b| {
-                if (b.id == block_id) break :blk b.table[c & block_mask];
-            }
-            break :blk empty;
-        };
+        const v = table.getRawAscii(ch);
         return if (v == empty) null else v;
     }
 };
 
-test "keeps the first index and rejects missing chars" {
-    const gpa = std.testing.allocator;
-    var table: CharIndexTable = try .init(gpa, &.{
-        .{ .ch = 'a', .index = 0 },
-        .{ .ch = 'क', .index = 1 },
-        .{ .ch = 'a', .index = 2 },
-        .{ .ch = '𑀓', .index = 3 },
-        .{ .ch = '।', .index = 4 },
-        .{ .ch = 'क', .index = 5 },
-    });
-    defer table.deinit(gpa);
-    const expectEqual = std.testing.expectEqual;
-    try expectEqual(0, table.get('a'));
-    try expectEqual(1, table.get('क'));
-    try expectEqual(3, table.get('𑀓'));
-    try expectEqual(4, table.get('।'));
-    try expectEqual(null, table.get('b'));
-    try expectEqual(null, table.get('ख'));
-    try expectEqual(null, table.get('অ'));
-    try expectEqual(null, (CharIndexTable{}).get('a'));
-}
+test "CharIndexTable ASCII, primary block, and extra blocks" {
+    var u16s: [block_size * 3]u16 = @splat(empty);
+    u16s['a'] = 0;
+    // primary block: Devanagari (U+0900..U+097F => block_id = 0x900 >> 7 = 18)
+    const dev_cp: u21 = 'क'; // U+0915
+    u16s[block_size + (dev_cp & block_mask)] = 1;
+    // extra block: Brahmi (U+11000..U+1107F => block_id = 0x11000 >> 7 = 544)
+    const brahmi_cp: u21 = '𑀓';
+    u16s[block_size * 2 + (brahmi_cp & block_mask)] = 3;
 
-test "init frees everything when an allocation fails" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
-        fn run(gpa: Allocator) !void {
-            var table: CharIndexTable = try .init(gpa, &.{
-                .{ .ch = 'क', .index = 0 },
-                .{ .ch = '𑀓', .index = 1 },
-                .{ .ch = '।', .index = 2 },
-            });
-            table.deinit(gpa);
-        }
-    }.run, .{});
+    const extras = [_]BlockRec{.{ .id = @as(u32, brahmi_cp) >> block_bits, .values = block_size * 2 }};
+    const table: CharIndexTable = .{
+        .ascii = u16s[0..block_size],
+        .primary_block = u16s[block_size..][0..block_size],
+        .primary_block_id = @as(u32, dev_cp) >> block_bits,
+        .extra_blocks = &extras,
+        .u16s = &u16s,
+    };
+
+    try std.testing.expectEqual(@as(?usize, 0), table.get('a'));
+    try std.testing.expectEqual(@as(?usize, 1), table.get(dev_cp));
+    try std.testing.expectEqual(@as(?usize, 3), table.get(brahmi_cp));
+    try std.testing.expectEqual(@as(?usize, null), table.get('b'));
+    try std.testing.expectEqual(@as(?usize, null), table.get('ख'));
+    try std.testing.expectEqual(@as(u16, 0), table.getRawBrahmic('a'));
+    try std.testing.expectEqual(@as(u16, 1), table.getRawBrahmic(dev_cp));
+    try std.testing.expectEqual(@as(u16, 3), table.getRawBrahmic(brahmi_cp));
+    try std.testing.expectEqual(empty, table.getRawBrahmic('ख'));
 }
