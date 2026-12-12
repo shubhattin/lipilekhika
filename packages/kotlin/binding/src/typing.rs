@@ -2,8 +2,7 @@
 //! pointer to it as a `Long` and calls these methods under its lock) and the typing data.
 
 use crate::{
-    Error, Result, new_nested_array, new_string, new_string_array, parse_script, read_string, run,
-    to_jboolean,
+    Error, Result, new_nested_array, new_string, new_string_array, parse_script, run, to_jboolean,
 };
 use jni::JNIEnv;
 use jni::objects::{JClass, JIntArray, JObject, JObjectArray, JString};
@@ -93,7 +92,7 @@ unsafe fn ctx<'a>(handle: jlong) -> &'a mut lt::TypingContext {
 /// The natives of the Kotlin `TypingContext` are its private instance methods: the object (the
 /// `this` argument) stays reachable during the call, so it is not freed by the cleaner.
 macro_rules! ctx_native {
-    ($name:ident ( $($arg:ident : $ty:ty),* ) -> $ret:ty, $default:expr, |$env:ident, $ctx:ident| $body:expr) => {
+    ($name:ident ( $($arg:ident : $ty:ty),* $(,)? ) -> $ret:ty, $default:expr, |$env:ident, $ctx:ident| $body:expr) => {
         #[unsafe(no_mangle)]
         pub extern "system" fn $name<'local>(
             mut env: JNIEnv<'local>,
@@ -116,33 +115,54 @@ ctx_native!(Java_com_shubhattin_lipilekhika_core_TypingContext_nativeClearContex
     Ok(())
 });
 
-// `out` gets `[toDeleteCharsCount, contextLength]`, the added text is returned.
-ctx_native!(Java_com_shubhattin_lipilekhika_core_TypingContext_nativeTakeKeyInput(
-    key: JString<'local>, out: JIntArray<'local>) -> jstring, std::ptr::null_mut(),
-|env, ctx| {
-    let key = read_string(env, &key)?;
-    let diff = ctx.take_key_input(&key);
-    let counts = [
-        jint::try_from(diff.to_delete_chars_count).unwrap_or(jint::MAX),
-        jint::try_from(diff.context_length).unwrap_or(jint::MAX),
-    ];
-    env.set_int_array_region(&out, 0, &counts)?;
-    new_string(env, &diff.diff_add_text)
-});
+// `out` gets `[toDeleteCharsCount, contextLength]`, the added text is returned (or null if empty).
+ctx_native!(
+    Java_com_shubhattin_lipilekhika_core_TypingContext_nativeTakeKeyCodePoint(
+        code_point: jint,
+        out: JIntArray<'local>,
+    ) -> jstring,
+    std::ptr::null_mut(),
+    |env, ctx| {
+        let diff = if code_point < 0 {
+            ctx.take_key_input("")
+        } else {
+            let ch = char::from_u32(code_point as u32).unwrap_or('\u{FFFD}');
+            ctx.take_key_input_char(ch)
+        };
+        let counts = [
+            jint::try_from(diff.to_delete_chars_count).unwrap_or(jint::MAX),
+            jint::try_from(diff.context_length).unwrap_or(jint::MAX),
+        ];
+        env.set_int_array_region(&out, 0, &counts)?;
+        if diff.diff_add_text.is_empty() {
+            Ok(std::ptr::null_mut())
+        } else {
+            new_string(env, &diff.diff_add_text)
+        }
+    }
+);
 
-ctx_native!(Java_com_shubhattin_lipilekhika_core_TypingContext_nativeUpdateUseNativeNumerals(
-    value: jboolean) -> (), (),
-|_env, ctx| {
-    ctx.update_use_native_numerals(value != 0);
-    Ok(())
-});
+ctx_native!(
+    Java_com_shubhattin_lipilekhika_core_TypingContext_nativeUpdateUseNativeNumerals(
+        value: jboolean,
+    ) -> (),
+    (),
+    |_env, ctx| {
+        ctx.update_use_native_numerals(value != 0);
+        Ok(())
+    }
+);
 
-ctx_native!(Java_com_shubhattin_lipilekhika_core_TypingContext_nativeUpdateIncludeInherentVowel(
-    value: jboolean) -> (), (),
-|_env, ctx| {
-    ctx.update_include_inherent_vowel(value != 0);
-    Ok(())
-});
+ctx_native!(
+    Java_com_shubhattin_lipilekhika_core_TypingContext_nativeUpdateIncludeInherentVowel(
+        value: jboolean,
+    ) -> (),
+    (),
+    |_env, ctx| {
+        ctx.update_include_inherent_vowel(value != 0);
+        Ok(())
+    }
+);
 
 ctx_native!(Java_com_shubhattin_lipilekhika_core_TypingContext_nativeGetUseNativeNumerals()
         -> jboolean, 0,

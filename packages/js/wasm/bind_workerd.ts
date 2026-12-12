@@ -10,8 +10,10 @@ import { createWasmBackend } from './core';
 // imported module comes from another realm, which fails the glue's `instanceof WebAssembly.Module`
 // check in `initSync` (it then tries `new WebAssembly.Module(module)`, which throws)
 const backend = createWasmBackend(async () => {
-  await init({ module_or_path: wasmModule });
+  return await init({ module_or_path: wasmModule });
 });
 
 export const transliterate = backend.transliterate;
+export const transliterateSync = backend.transliterateSync;
+export const isReady = backend.isReady;
 export const preloadWasm = backend.preloadWasm;

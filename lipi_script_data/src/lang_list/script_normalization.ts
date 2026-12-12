@@ -1,5 +1,4 @@
 import {
-  type lang_list_type,
   type script_and_lang_list_type,
   type script_list_type,
   LANG_LIST,
@@ -103,23 +102,26 @@ export const ALTERNATE_TO_SCRIPT_MAP: Record<alternate_script_type, script_list_
   pun: 'Gurumukhi'
 } as const;
 
-function capitalizeFirstAndAfterDash(str: string): string {
-  // Lowercase the string first, then capitalize first and after dash
-  return str.toLowerCase().replace(/(^|-)([a-z])/g, (_, p1, p2) => p1 + p2.toUpperCase());
+const NORMALIZED_SCRIPT_MAP = new Map<string, script_list_type>();
+for (const script of SCRIPT_LIST) {
+  NORMALIZED_SCRIPT_MAP.set(script, script);
+  NORMALIZED_SCRIPT_MAP.set(script.toLowerCase(), script);
+}
+for (const lang of LANG_LIST) {
+  const script = LANG_SCRIPT_MAP[lang];
+  if (!NORMALIZED_SCRIPT_MAP.has(lang)) NORMALIZED_SCRIPT_MAP.set(lang, script);
+  const lower = lang.toLowerCase();
+  if (!NORMALIZED_SCRIPT_MAP.has(lower)) NORMALIZED_SCRIPT_MAP.set(lower, script);
+}
+for (const [alt, script] of Object.entries(ALTERNATE_TO_SCRIPT_MAP)) {
+  if (!NORMALIZED_SCRIPT_MAP.has(alt)) NORMALIZED_SCRIPT_MAP.set(alt, script);
 }
 
 export type script_input_name_type = alternate_script_type | script_and_lang_list_type;
 
 export const getNormalizedScriptName = (name: script_input_name_type): script_list_type | null => {
   if (typeof name !== 'string') return null;
-  const capitalizedName = capitalizeFirstAndAfterDash(name);
-  if (SCRIPT_LIST.includes(capitalizedName as script_list_type))
-    return capitalizedName as script_list_type;
-  if (LANG_LIST.includes(capitalizedName as lang_list_type))
-    return LANG_SCRIPT_MAP[capitalizedName as lang_list_type];
-  const lowerName = name.toLocaleLowerCase();
-  // own keys only: `in` also matches inherited ones like `constructor` or `__proto__`
-  if (Object.hasOwn(ALTERNATE_TO_SCRIPT_MAP, lowerName))
-    return ALTERNATE_TO_SCRIPT_MAP[lowerName as alternate_script_type];
-  return null;
+  const direct = NORMALIZED_SCRIPT_MAP.get(name);
+  if (direct !== undefined) return direct;
+  return NORMALIZED_SCRIPT_MAP.get(name.toLowerCase()) ?? null;
 };

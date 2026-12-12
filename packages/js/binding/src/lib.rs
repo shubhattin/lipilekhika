@@ -1,9 +1,91 @@
 use lipilekhika::scripts::Script;
-use napi::Error;
-use napi::bindgen_prelude::Result;
+use napi::bindgen_prelude::{Array, Result, Uint32ArraySlice};
+use napi::{Env, Error, JsString, JsValue, Status, sys};
 use napi_derive::napi;
 use std::collections::HashMap;
+use std::mem::MaybeUninit;
 use std::str::FromStr;
+
+const STACK_STR_BUF_LEN: usize = 1024;
+const EMPTY_KEY_SENTINEL: u32 = u32::MAX;
+
+/// Reads a JS string into a stack buffer in a single N-API call when it fits, falling back to a
+/// heap buffer for longer strings.
+///
+/// `napi_get_value_string_utf8` only writes complete UTF-8 scalar values (at most 4 bytes) plus a
+/// trailing NUL byte, so `written + 4 < STACK_STR_BUF_LEN` guarantees the entire string fit.
+fn with_js_str<R>(env: Env, val: JsString<'_>, f: impl FnOnce(&str) -> R) -> Result<R> {
+    let raw_env = env.raw();
+    let raw_val = val.raw();
+    let mut stack_buf = [MaybeUninit::<u8>::uninit(); STACK_STR_BUF_LEN];
+    let mut written: usize = 0;
+    let status = unsafe {
+        sys::napi_get_value_string_utf8(
+            raw_env,
+            raw_val,
+            stack_buf.as_mut_ptr().cast(),
+            STACK_STR_BUF_LEN,
+            &mut written,
+        )
+    };
+    if status != sys::Status::napi_ok {
+        return Err(Error::from_status(Status::from(status)));
+    }
+    if written + 4 < STACK_STR_BUF_LEN {
+        // Safety: `napi_get_value_string_utf8` initialized `written` valid UTF-8 bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), written) };
+        let s = unsafe { std::str::from_utf8_unchecked(bytes) };
+        return Ok(f(s));
+    }
+
+    let mut full_len: usize = 0;
+    let status = unsafe {
+        sys::napi_get_value_string_utf8(raw_env, raw_val, std::ptr::null_mut(), 0, &mut full_len)
+    };
+    if status != sys::Status::napi_ok {
+        return Err(Error::from_status(Status::from(status)));
+    }
+    let mut heap_buf = Vec::<u8>::with_capacity(full_len + 1);
+    let mut copied: usize = 0;
+    let status = unsafe {
+        sys::napi_get_value_string_utf8(
+            raw_env,
+            raw_val,
+            heap_buf.as_mut_ptr().cast(),
+            full_len + 1,
+            &mut copied,
+        )
+    };
+    if status != sys::Status::napi_ok {
+        return Err(Error::from_status(Status::from(status)));
+    }
+    // Safety: `napi_get_value_string_utf8` initialized `copied` valid UTF-8 bytes within capacity.
+    unsafe { heap_buf.set_len(copied) };
+    let s = unsafe { std::str::from_utf8_unchecked(&heap_buf) };
+    Ok(f(s))
+}
+
+fn script_from_id(id: u8, role: &str) -> Result<Script> {
+    Script::from_id(id).ok_or_else(|| Error::from_reason(format!("invalid {role} script id: {id}")))
+}
+
+fn parse_trans_options(
+    trans_options: Option<HashMap<String, bool>>,
+) -> Result<Option<lipilekhika::CustomOptions>> {
+    match trans_options {
+        None => Ok(None),
+        Some(map) => {
+            let mut options = lipilekhika::CustomOptions::default();
+            for (key, value) in map {
+                // same message as the WASM and JS backends
+                options
+                    .try_set(&key, value)
+                    .map_err(|_| Error::from_reason(format!("unknown trans_options key: {key}")))?;
+            }
+            Ok(Some(options))
+        }
+    }
+}
 
 #[napi(object)]
 pub struct TypingContextOptionsInput {
@@ -73,24 +155,70 @@ pub fn transliterate(
     let to_script =
         Script::from_str(&to).map_err(|e| Error::from_reason(format!("invalid to script: {e}")))?;
 
-    let trans_options = match trans_options {
-        None => None,
-        Some(map) => {
-            let mut options = lipilekhika::CustomOptions::default();
-            for (key, value) in map {
-                // same message as the WASM and JS backends
-                options
-                    .try_set(&key, value)
-                    .map_err(|_| Error::from_reason(format!("unknown trans_options key: {key}")))?;
-            }
-            Some(options)
-        }
-    };
+    let trans_options = parse_trans_options(trans_options)?;
 
     Ok(
         lipilekhika::transliterate(&text, from_script, to_script, trans_options.as_ref())
             .into_owned(),
     )
+}
+
+#[napi]
+pub fn transliterate_by_id_plain<'e>(
+    env: &'e Env,
+    text: JsString<'_>,
+    from_id: u8,
+    to_id: u8,
+) -> Result<JsString<'e>> {
+    let from_script = script_from_id(from_id, "from")?;
+    let to_script = script_from_id(to_id, "to")?;
+    with_js_str(*env, text, |s| {
+        let out = lipilekhika::transliterate(s, from_script, to_script, None);
+        env.create_string(out.as_ref())
+    })?
+}
+
+#[napi]
+pub fn transliterate_by_id<'e>(
+    env: &'e Env,
+    text: JsString<'_>,
+    from_id: u8,
+    to_id: u8,
+    trans_options: Option<HashMap<String, bool>>,
+) -> Result<JsString<'e>> {
+    let from_script = script_from_id(from_id, "from")?;
+    let to_script = script_from_id(to_id, "to")?;
+    let trans_options = parse_trans_options(trans_options)?;
+    with_js_str(*env, text, |s| {
+        let out = lipilekhika::transliterate(s, from_script, to_script, trans_options.as_ref());
+        env.create_string(out.as_ref())
+    })?
+}
+
+#[napi]
+pub fn transliterate_many_by_id<'e>(
+    env: &'e Env,
+    texts: Array<'_>,
+    from_id: u8,
+    to_id: u8,
+    trans_options: Option<HashMap<String, bool>>,
+) -> Result<Array<'e>> {
+    let from_script = script_from_id(from_id, "from")?;
+    let to_script = script_from_id(to_id, "to")?;
+    let trans_options = parse_trans_options(trans_options)?;
+    let len = texts.len();
+    let mut out_arr = env.create_array(len)?;
+    for i in 0..len {
+        let item: JsString<'_> = texts
+            .get(i)?
+            .ok_or_else(|| Error::from_reason("expected string element in array"))?;
+        let js_out = with_js_str(*env, item, |s| {
+            let out = lipilekhika::transliterate(s, from_script, to_script, trans_options.as_ref());
+            env.create_string(out.as_ref())
+        })??;
+        out_arr.set(i, js_out)?;
+    }
+    Ok(out_arr)
 }
 
 #[napi]
@@ -149,6 +277,47 @@ impl NativeTypingContext {
             context_length: u32::try_from(diff.context_length)
                 .map_err(|_| Error::from_reason("context_length exceeds u32 range"))?,
         })
+    }
+
+    #[napi(js_name = "take_key_codepoint")]
+    pub fn take_key_codepoint<'e>(
+        &mut self,
+        env: &'e Env,
+        cp: u32,
+        mut counts: Uint32ArraySlice<'_>,
+    ) -> Result<Option<JsString<'e>>> {
+        if counts.len() < 2 {
+            return Err(Error::from_reason("counts buffer must have length >= 2"));
+        }
+        let diff = if cp == EMPTY_KEY_SENTINEL {
+            self.inner.take_key_input("")
+        } else {
+            let ch = char::from_u32(cp).unwrap_or('\u{FFFD}');
+            self.inner.take_key_input_char(ch)
+        };
+        let to_delete_utf16_count =
+            truncate_last_chars_utf16(&mut self.output, diff.to_delete_chars_count);
+        if cp == EMPTY_KEY_SENTINEL {
+            // an empty key changes nothing in the context
+        } else if diff.context_length > 0 {
+            self.output.push_str(&diff.diff_add_text);
+        } else {
+            // the context was cleared
+            self.output.clear();
+        }
+        let del = u32::try_from(to_delete_utf16_count)
+            .map_err(|_| Error::from_reason("to_delete_chars_count exceeds u32 range"))?;
+        let ctx_len = u32::try_from(diff.context_length)
+            .map_err(|_| Error::from_reason("context_length exceeds u32 range"))?;
+        // Safety: JS execution is single-threaded and no other Rust reference aliases `counts`.
+        let out_counts = unsafe { counts.as_mut() };
+        out_counts[0] = del;
+        out_counts[1] = ctx_len;
+        if diff.diff_add_text.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(env.create_string(&diff.diff_add_text)?))
+        }
     }
 
     #[napi(js_name = "update_use_native_numerals")]

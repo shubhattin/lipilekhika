@@ -4,7 +4,11 @@ import {
   transliterate_no_options,
   transliterate_with_options,
   transliterate_many_no_options,
-  transliterate_many_with_options
+  transliterate_many_with_options,
+  wasm_in_buf,
+  wasm_out_ptr_addr,
+  wasm_transliterate_buf,
+  type InitOutput
 } from './pkg/lipilekhika_wasm.js';
 import type { TransliterationOptions, TransliterateInput, TransliterateOutput } from '../src/types';
 import { script_list_obj } from '../src/utils/lang_list';
@@ -18,6 +22,14 @@ export type WasmBackend = {
     to: string,
     trans_options?: TransliterationOptions | null
   ) => Promise<TransliterateOutput<T>>;
+  /** Synchronous fast path once the WASM module has finished initializing. */
+  transliterateSync: <T extends TransliterateInput>(
+    text: T,
+    from: string,
+    to: string,
+    trans_options?: TransliterationOptions | null
+  ) => TransliterateOutput<T>;
+  isReady: () => boolean;
   preloadWasm: () => Promise<void>;
 };
 
@@ -29,11 +41,80 @@ function scriptId(scriptName: string): number {
   return id;
 }
 
+const MAX_SCRATCH_BYTES = 64 * 1024;
 const utf8Encoder = new TextEncoder();
+let utf8Decoder = new TextDecoder('utf-8', { ignoreBOM: true });
+const MAX_SAFARI_DECODE_BYTES = 2146435072;
+let decodedBytes = 0;
 
-/** UTF-8 byte length; wasm-bindgen passes `&str` as UTF-8, so offsets must be byte-based. */
+function decodeUtf8(bytes: Uint8Array): string {
+  decodedBytes += bytes.length;
+  if (decodedBytes >= MAX_SAFARI_DECODE_BYTES) {
+    utf8Decoder = new TextDecoder('utf-8', { ignoreBOM: true });
+    decodedBytes = bytes.length;
+  }
+  return utf8Decoder.decode(bytes);
+}
+
+let wasmMemory: WebAssembly.Memory | null = null;
+let cachedU8: Uint8Array | null = null;
+let cachedU32: Uint32Array | null = null;
+let cachedInView: Uint8Array | null = null;
+let outPtrU32Index = 0;
+let scratchInPtr = 0;
+let scratchInCap = 0;
+let wasmReady = false;
+
+function captureWasmExports(output: InitOutput | void): void {
+  if (wasmMemory !== null || !output || typeof output !== 'object' || !('memory' in output)) {
+    return;
+  }
+  const mem = output.memory;
+  if (mem && typeof mem === 'object' && 'buffer' in mem) {
+    wasmMemory = mem;
+    cachedU8 = null;
+    cachedU32 = null;
+    cachedInView = null;
+    outPtrU32Index = wasm_out_ptr_addr() >>> 2;
+    scratchInPtr = 0;
+    scratchInCap = 0;
+  }
+}
+
+function getMemU8(): Uint8Array {
+  const buf = wasmMemory!.buffer;
+  if (cachedU8 === null || cachedU8.buffer !== buf) {
+    cachedU8 = new Uint8Array(buf);
+    cachedU32 = new Uint32Array(buf);
+    cachedInView =
+      scratchInCap > 0 ? cachedU8.subarray(scratchInPtr, scratchInPtr + scratchInCap) : null;
+  }
+  return cachedU8;
+}
+
+/** UTF-8 byte length of a well-formed string without allocating a temporary `Uint8Array`. */
 function utf8ByteLength(text: string): number {
-  return utf8Encoder.encode(text).length;
+  let bytes = 0;
+  const len = text.length;
+  for (let i = 0; i < len; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (
+      code >= 0xd800 &&
+      code <= 0xdbff &&
+      i + 1 < len &&
+      (text.charCodeAt(i + 1) & 0xfc00) === 0xdc00
+    ) {
+      bytes += 4;
+      i++;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
 }
 
 /** Pack strings into one buffer + [start, end) UTF-8 byte offset pairs for a single WASM crossing. */
@@ -56,6 +137,32 @@ function packStrings(texts: readonly string[]): { joined: string; offsets: Uint3
   return { joined: parts.join(''), offsets };
 }
 
+function transliterateOneFast(text: string, fromId: number, toId: number): string {
+  const len = text.length;
+  if (len === 0) return '';
+  const maxBytes = len * 3;
+  if (wasmMemory === null || maxBytes > MAX_SCRATCH_BYTES) {
+    return transliterate_no_options(text, fromId, toId);
+  }
+  if (maxBytes > scratchInCap) {
+    const nextCap = Math.min(MAX_SCRATCH_BYTES, Math.max(4096, maxBytes));
+    scratchInPtr = wasm_in_buf(nextCap) >>> 0;
+    scratchInCap = nextCap;
+    cachedInView = getMemU8().subarray(scratchInPtr, scratchInPtr + scratchInCap);
+  } else if (cachedU8 === null || cachedU8.buffer !== wasmMemory.buffer) {
+    getMemU8();
+  }
+  const written = utf8Encoder.encodeInto(text, cachedInView!).written;
+  const outLen = wasm_transliterate_buf(written, fromId, toId) >>> 0;
+  if (outLen === 0xffffffff) {
+    return transliterate_no_options(text, fromId, toId);
+  }
+  if (outLen === 0) return '';
+  const outMem = getMemU8();
+  const outPtr = cachedU32![outPtrU32Index] >>> 0;
+  return decodeUtf8(outMem.subarray(outPtr, outPtr + outLen));
+}
+
 function transliterateOne(
   text: string,
   fromId: number,
@@ -63,13 +170,13 @@ function transliterateOne(
   trans_options?: TransliterationOptions | null
 ): string {
   if (trans_options == null) {
-    return transliterate_no_options(text, fromId, toId);
+    return transliterateOneFast(text, fromId, toId);
   }
   return transliterate_with_options(text, fromId, toId, trans_options);
 }
 
 function transliterateMany(
-  texts: string[],
+  texts: readonly string[],
   fromId: number,
   toId: number,
   trans_options?: TransliterationOptions | null
@@ -88,6 +195,20 @@ function transliterateMany(
   return transliterate_many_with_options(joined, offsets, fromId, toId, trans_options);
 }
 
+function transliterateSync<T extends TransliterateInput>(
+  text: T,
+  from: string,
+  to: string,
+  trans_options?: TransliterationOptions | null
+): TransliterateOutput<T> {
+  const fromId = scriptId(from);
+  const toId = scriptId(to);
+  if (typeof text === 'string') {
+    return transliterateOne(text, fromId, toId, trans_options) as TransliterateOutput<T>;
+  }
+  return transliterateMany(text, fromId, toId, trans_options) as TransliterateOutput<T>;
+}
+
 /**
  * Every entry (`lipilekhika`, `lipilekhika/wasm`, `lipilekhika/wasm/slim`) calls into the same
  * wasm-bindgen glue, which holds one instance: the first entry to load it loads it for all. This
@@ -100,7 +221,9 @@ let sharedLoad: Promise<void> | null = null;
  * Makes a binding from a function that initializes the glue (it is called once, on first use,
  * unless another entry has already loaded the module).
  */
-export function createWasmBackend(init: () => Promise<void> | void): WasmBackend {
+export function createWasmBackend(
+  init: () => Promise<InitOutput | void> | InitOutput | void
+): WasmBackend {
   let initPromise: Promise<void> | null = null;
   const load = async () => {
     const pending = sharedLoad;
@@ -112,7 +235,12 @@ export function createWasmBackend(init: () => Promise<void> | void): WasmBackend
         // that entry could not load the module: load it this entry's way
       }
     }
-    const own = Promise.resolve().then(init);
+    const own = Promise.resolve()
+      .then(init)
+      .then((output) => {
+        captureWasmExports(output);
+        wasmReady = true;
+      });
     sharedLoad = own;
     try {
       await own;
@@ -150,15 +278,13 @@ export function createWasmBackend(init: () => Promise<void> | void): WasmBackend
       to: string,
       trans_options?: TransliterationOptions | null
     ): Promise<TransliterateOutput<T>> {
-      await initOnce();
-      const fromId = scriptId(from);
-      const toId = scriptId(to);
-
-      if (typeof text === 'string') {
-        return transliterateOne(text, fromId, toId, trans_options) as TransliterateOutput<T>;
+      if (!wasmReady) {
+        await initOnce();
       }
-      return transliterateMany([...text], fromId, toId, trans_options) as TransliterateOutput<T>;
+      return transliterateSync(text, from, to, trans_options);
     },
+    transliterateSync,
+    isReady: () => wasmReady,
     preloadWasm: initOnce
   };
 }

@@ -47,13 +47,17 @@ fun transliterate(
     toScript: String,
     options: Map<String, Boolean>? = null,
 ): String =
-    NativeLib.transliterate(
-        wellFormed(text),
-        fromScript,
-        toScript,
-        options?.keys?.toTypedArray(),
-        options?.values?.toBooleanArray(),
-    )
+    if (options.isNullOrEmpty()) {
+        NativeLib.transliterate(text, fromScript, toScript, null, null)
+    } else {
+        NativeLib.transliterate(
+            text,
+            fromScript,
+            toScript,
+            options.keys.toTypedArray(),
+            options.values.toBooleanArray(),
+        )
+    }
 
 /**
  * Loads the data of a script ahead of its first use (it is loaded on first use otherwise).

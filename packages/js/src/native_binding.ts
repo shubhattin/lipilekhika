@@ -25,6 +25,7 @@ type TypingDiffOutput = {
 type NativeTypingContextInstance = {
   clear_context(): void;
   take_key_input(key: string): TypingDiffOutput;
+  take_key_codepoint(cp: number, counts: Uint32Array): string | null;
   update_use_native_numerals(useNativeNumerals: boolean): void;
   update_include_inherent_vowel(includeInherentVowel: boolean): void;
   get_use_native_numerals(): boolean;
@@ -43,6 +44,19 @@ export type NativeModule = {
     to: string,
     transOptions?: Record<string, boolean> | null
   ) => string;
+  transliterateByIdPlain: (text: string, fromId: number, toId: number) => string;
+  transliterateById: (
+    text: string,
+    fromId: number,
+    toId: number,
+    transOptions?: Record<string, boolean> | null
+  ) => string;
+  transliterateManyById: (
+    texts: readonly string[],
+    fromId: number,
+    toId: number,
+    transOptions?: Record<string, boolean> | null
+  ) => string[];
 };
 
 /**

@@ -12,7 +12,9 @@ import { createWasmBackend } from './core';
 const backend = createWasmBackend(async () => {
   try {
     // written as `new URL('../lipilekhika.wasm', import.meta.url)` by the build (`vite.config.ts`)
-    await init({ module_or_path: new URL('./pkg/lipilekhika_wasm_bg.wasm', import.meta.url) });
+    return await init({
+      module_or_path: new URL('./pkg/lipilekhika_wasm_bg.wasm', import.meta.url)
+    });
   } catch (error) {
     console.warn(
       'lipilekhika: could not load the `.wasm` file next to `lipilekhika/wasm`, using the embedded ' +
@@ -23,9 +25,11 @@ const backend = createWasmBackend(async () => {
     // loads the module into the shared wasm-bindgen glue, which `core.ts` calls into (directly,
     // not through `bind.ts`'s own `preloadWasm`, which would wait for this load to finish)
     const { loadEmbeddedWasm } = await import('./bind');
-    await loadEmbeddedWasm();
+    return await loadEmbeddedWasm();
   }
 });
 
 export const transliterate = backend.transliterate;
+export const transliterateSync = backend.transliterateSync;
+export const isReady = backend.isReady;
 export const preloadWasm = backend.preloadWasm;

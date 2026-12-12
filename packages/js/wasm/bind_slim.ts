@@ -15,7 +15,7 @@ const backend = createWasmBackend(async () => {
   try {
     // a `WebAssembly.Module` is only instantiated (no compiling: works where compiling from bytes
     // is not allowed, Workers and Vercel Edge), bytes / `Response` / URL are compiled
-    await init({ module_or_path: asBytes(await source) });
+    return await init({ module_or_path: asBytes(await source) });
   } catch (error) {
     // a failed source (eg. a 404 fetch) can be replaced by calling `initWasm` again
     source = null;
@@ -55,4 +55,6 @@ export function initWasm(wasm: WasmSource): Promise<void> {
 }
 
 export const transliterate = backend.transliterate;
+export const transliterateSync = backend.transliterateSync;
+export const isReady = backend.isReady;
 export const preloadWasm = backend.preloadWasm;

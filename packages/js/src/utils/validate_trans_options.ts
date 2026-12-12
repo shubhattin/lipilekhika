@@ -12,12 +12,15 @@ export const validate_trans_options = (
   if (trans_options === undefined || trans_options === null) return undefined;
   if (typeof trans_options !== 'object' || Array.isArray(trans_options))
     throw new TypeError('trans_options must be an object');
-  const options: CustomOptionType = {};
-  for (const [key, value] of Object.entries(trans_options)) {
+  let options: CustomOptionType | undefined;
+  for (const key in trans_options) {
+    if (!Object.hasOwn(trans_options, key)) continue;
     if (!Object.hasOwn(custom_options_json, key))
       throw new Error(`unknown trans_options key: ${key}`);
+    const value = trans_options[key as CustomOptionList];
     if (value === undefined) continue;
     if (typeof value !== 'boolean') throw new TypeError('trans_options value must be a boolean');
+    options ??= {};
     options[key as CustomOptionList] = value;
   }
   return options;
