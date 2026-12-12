@@ -231,8 +231,20 @@ const devCheck = (name, verify) => async (app, log) => {
     app,
     `wrangler dev ${name}`,
     bin(app, 'wrangler'),
-    // its own devtools port too: the default one (9229) is taken by the first one started
-    ['dev', '-c', config, '--ip', '127.0.0.1', '--inspector-port', String(await freePort())],
+    // its own devtools port too: the default one (9229) is taken by the first one started; and its
+    // own local state: servers started together on the shared `.wrangler/state` SQLite files fail
+    // with `database is locked: SQLITE_BUSY`
+    [
+      'dev',
+      '-c',
+      config,
+      '--ip',
+      '127.0.0.1',
+      '--inspector-port',
+      String(await freePort()),
+      '--persist-to',
+      `.wrangler/state-${id}`
+    ],
     verify,
     log
   );
