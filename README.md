@@ -61,31 +61,31 @@ Benchmarks on the shared [`test_data`](./test_data) corpus. **Speed** is how man
 
 | Implementation          | Time (ms) |      Speed |
 | ----------------------- | --------: | ---------: |
-| **Rust**, multi-thread  |       2.8 | **14.41×** |
+| **Rust**, multi-thread  |       2.8 | **14.37×** |
 | Go, multi-thread        |       6.3 |      6.41× |
-| **Rust**                |      11.9 |  **3.38×** |
-| N-API ¹², Node.js       |      17.5 |      2.30× |
-| Kotlin ¹, JVM/JNI       |      18.8 |      2.15× |
-| Python ¹²               |      19.1 |      2.11× |
-| N-API ¹², Bun           |      21.1 |      1.91× |
+| **Rust**                |      11.2 |  **3.61×** |
+| N-API ¹², Node.js       |      17.6 |      2.29× |
+| Python ¹²               |      18.4 |      2.19× |
+| Kotlin ¹, JVM/JNI       |      18.6 |      2.17× |
+| N-API ¹², Bun           |      21.0 |      1.92× |
 | Go                      |      23.4 |      1.72× |
-| WebAssembly ¹, Node.js  |      26.0 |      1.55× |
-| WebAssembly ¹, Bun      |      27.9 |      1.45× |
+| WebAssembly ¹, Node.js  |      26.1 |      1.55× |
+| WebAssembly ¹, Bun      |      27.3 |      1.48× |
 | JavaScript, Bun         |      39.3 |      1.03× |
 | **JavaScript**, Node.js |      40.4 |      1.00× |
 
 **Typing** (the 4,010 `Normal` cases, typed key by key)
 
-| Implementation          | Time (ms) |     Speed |
-| ----------------------- | --------: | --------: |
-| **Rust**                |      57.3 | **5.92×** |
-| Go                      |     133.2 |     2.54× |
-| Kotlin ¹, JVM/JNI       |     154.1 |     2.20× |
-| N-API ¹², Node.js       |     165.8 |     2.04× |
-| Python ¹²               |     167.7 |     2.02× |
-| N-API ¹², Bun           |     194.4 |     1.74× |
-| JavaScript, Bun         |     332.1 |     1.02× |
-| **JavaScript**, Node.js |     338.9 |     1.00× |
+| Implementation          | Time (ms) |      Speed |
+| ----------------------- | --------: | ---------: |
+| **Rust**                |      25.6 | **13.22×** |
+| Kotlin ¹, JVM/JNI       |     118.8 |      2.85× |
+| Go                      |     133.2 |      2.54× |
+| Python ¹²               |     136.3 |      2.49× |
+| N-API ¹², Node.js       |     142.7 |      2.38× |
+| N-API ¹², Bun           |     172.0 |      1.97× |
+| JavaScript, Bun         |     332.1 |      1.02× |
+| **JavaScript**, Node.js |     338.9 |      1.00× |
 
 ¹ via the Rust core. ² shipped release binaries built with LLVM PGO (Rust `crates.io` is shown without PGO since downstream Cargo builds compile without PGO by default; see [docs/PERFORMANCE.md](./docs/PERFORMANCE.md) for Non-PGO vs PGO numbers). Dart (FFI) also wraps the Rust core (not measured here).
 

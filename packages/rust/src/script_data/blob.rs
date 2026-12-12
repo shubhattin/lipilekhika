@@ -463,6 +463,11 @@ impl Pools {
 
     /// Every slot of a char table is in bounds, and its values are below `records` (or tags)
     fn check_char_table(&'static self, t: CharTableRec, ok: impl Fn(u16) -> bool) {
+        // `CharIndexTable::get_raw_brahmic` relies on ASCII (block 0) never being the primary block
+        assert!(
+            t.primary_block_id != 0,
+            "lipi_data.bin: a char table has ASCII as its primary block"
+        );
         let table = self.char_table(t);
         let mut slots = table.ascii.iter().chain(table.primary_block.iter());
         assert!(

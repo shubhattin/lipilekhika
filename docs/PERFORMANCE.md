@@ -17,16 +17,16 @@ Shipped package builds are shown (LLVM PGO for N-API and Python release binaries
 
 | Implementation | Time | Throughput | Notes |
 |---|---:|---:|---|
-| **Rust (10 threads)** | **2.8 ms** | ~864 MB/s | Criterion mean |
+| **Rust (10 threads)** | **2.8 ms** | ~858 MB/s | Criterion mean |
 | **Go (10 goroutines)** | **6.3 ms** | ~382 MB/s | `testing.B` avg, 7.96 MB / 22.1k allocs |
-| **Rust (1 thread)** | **11.9 ms** | ~202 MB/s | Criterion mean (`11.3 ms` with PGO) |
-| **N-API, Node.js** *(Rust, PGO)* | **17.5 ms** | ~137 MB/s | mitata avg, 6.52 MB p75 |
-| **Kotlin** *(Rust/JNI, JVM)* | **18.8 ms** | ~128 MB/s | JUnit avg (10 passes, min `18.1 ms`) |
-| **Python** *(Rust/PyO3, PGO)* | **19.1 ms** | ~126 MB/s | pytest-benchmark mean |
-| **N-API, Bun** *(Rust, PGO)* | **21.1 ms** | ~114 MB/s | mitata avg, 4.05 MB p75 |
+| **Rust (1 thread)** | **11.2 ms** | ~215 MB/s | Criterion mean (`10.9 ms` with PGO) |
+| **N-API, Node.js** *(Rust, PGO)* | **17.6 ms** | ~137 MB/s | mitata avg, 6.52 MB p75 |
+| **Python** *(Rust/PyO3, PGO)* | **18.4 ms** | ~131 MB/s | pytest-benchmark mean |
+| **Kotlin** *(Rust/JNI, JVM)* | **18.6 ms** | ~130 MB/s | JUnit avg (10 passes, min `17.7 ms`) |
+| **N-API, Bun** *(Rust, PGO)* | **21.0 ms** | ~115 MB/s | mitata avg, 3.62 MB p75 |
 | **Go (1 thread)** | **23.4 ms** | ~103 MB/s | 8.0 MB allocated per pass |
-| **WASM, Node.js** *(Rust, `-O3`)* | **26.0 ms** | ~93 MB/s | mitata avg, 4.98 MB p75 |
-| **WASM, Bun** *(Rust, `-O3`)* | **27.9 ms** | ~86 MB/s | mitata avg, 5.20 MB p75 |
+| **WASM, Node.js** *(Rust, `-O3`)* | **26.1 ms** | ~93 MB/s | mitata avg, 5.04 MB p75 |
+| **WASM, Bun** *(Rust, `-O3`)* | **27.3 ms** | ~88 MB/s | mitata avg, 5.19 MB p75 |
 | **JavaScript, Bun** | **39.3 ms** | ~61 MB/s | mitata avg, 4.70 MB p75 |
 | **JavaScript, Node.js** | **40.4 ms** | ~60 MB/s | mitata avg, 1.73 MB p75 |
 
@@ -34,12 +34,12 @@ Shipped package builds are shown (LLVM PGO for N-API and Python release binaries
 
 | Implementation | Time | Notes |
 |---|---:|---|
-| **Rust** | **57.3 ms** | Criterion mean (~76 ns/keystroke; `49.8 ms` with PGO) |
+| **Rust** | **25.6 ms** | Criterion mean (~34 ns/keystroke; `22.6 ms` with PGO) |
+| **Kotlin** *(Rust/JNI, JVM)* | **118.8 ms** | JUnit avg (10 passes, min `111.2 ms`) |
 | **Go** | **133.2 ms** | `testing.B` avg |
-| **Kotlin** *(Rust/JNI, JVM)* | **154.1 ms** | JUnit avg (10 passes, min `152.1 ms`) |
-| **N-API, Node.js** *(Rust, PGO)* | **165.8 ms** | mitata avg, **2.04×** faster than pure JS Node |
-| **Python** *(Rust/PyO3, PGO)* | **167.7 ms** | pytest-benchmark mean |
-| **N-API, Bun** *(Rust, PGO)* | **194.4 ms** | mitata avg, **1.71×** faster than pure JS Bun |
+| **Python** *(Rust/PyO3, PGO)* | **136.3 ms** | pytest-benchmark mean |
+| **N-API, Node.js** *(Rust, PGO)* | **142.7 ms** | mitata avg, **2.38×** faster than pure JS Node |
+| **N-API, Bun** *(Rust, PGO)* | **172.0 ms** | mitata avg, **1.93×** faster than pure JS Bun |
 | **JavaScript, Bun** | **332.1 ms** | mitata avg |
 | **JavaScript, Node.js** | **338.9 ms** | mitata avg, 15.6 MB of GC allocations per pass |
 
@@ -53,14 +53,14 @@ Shipped package builds are shown (LLVM PGO for N-API and Python release binaries
 
 | Runtime / Suite | Avg | Min | p75 | p99 | Memory / Allocs per pass |
 |---|---:|---:|---:|---:|---|
-| Rust (Criterion) | 11.94 ms | 11.92 ms *(CI lo)* | — | 11.97 ms *(CI hi)* | ~1 output `String`/call |
-| N-API, Node.js (mitata, PGO) | 17.53 ms | 17.30 ms | 17.62 ms | 17.89 ms | 6.52 MB p75 |
-| Kotlin, JVM/JNI (JUnit, 10 passes) | 18.79 ms | 18.08 ms | — | — | Stack-buffered UTF-16 JNI |
-| Python (pytest-benchmark, PGO) | 19.09 ms | 18.43 ms | 18.99 ms *(med)* | 20.21 ms *(max)* | IQR 0.79 ms (47 rounds) |
-| N-API, Bun (mitata, PGO) | 21.09 ms | 20.49 ms | 21.21 ms | 22.05 ms | 4.05 MB p75 |
+| Rust (Criterion) | 11.19 ms | 11.17 ms *(CI lo)* | — | 11.21 ms *(CI hi)* | ~1 output `String`/call |
+| N-API, Node.js (mitata, PGO) | 17.59 ms | 17.28 ms | 17.68 ms | 18.05 ms | 6.52 MB p75 |
+| Python (pytest-benchmark, PGO) | 18.40 ms | 17.54 ms | 18.12–18.62 ms *(med)* | — | IQR 0.85–0.94 ms (~50 rounds) |
+| Kotlin, JVM/JNI (JUnit, 10 passes) | 18.57 ms | 17.69 ms | — | — | Stack-buffered UTF-16 JNI |
+| N-API, Bun (mitata, PGO) | 21.04 ms | 20.32 ms | 21.41 ms | 22.02 ms | 3.62 MB p75 |
 | Go (`testing.B`, 5 runs) | 23.43 ms | 23.16 ms | 23.58 ms | 23.78 ms *(max)* | 7.96 MB, 22,107 allocs |
-| WASM, Node.js (mitata, `-O3`) | 26.02 ms | 25.63 ms | 26.07 ms | 27.10 ms | 4.98 MB p75 |
-| WASM, Bun (mitata, `-O3`) | 27.93 ms | 27.01 ms | 28.02 ms | 29.68 ms | 5.20 MB p75 |
+| WASM, Node.js (mitata, `-O3`) | 26.05 ms | 25.51 ms | 26.18 ms | 26.67 ms | 5.04 MB p75 |
+| WASM, Bun (mitata, `-O3`) | 27.33 ms | 26.32 ms | 27.52 ms | 28.69 ms | 5.19 MB p75 |
 | JS, Bun (mitata) | 39.29 ms | 35.73 ms | 40.37 ms | 42.16 ms | 4.70 MB p75 |
 | JS, Node.js (mitata) | 40.36 ms | 40.02 ms | 40.40 ms | 40.74 ms | 1.73 MB p75 |
 
@@ -68,12 +68,12 @@ Shipped package builds are shown (LLVM PGO for N-API and Python release binaries
 
 | Runtime / Suite | `normal_to_others` Avg (p75 / p99) | `typing_cases` Avg (p75 / p99) | Memory / Allocs (`normal_to_others`) |
 |---|---|---|---|
-| Rust (Criterion) | 57.27 ms *(57.20–57.34 ms CI)* | 75.3 µs *(74.7–76.0 µs CI)* | Reused scratch buffer |
+| Rust (Criterion) | 25.64 ms *(25.58–25.72 ms CI)* | 53.6 µs *(53.59–53.65 µs CI)* | Checkpointed resume, reused scratch buffer |
+| Kotlin, JVM/JNI (JUnit) | 118.8 ms *(min 111.2 ms)* | — | Packed `jlong` counts + `jchar` input |
 | Go (`testing.B`) | 133.2 ms *(133.5 / 133.9 ms)* | 219 µs *(219 / 220 µs)* | 24.2 MB, 1.54M allocs |
-| Kotlin, JVM/JNI (JUnit) | 154.1 ms *(min 152.1 ms)* | — | Packed `jlong` counts + `jchar` input |
-| N-API, Node.js (mitata, PGO) | 165.8 ms *(164.2 / 166.3 ms)* | 432 µs *(393 µs / 2.65 ms)* | 5.15 MB p75 |
-| Python (pytest-benchmark, PGO) | 167.7 ms *(med 167.8 / max 168.2 ms)* | 284 µs *(med 282 / max 385 µs)* | IQR 0.63 ms |
-| N-API, Bun (mitata, PGO) | 194.4 ms *(196.1 / 197.3 ms)* | 468 µs *(468 / 626 µs)* | 12.35 MB p75 |
+| Python (pytest-benchmark, PGO) | 136.3 ms *(med 135.0–137.2 ms, min 134.7 ms)* | 266 µs *(med 265 µs)* | IQR 0.40–2.76 ms |
+| N-API, Node.js (mitata, PGO) | 142.7 ms *(142.1 / 143.5 ms)* | 437 µs *(397 µs / 2.60 ms)* | 5.15 MB p75 |
+| N-API, Bun (mitata, PGO) | 172.0 ms *(174.0 / 175.0 ms)* | 473 µs *(477 / 796 µs)* | 12.39 MB p75 |
 | JS, Bun (mitata) | 332.1 ms *(344.4 / 348.7 ms)* | 686 µs *(701 / 982 µs)* | 13.67 MB p75 |
 | JS, Node.js (mitata) | 338.9 ms *(338.7 / 345.5 ms)* | 904 µs *(777 µs / 3.00 ms)* | 15.63 MB p75 |
 
@@ -81,7 +81,7 @@ Shipped package builds are shown (LLVM PGO for N-API and Python release binaries
 
 ## 3. Per-Category Breakdown
 
-Breaking the 9,778-case corpus down by workload shows where each engine shines (15–20 warmed rounds per category; PGO builds for Python and N-API):
+Breaking the 9,778-case corpus down by workload shows where each engine shines (15–20 warmed rounds per category; PGO builds for Python and N-API). *Measured at [#249](https://github.com/shubhattin/lipilekhika/pull/249), before [#252](https://github.com/shubhattin/lipilekhika/pull/252) gave Rust the Brahmic-first char lookup and the `Other → Other` streaming path (`Standard schemes` and the Brahmic input rows are a little faster in Rust now).*
 
 | Category | Cases (UTF-8) | Rust avg (`p75`/`p99`, MB/s) | Go avg (`p75`/`p99`) | Python PGO avg (`p75`/`p99`) | JS Node avg (`p75`/`p99`) | WASM Node avg | N-API Node PGO avg |
 |---|---:|---|---|---|---|---:|---:|
@@ -149,7 +149,7 @@ Gzip is `gzip -9`, brotli `brotli -q 11`, the WASM built by `packages/js/wasm/ge
 Five shared algorithmic & data-layout techniques power Rust, Go, and JS alike (the share of the gain each gave when it was added in brackets):
 
 1. **Zero-cursor streaming fast paths** *(~55–65%)*  
-   Over 95% of calls have no custom rules, aren't Tamil-Extended, and don't use Sinhala conjunct-enabling ZWJ. Three mode-specialized streaming loops (`Brahmic → Brahmic`, `Other → Brahmic` [one-shot & typing], `Brahmic → Other`) scan input directly without pre-building a cursor table, piece-offset array, or per-call context object. Differential parity tests in all three languages verify they match the generic cursor path identically.
+   Over 95% of calls have no custom rules, aren't Tamil-Extended, and don't use Sinhala conjunct-enabling ZWJ. Mode-specialized streaming loops (`Brahmic → Brahmic`, `Other → Brahmic` [one-shot & typing], `Brahmic → Other`, and in Rust also `Other → Other` [one-shot & typing]) scan input directly without pre-building a cursor table, piece-offset array, or per-call context object. Differential parity tests in all three languages verify they match the generic cursor path identically.
 2. **Combined single-lookup `CharIndexTable` + inline primary Unicode block** *(~15–20%)*  
    80–97% of Brahmic characters are not keys of Step 1 (`text_to_krama_map`) and are read in Step 2 (`krama_text_arr`). One `u16` lookup table encodes skip chars, Step 1 map starts and Step 2 direct krama indices together, so a character takes one lookup instead of three. The script's most-populated 128-codepoint block is looked at first (no block-search loop on the hot path).
 3. **Inline 2-slot `CompactTrie`** *(~15–20%)*  
@@ -159,11 +159,18 @@ Five shared algorithmic & data-layout techniques power Rust, Go, and JS alike (t
 5. **Packed 3-byte shift-register `PrevContext`**  
    Context tracking only ever inspects the last 3 items' `ListKind` (3 bits) and whether an item was a nuqta (1 bit). Packing the entire 3-slot window into a single 32-bit integer (`(state << 8) & 0x00FFFFFF | tag`) keeps it in one CPU register.
 
+### Incremental Typing (Rust)
+
+Typing used to transliterate the whole pending word again on every key, so a word of `n` keys cost `O(n²)`. The Rust `TypingContext` now saves a checkpoint `(input position, output length, PrevContext)` just before the last token that a later key can still change, and resumes from it, so each key costs about the same whatever the word length. The diff against the previous output compares 8 bytes at a time (`u64` XOR + `trailing_zeros`), and `emulate_typing` borrows the added text instead of allocating a `String` per key. This took Rust typing from `57.3 ms` to `25.6 ms` (**−55%**), and every binding with it (Kotlin `154 → 119 ms`, Python `168 → 136 ms`, N-API Node `166 → 143 ms`). A test checks every key of the corpus against a full re-transliteration, including option changes mid-word.
+
 ### Language-Specific Wins (and What Didn't Port)
 
 | Technique | Rust | Go | JS / TS | Why |
 |---|:---:|:---:|:---:|---|
 | Combined `CharIndexTable` + inline primary block | ✅ | ✅ | ✅ | Portable (`[u16; 128]` / `[128]uint16` / `Uint16Array`) |
+| Brahmic-first char lookup + `0xE0` 3-byte UTF-8 decode | ✅ | ❌ | ❌ | Rust looks in the script's primary block before the ASCII table, and decodes the 3-byte Indic range (all `0xE0 …`) in one branch |
+| `Other → Other` streaming fast path | ✅ | ❌ | ❌ | Rust-only for now (IAST/ITRANS/HK/SLP1/Normal pairs and `TypingToOther`) |
+| Checkpointed incremental typing + 8-byte diff | ✅ | ❌ | ❌ | Rust-only for now; see [Incremental Typing](#incremental-typing-rust) |
 | Inline 2-slot `CompactTrie` | ✅ (24 B AoS) | ✅ (24 B AoS) | ✅ (SoA TypedArrays) | JS uses Structure-of-Arrays TypedArrays for zero GC pointer scanning |
 | Flat `KramaMeta` + 3-byte shift-register context | ✅ | ✅ | ✅ | Portable across all 3 |
 | Zero-cursor streaming fast paths + direct typing path | ✅ | ✅ | ✅ | Portable (UTF-8 in Rust/Go, UTF-16 `charCodeAt` + surrogate check in JS) |
@@ -176,7 +183,7 @@ Five shared algorithmic & data-layout techniques power Rust, Go, and JS alike (t
 
 ### FFI & Binding Layer
 
-Because the Rust core takes only ~12 ms on the whole corpus, binding overhead used to account for 50–70% of runtime in N-API, WASM, Kotlin, and Python. Each binding eliminates per-call string marshalling and allocations in its own way:
+Because the Rust core takes only ~11 ms on the whole corpus, binding overhead used to account for 50–70% of runtime in N-API, WASM, Kotlin, and Python. Each binding eliminates per-call string marshalling and allocations in its own way:
 
 - **N-API (`lipilekhika/node`):** Passes integer script IDs instead of script strings, decodes JS strings via stack-buffered `napi_get_value_string_utf16` + Rust UTF-16→UTF-8 (bypassing V8's slower scalar `napi_get_value_string_utf8`), returns outputs via `napi_create_string_latin1` (ASCII) / stack-buffered `napi_create_string_utf16` (non-ASCII), batches array inputs in one native call (`transliterateManyById`), and sends typing keystrokes as a single `u32` code point writing counts into a reused `Uint32Array(2)`.
 - **WASM (`lipilekhika/wasm`):** Passes integer script IDs and encodes plain inputs directly into a reused linear-memory scratch buffer (`TextEncoder.encodeInto` → `wasm_transliterate_buf` → `TextDecoder.decode`), cutting per-pass GC allocations by ~4.8× (`23.7 → 5.0 MB` p75) and compiled with `wasm-opt -O3`.
@@ -193,13 +200,13 @@ Shipped native **N-API** (`release_js.yml`, all 9 targets) and **Python** (`rele
 
 | Target | Workload | Standard release (`lto`, `cgu=1`) | LLVM PGO | Gain | Shipped in release? |
 |---|---|---:|---:|---:|---|
-| **Rust core** *(Criterion)* | Transliteration | 11.94 ms | **11.25 ms** | **−5.8%** | No *(user's `cargo build`)* |
-| **Rust core** *(Criterion)* | Typing (`Normal`) | 57.27 ms | **49.81 ms** | **−13.0%** | No *(user's `cargo build`)* |
-| **N-API, Node.js** *(mitata)* | Transliteration | 18.93 ms | **17.77 ms** | **−6.1%** | **Yes** (`release_js.yml`) |
-| **N-API, Node.js** *(mitata)* | Typing (`Normal`) | 186.11 ms | **172.41 ms** | **−7.4%** | **Yes** (`release_js.yml`) |
-| **Python (PyO3)** *(pytest-bench)* | Transliteration | 20.08 ms | **19.09 ms** | **−4.9%** | **Yes** (`release_python.yml`) |
-| **Python (PyO3)** *(pytest-bench)* | Typing (`Normal`) | 180.71 ms | **167.74 ms** | **−7.2%** | **Yes** (`release_python.yml`) |
-| **WASM** *(Node, `wasm-opt -O3`)* | Transliteration | **21.34 ms** *(med)* | 21.74 ms *(med)* | +1.9% *(+6 KB raw / +1.5 KB gz)* | **Skipped** |
+| **Rust core** *(Criterion)* | Transliteration | 11.11 ms | **10.87 ms** | **−2.2%** | No *(user's `cargo build`)* |
+| **Rust core** *(Criterion)* | Typing (`Normal`) | 25.43 ms | **22.59 ms** | **−11.2%** | No *(user's `cargo build`)* |
+| **N-API, Node.js** *(mitata)* | Transliteration | 18.26 ms | **17.34 ms** | **−5.0%** | **Yes** (`release_js.yml`) |
+| **N-API, Node.js** *(mitata)* | Typing (`Normal`) | 159.63 ms | **145.03 ms** | **−9.1%** | **Yes** (`release_js.yml`) |
+| **Python (PyO3)** *(pytest-bench)* | Transliteration | 19.30 ms | **18.40 ms** | **−4.7%** | **Yes** (`release_python.yml`) |
+| **Python (PyO3)** *(pytest-bench)* | Typing (`Normal`) | 149.68 ms | **136.32 ms** | **−8.9%** | **Yes** (`release_python.yml`) |
+| **WASM** *(Node, `wasm-opt -O3`, measured at #249)* | Transliteration | **21.34 ms** *(med)* | 21.74 ms *(med)* | +1.9% *(+6 KB raw / +1.5 KB gz)* | **Skipped** |
 
 ### Intentionally Skipped
 
@@ -219,5 +226,6 @@ Shipped native **N-API** (`release_js.yml`, all 9 targets) and **Python** (`rele
 | Streaming fast paths + compact trie ([#247](https://github.com/shubhattin/lipilekhika/pull/247)) | 11.9 ms | 47.2 ms | 36.1 ms | Combined char tables, 2-slot inline trie, flat metadata, packed 3-byte context, zero-cursor streaming loops |
 | Zero-copy script data ([#248](https://github.com/shubhattin/lipilekhika/pull/248)) | 11.7 ms | 47.2 ms | 36.4 ms | Rust reads `lipi_data.bin` in place: first call ~2.4 → ~0.1 ms, 24,960 → 5 allocs, WASM gzip 108 → 96 KB |
 | Binding FFI fast paths + LLVM PGO ([#249](https://github.com/shubhattin/lipilekhika/pull/249)) | 11.9 ms *(11.3 PGO)* | 40.4 ms | **17.5 ms** | N-API UTF-16/Latin-1 & codepoint typing (2.08× translit, 1.97× typing), WASM scratch buffer + `-O3` (`35 → 26 ms`), Kotlin JNI UTF-16/script-ID (`18.8 ms`), PyO3 & LLVM PGO release builds |
+| Checkpointed typing + `Other → Other` path ([#252](https://github.com/shubhattin/lipilekhika/pull/252)) | **11.2 ms** *(10.9 PGO)* | 40.4 ms | 17.6 ms | Rust typing `57.3 → 25.6 ms` (2.2×, `O(1)` work per key), Brahmic-first char lookup, `0xE0` UTF-8 fast path, `Other → Other` streaming loop; ideas brought over from the Zig port |
 
 *(Earlier corpus had 8,879 cases vs 9,778 today after adding IAST/ITRANS/HK/SLP1.)*

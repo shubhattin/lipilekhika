@@ -31,9 +31,10 @@
 use super::context::{ContextMode, TransliterateCtx, context_text_of_match};
 use super::custom_rules::apply_custom_replace_rules;
 use super::helpers::{
-    self, InputTextCursor, PrevContextBuilder, ResultStringBuilder, ZWJ, ZWNJ, char_eq_str,
-    decode_utf8_unchecked, emit_krama_pieces, is_fully_read_krama, is_latin_combining_mark,
-    is_script_tamil_ext, is_skip_char, is_ta_ext_superscript_tail, is_vedic_svara_tail,
+    self, InputTextCursor, OM_KRAMA_INDEX, PrevContextBuilder, ResultStringBuilder, ZWJ, ZWNJ,
+    char_eq_str, decode_utf8_brahmic_unchecked, decode_utf8_unchecked, emit_krama_pieces,
+    is_fully_read_krama, is_latin_combining_mark, is_script_tamil_ext, is_skip_char,
+    is_standard_scheme, is_ta_ext_superscript_tail, is_vedic_svara_tail, is_word_char,
     push_krama_index_fast, push_krama_meta_fast, push_str_small, with_tail,
 };
 use super::matcher::only_read_in_longer_text;
@@ -637,7 +638,7 @@ fn transliterate_brahmic_to_brahmic_fast(
     let mut byte_pos = 0usize;
     while byte_pos < len {
         // SAFETY: `byte_pos < len` and always advances by valid UTF-8 char lengths.
-        let (ch, ch_len) = unsafe { decode_utf8_unchecked(bytes, byte_pos) };
+        let (ch, ch_len) = unsafe { decode_utf8_brahmic_unchecked(bytes, byte_pos) };
 
         if !use_native_numerals && ch.is_ascii_digit() {
             out.push(ch);
@@ -645,7 +646,7 @@ fn transliterate_brahmic_to_brahmic_fast(
             continue;
         }
 
-        let raw = from_combined.get_raw(ch);
+        let raw = from_combined.get_raw_brahmic(ch);
         if raw >= DIRECT_KRAMA_FLAG {
             if raw < SKIP_CHAR_TAG {
                 let krama_idx = (raw & !DIRECT_KRAMA_FLAG) as usize;
@@ -670,7 +671,7 @@ fn transliterate_brahmic_to_brahmic_fast(
         let mut scan_pos = byte_pos + ch_len;
         let mut entry = from_compact[match_index];
         while entry.has_transitions() && scan_pos < len {
-            let (next_ch, next_len) = unsafe { decode_utf8_unchecked(bytes, scan_pos) };
+            let (next_ch, next_len) = unsafe { decode_utf8_brahmic_unchecked(bytes, scan_pos) };
             if let Some(next_idx) = entry.next_target(next_ch, from_overflow) {
                 match_index = next_idx;
                 scan_pos += next_len;
@@ -767,14 +768,50 @@ fn nfd_split_before_marked_letter_str(
     Some(head_index)
 }
 
+/// Where an incremental (typing) transliteration can resume: the state right before the last
+/// token of the input, which the next key can still change. Everything before it is settled.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct TypingCheckpoint {
+    /// byte position of the token in the input
+    pub(crate) in_pos: usize,
+    /// length of the output before the token
+    pub(crate) out_len: usize,
+    /// the context before the token
+    pub(crate) prev_ctx: PrevContextBuilder,
+}
+
+/// Result of the streaming fast paths that can resume from a [`TypingCheckpoint`]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CheckpointResult {
+    pub(crate) context_length: usize,
+    /// The checkpoint at the start of the last token (only with `TRACK_CHECKPOINT`). Its
+    /// `out_len` is relative to the output of this call (which starts at `start_pos`).
+    pub(crate) checkpoint: TypingCheckpoint,
+}
+
 /// Fast path for plain Other -> Brahmic transliteration (no custom rules, not Tamil-Extended,
 /// no Sinhala conjunct-enabling halant), specialized for both one-shot (`TYPING_MODE = false`)
 /// and typing emulation (`TYPING_MODE = true`). Zero cursor allocation, direct UTF-8 streaming,
 /// single combined lookup table, compact 24-byte trie table, and register-resident `PrevContextBuilder`.
+///
+/// - `DEFAULT_OPTS`: `use_native_numerals` is `true` and `include_inherent_vowel` is `false` (the
+///   arguments are ignored), which removes their checks from the loop.
+/// - `start_pos` / `start_prev_ctx`: the transliteration starts at this byte of `text` with this
+///   context (a [`TypingCheckpoint`]); `out` gets only the output from there.
+/// - `TRACK_CHECKPOINT`: returns the checkpoint before the last token of `text`. A token is read
+///   only from the text from its start (the longest match never looks back), and a vowel
+///   retraction (`kAUM`) happens on a prefix of the match, so the next key can only change the
+///   last token: a match which got to the end of the text is the last token.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn transliterate_other_to_brahmic_fast<const TYPING_MODE: bool>(
+pub(crate) fn transliterate_other_to_brahmic_fast<
+    const TYPING_MODE: bool,
+    const TRACK_CHECKPOINT: bool,
+    const DEFAULT_OPTS: bool,
+>(
     text: &str,
+    start_pos: usize,
+    start_prev_ctx: PrevContextBuilder,
     from_script_data: &ScriptData,
     to_script_data: &ScriptData,
     halant: &str,
@@ -782,8 +819,10 @@ pub(crate) fn transliterate_other_to_brahmic_fast<const TYPING_MODE: bool>(
     use_native_numerals: bool,
     include_inherent_vowel: bool,
     mut out: String,
-) -> TransliterationOutput {
-    let result_capacity = text.len().saturating_mul(3).saturating_add(8);
+) -> (String, CheckpointResult) {
+    let use_native_numerals = DEFAULT_OPTS || use_native_numerals;
+    let include_inherent_vowel = !DEFAULT_OPTS && include_inherent_vowel;
+    let result_capacity = (text.len() - start_pos).saturating_mul(3).saturating_add(8);
     if out.capacity() == 0 {
         out = String::with_capacity(result_capacity);
     } else {
@@ -815,7 +854,12 @@ pub(crate) fn transliterate_other_to_brahmic_fast<const TYPING_MODE: bool>(
     let to_blob = &to_script_data.krama_text_blob;
     let to_meta = &to_script_data.krama_meta;
 
-    let mut prev_context = PrevContextBuilder::new();
+    let mut prev_context = start_prev_ctx;
+    let mut checkpoint = TypingCheckpoint {
+        in_pos: start_pos,
+        out_len: 0,
+        prev_ctx: start_prev_ctx,
+    };
 
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
@@ -871,10 +915,18 @@ pub(crate) fn transliterate_other_to_brahmic_fast<const TYPING_MODE: bool>(
     const DIGIT_STRS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
     let bytes = text.as_bytes();
     let len = bytes.len();
-    let mut byte_pos = 0usize;
+    let mut byte_pos = start_pos;
 
     while byte_pos < len {
-        // SAFETY: `byte_pos < len` and always advances by valid UTF-8 char lengths.
+        if TRACK_CHECKPOINT {
+            checkpoint = TypingCheckpoint {
+                in_pos: byte_pos,
+                out_len: out.len(),
+                prev_ctx: prev_context,
+            };
+        }
+        // SAFETY: `byte_pos < len` and always advances by valid UTF-8 char lengths
+        // (`start_pos` is a char boundary: a checkpoint is at the start of a token).
         let (ch, ch_len) = unsafe { decode_utf8_unchecked(bytes, byte_pos) };
 
         if !use_native_numerals && ch.is_ascii_digit() {
@@ -1190,10 +1242,342 @@ pub(crate) fn transliterate_other_to_brahmic_fast<const TYPING_MODE: bool>(
         push_str_small(&mut out, halant);
     }
 
-    TransliterationOutput {
-        output: out,
-        context_length: prev_context.length(),
+    (
+        out,
+        CheckpointResult {
+            context_length: prev_context.length(),
+            checkpoint,
+        },
+    )
+}
+
+/// ॐ inside a word (`split_om_inside_word` of the matcher) directly over `&str`: the longest
+/// fully read part of the text of the ॐ match `match_index` at `byte_pos`, when the character
+/// before is a letter (cold path: only runs for a match of ॐ).
+#[inline(never)]
+fn split_om_inside_word_str(
+    lookup_data: &ScriptData,
+    text_to_krama_map: &MapTable,
+    use_typing_map: bool,
+    match_index: usize,
+    text: &str,
+    byte_pos: usize,
+) -> Option<usize> {
+    // SAFETY: `byte_pos` is a char boundary of `text`.
+    let prev = unsafe { text.get_unchecked(..byte_pos) }
+        .chars()
+        .next_back()?;
+    if !is_word_char(prev) || text_to_krama_map.krama(match_index) != Some(&[OM_KRAMA_INDEX]) {
+        return None;
     }
+    let matched_text = text_to_krama_map.text(match_index);
+    matched_text
+        .char_indices()
+        .rev()
+        .map(|(end, _)| end)
+        .filter(|&end| end > 0)
+        .find_map(|end| {
+            lookup_data
+                .text_to_krama_map_index(&matched_text[..end], use_typing_map)
+                .filter(|&index| is_fully_read_krama(text_to_krama_map.krama(index)))
+        })
+}
+
+/// Fast path for plain Other -> Other transliteration (no custom rules, not to `Normal` with
+/// `preserve_specific_chars`, no `use_typing_chars`): one-shot (`TYPING_MODE = false`, no
+/// context) and typing into an `other` script (`TYPING_MODE = true`, `TypingToOther`: only the
+/// typing context clear is used, there is no halant or inherent vowel).
+///
+/// `start_pos`, `start_prev_ctx` and `TRACK_CHECKPOINT` are as in
+/// [`transliterate_other_to_brahmic_fast`]. ॐ inside a word is split after the longest match,
+/// which can change when the next key extends the match: the checkpoint is not moved past a
+/// match that got to the end of the text.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn transliterate_other_to_other_fast<
+    const TYPING_MODE: bool,
+    const TRACK_CHECKPOINT: bool,
+>(
+    text: &str,
+    start_pos: usize,
+    start_prev_ctx: PrevContextBuilder,
+    from_script_data: &ScriptData,
+    to_script_data: &ScriptData,
+    use_native_numerals: bool,
+    om_only_at_word_start: bool,
+    mut out: String,
+) -> (String, CheckpointResult) {
+    let tail_len = text.len() - start_pos;
+    let cap = tail_len.saturating_add(tail_len >> 1).saturating_add(8);
+    if out.capacity() == 0 {
+        out = String::with_capacity(cap);
+    } else {
+        out.clear();
+        out.reserve(cap);
+    }
+
+    let lookup_data = if TYPING_MODE {
+        to_script_data
+    } else {
+        from_script_data
+    };
+    let combined = if TYPING_MODE {
+        &to_script_data.typing_combined_char_lookup
+    } else {
+        &from_script_data.combined_char_lookup
+    };
+    let compact_map = if TYPING_MODE {
+        &to_script_data.compact_typing_map
+    } else {
+        &from_script_data.compact_map
+    };
+    let overflow = &lookup_data.overflow_transitions;
+    let text_to_krama_map = if TYPING_MODE {
+        &to_script_data.typing_text_to_krama_map
+    } else {
+        &from_script_data.text_to_krama_map
+    };
+    let to_blob = &to_script_data.krama_text_blob;
+    let to_meta = &to_script_data.krama_meta;
+
+    // typing: the context clear of `update_prev_context` (only its length is returned, the
+    // kinds matter for a custom typing character); one-shot: no context
+    let mut prev_context = if TYPING_MODE {
+        start_prev_ctx
+    } else {
+        PrevContextBuilder::new()
+    };
+    let mut checkpoint = TypingCheckpoint {
+        in_pos: start_pos,
+        out_len: 0,
+        prev_ctx: prev_context,
+    };
+    let mut checkpoint_frozen = false;
+
+    #[inline(always)]
+    fn typing_update(
+        prev_context: &mut PrevContextBuilder,
+        item_text: &str,
+        item_meta: ListMeta,
+        has_next: bool,
+    ) {
+        if item_meta.kind == Some(ListKind::Anya) {
+            prev_context.clear_if_vyanjana_matra();
+        }
+        if !has_next && item_meta.kind != Some(ListKind::Vyanjana) {
+            prev_context.clear();
+        } else {
+            prev_context.push(Some(item_text), item_meta.kind, false);
+        }
+    }
+
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut byte_pos = start_pos;
+
+    while byte_pos < len {
+        if TRACK_CHECKPOINT && !checkpoint_frozen {
+            checkpoint = TypingCheckpoint {
+                in_pos: byte_pos,
+                out_len: out.len(),
+                prev_ctx: prev_context,
+            };
+        }
+        // SAFETY: `byte_pos < len` and always advances by valid UTF-8 char lengths.
+        let (ch, ch_len) = unsafe { decode_utf8_unchecked(bytes, byte_pos) };
+
+        if !use_native_numerals && ch.is_ascii_digit() {
+            if TYPING_MODE {
+                prev_context.clear();
+            }
+            out.push(ch);
+            byte_pos += 1;
+            continue;
+        }
+
+        let raw = combined.get_raw(ch);
+        if raw >= DIRECT_KRAMA_FLAG {
+            // a direct krama (Step 2 without a match), a skip char, or an unknown char: all of
+            // them end the typing context
+            if TYPING_MODE {
+                prev_context.clear();
+            }
+            if raw < SKIP_CHAR_TAG {
+                let krama_idx = (raw & !DIRECT_KRAMA_FLAG) as usize;
+                if let Some(&km) = to_meta.get(krama_idx) {
+                    push_krama_meta_fast(&mut out, to_blob, km);
+                }
+            } else {
+                // SAFETY: `byte_pos..byte_pos + ch_len` is the exact UTF-8 span of `ch`.
+                push_str_small(&mut out, unsafe {
+                    text.get_unchecked(byte_pos..byte_pos + ch_len)
+                });
+            }
+            byte_pos += ch_len;
+            continue;
+        }
+
+        // Step 1 longest-match trie walk using the compact 24-byte table.
+        let mut match_index = raw as usize;
+        let mut entry = compact_map[match_index];
+        let mut scan_pos = byte_pos + ch_len;
+        if entry.has_transitions() && scan_pos < len {
+            loop {
+                if scan_pos < len {
+                    let has_trans = entry.has_transitions();
+                    let is_multi = scan_pos > byte_pos + ch_len;
+                    if has_trans || is_multi {
+                        let (next_ch, next_len) = unsafe { decode_utf8_unchecked(bytes, scan_pos) };
+                        if has_trans && let Some(next_idx) = entry.next_target(next_ch, overflow) {
+                            match_index = next_idx;
+                            scan_pos += next_len;
+                            entry = compact_map[match_index];
+                            continue;
+                        }
+                        if is_multi
+                            && is_latin_combining_mark(next_ch)
+                            && let Some(head_index) = nfd_split_before_marked_letter_str(
+                                lookup_data,
+                                text_to_krama_map,
+                                TYPING_MODE,
+                                match_index,
+                                unsafe { text.get_unchecked(byte_pos..scan_pos) },
+                                next_ch,
+                            )
+                        {
+                            match_index = head_index;
+                            scan_pos = byte_pos + text_to_krama_map.text(head_index).len();
+                            entry = compact_map[match_index];
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        if TRACK_CHECKPOINT && scan_pos == len {
+            // the next key can extend this match, the ones after it (a split ॐ) are not settled
+            checkpoint_frozen = true;
+        }
+
+        if om_only_at_word_start
+            && entry.single_krama == OM_KRAMA_INDEX
+            && byte_pos > 0
+            && let Some(part_index) = split_om_inside_word_str(
+                lookup_data,
+                text_to_krama_map,
+                TYPING_MODE,
+                match_index,
+                text,
+                byte_pos,
+            )
+        {
+            match_index = part_index;
+            scan_pos = byte_pos + text_to_krama_map.text(part_index).len();
+            entry = compact_map[match_index];
+        }
+
+        // SAFETY: `byte_pos..scan_pos` is a span of whole chars of `text`.
+        let match_slice = unsafe { text.get_unchecked(byte_pos..scan_pos) };
+        byte_pos = scan_pos;
+
+        if TYPING_MODE
+            && entry.custom_back_ref >= 0
+            && (entry.custom_back_ref as usize) < to_script_data.custom_script_chars_arr.len()
+        {
+            let custom_item = to_script_data
+                .custom_script_chars_arr
+                .at(entry.custom_back_ref as usize);
+            let list_meta = custom_item
+                .1
+                .map_or(ListMeta::EMPTY, |li| to_script_data.list_meta_of(li));
+            typing_update(&mut prev_context, match_slice, list_meta, entry.has_next());
+            push_str_small(&mut out, custom_item.0);
+            continue;
+        }
+
+        if entry.single_krama >= 0 {
+            if TYPING_MODE {
+                typing_update(
+                    &mut prev_context,
+                    match_slice,
+                    ListMeta::EMPTY,
+                    entry.has_next(),
+                );
+            }
+            if let Some(&km) = to_meta.get(entry.single_krama as usize) {
+                push_krama_meta_fast(&mut out, to_blob, km);
+            }
+            continue;
+        }
+
+        match entry.krama_kind {
+            KramaKind::HasOutput => {
+                if TYPING_MODE {
+                    typing_update(
+                        &mut prev_context,
+                        match_slice,
+                        ListMeta::EMPTY,
+                        entry.has_next(),
+                    );
+                }
+                if let Some(krama) = text_to_krama_map.krama(match_index) {
+                    for &k in krama {
+                        if k >= 0 {
+                            push_krama_index_fast(&mut out, to_script_data, k as usize);
+                        }
+                    }
+                }
+            }
+            KramaKind::PrefixOnly => {
+                if TYPING_MODE {
+                    typing_update(
+                        &mut prev_context,
+                        match_slice,
+                        ListMeta::EMPTY,
+                        entry.has_next(),
+                    );
+                }
+                push_str_small(&mut out, match_slice);
+            }
+            KramaKind::None => {
+                if entry.fallback_krama_idx >= 0 {
+                    if TYPING_MODE {
+                        typing_update(
+                            &mut prev_context,
+                            match_slice,
+                            ListMeta::EMPTY,
+                            entry.has_next(),
+                        );
+                    }
+                    push_krama_index_fast(
+                        &mut out,
+                        to_script_data,
+                        entry.fallback_krama_idx as usize,
+                    );
+                } else {
+                    if TYPING_MODE {
+                        prev_context.clear();
+                    }
+                    push_str_small(&mut out, match_slice);
+                }
+            }
+        }
+    }
+
+    if TYPING_MODE {
+        prev_context.clear_if_vyanjana_matra();
+    }
+    (
+        out,
+        CheckpointResult {
+            context_length: if TYPING_MODE {
+                prev_context.length()
+            } else {
+                0
+            },
+            checkpoint,
+        },
+    )
 }
 
 /// Fast path for plain Brahmic -> Other transliteration (no custom rules, not Tamil-Extended,
@@ -1259,7 +1643,7 @@ fn transliterate_brahmic_to_other_fast(
 
     while byte_pos < len {
         // SAFETY: `byte_pos < len` and always advances by valid UTF-8 char lengths.
-        let (ch, ch_len) = unsafe { decode_utf8_unchecked(bytes, byte_pos) };
+        let (ch, ch_len) = unsafe { decode_utf8_brahmic_unchecked(bytes, byte_pos) };
 
         if !use_native_numerals && ch.is_ascii_digit() {
             let digit_str = DIGIT_STRS[(ch as u8 - b'0') as usize];
@@ -1277,7 +1661,7 @@ fn transliterate_brahmic_to_other_fast(
             continue;
         }
 
-        let raw = from_combined.get_raw(ch);
+        let raw = from_combined.get_raw_brahmic(ch);
         if raw >= DIRECT_KRAMA_FLAG {
             if raw < SKIP_CHAR_TAG {
                 let ch_slice = unsafe { text.get_unchecked(byte_pos..byte_pos + ch_len) };
@@ -1334,7 +1718,7 @@ fn transliterate_brahmic_to_other_fast(
         let mut scan_pos = byte_pos + ch_len;
         let mut entry = from_compact[match_index];
         while entry.has_transitions() && scan_pos < len {
-            let (next_ch, next_len) = unsafe { decode_utf8_unchecked(bytes, scan_pos) };
+            let (next_ch, next_len) = unsafe { decode_utf8_brahmic_unchecked(bytes, scan_pos) };
             if let Some(next_idx) = entry.next_target(next_ch, from_overflow) {
                 match_index = next_idx;
                 scan_pos += next_len;
@@ -1583,11 +1967,58 @@ pub fn transliterate_text_core_with(
                     buffers.take_out(),
                 );
             }
-            ContextMode::OtherToBrahmic => {
+            ContextMode::None
+                if matches!(from_script_data, ScriptData::Other { .. })
+                    && matches!(to_script_data, ScriptData::Other { .. })
+                    && !opts.typing_mode
+                    && !trans_options.normal_to_all_use_typing_chars
+                    && !(trans_options.all_to_normal_preserve_specific_chars
+                        && *to_script == ScriptListEnum::Normal) =>
+            {
+                let om_only_at_word_start =
+                    is_standard_scheme(from_script) || is_standard_scheme(to_script);
+                let (output, res) = transliterate_other_to_other_fast::<false, false>(
+                    text.as_ref(),
+                    0,
+                    PrevContextBuilder::new(),
+                    from_script_data,
+                    to_script_data,
+                    opts.use_native_numerals,
+                    om_only_at_word_start,
+                    buffers.take_out(),
+                );
+                return TransliterationOutput {
+                    output,
+                    context_length: res.context_length,
+                };
+            }
+            ContextMode::TypingToOther if *to_script != ScriptListEnum::Normal => {
+                let om_only_at_word_start =
+                    is_standard_scheme(from_script) || is_standard_scheme(to_script);
+                let (output, res) = transliterate_other_to_other_fast::<true, true>(
+                    text.as_ref(),
+                    0,
+                    PrevContextBuilder::new(),
+                    from_script_data,
+                    to_script_data,
+                    opts.use_native_numerals,
+                    om_only_at_word_start,
+                    buffers.take_out(),
+                );
+                return TransliterationOutput {
+                    output,
+                    context_length: res.context_length,
+                };
+            }
+            ContextMode::OtherToBrahmic
+                if opts.typing_mode || !trans_options.normal_to_all_use_typing_chars =>
+            {
                 if let ScriptData::Brahmic { halant, nuqta, .. } = to_script_data {
-                    if opts.typing_mode {
-                        return transliterate_other_to_brahmic_fast::<true>(
+                    let (output, res) = if opts.typing_mode {
+                        transliterate_other_to_brahmic_fast::<true, true, false>(
                             text.as_ref(),
+                            0,
+                            PrevContextBuilder::new(),
                             from_script_data,
                             to_script_data,
                             halant,
@@ -1595,10 +2026,12 @@ pub fn transliterate_text_core_with(
                             opts.use_native_numerals,
                             opts.include_inherent_vowel,
                             buffers.take_out(),
-                        );
-                    } else if !trans_options.normal_to_all_use_typing_chars {
-                        return transliterate_other_to_brahmic_fast::<false>(
+                        )
+                    } else {
+                        transliterate_other_to_brahmic_fast::<false, false, false>(
                             text.as_ref(),
+                            0,
+                            PrevContextBuilder::new(),
                             from_script_data,
                             to_script_data,
                             halant,
@@ -1606,8 +2039,12 @@ pub fn transliterate_text_core_with(
                             opts.use_native_numerals,
                             opts.include_inherent_vowel,
                             buffers.take_out(),
-                        );
-                    }
+                        )
+                    };
+                    return TransliterationOutput {
+                        output,
+                        context_length: res.context_length,
+                    };
                 }
             }
             ContextMode::BrahmicToOther
@@ -1753,10 +2190,84 @@ pub fn transliterate_text(
     )
 }
 
+/// The generic cursor path without the fast paths, with the default options and no custom
+/// rules: the reference the fast paths are tested against.
+#[cfg(test)]
+pub(crate) fn transliterate_generic(
+    text: &str,
+    from: ScriptListEnum,
+    to: ScriptListEnum,
+    opts: TransliterationFnOptions,
+) -> TransliterationOutput {
+    let from_data = ScriptData::get_script_data(&from);
+    let to_data = ScriptData::get_script_data(&to);
+    let trans_options = CustomOptions::default();
+    let custom_rules: &[&crate::script_data::Rule] = &[];
+    let prepared = if opts.typing_mode && from == ScriptListEnum::Normal {
+        helpers::apply_typing_input_aliases(text, &to)
+    } else {
+        Cow::Borrowed(text)
+    };
+    let mode = ContextMode::of(&from, from_data, to_data, opts.typing_mode);
+    let cap = if mode == ContextMode::OtherToBrahmic {
+        prepared.len() * 3
+    } else {
+        prepared.len()
+    };
+    let mut result = ResultStringBuilder::new_in(String::new(), cap, false);
+    let mut cursor = InputTextCursor::new_in(prepared.as_ref(), alloc::vec::Vec::new());
+    let mut prev_context = PrevContextBuilder::new();
+    let mut ctx = TransliterateCtx::new(
+        mode,
+        &from,
+        &to,
+        from_data,
+        to_data,
+        &trans_options,
+        custom_rules,
+        opts,
+        &mut cursor,
+        &mut result,
+        &mut prev_context,
+    );
+    let chars_len = ctx.cursor.char_count();
+    while ctx.cursor.pos() < chars_len {
+        let text_index = ctx.cursor.pos();
+        let Some(ch) = ctx.cursor.peek() else {
+            break;
+        };
+        if ctx.skip_consumed_ta_ext_superscript(text_index) {
+            continue;
+        }
+        if ctx.emit_passthrough_char(ch, text_index) {
+            continue;
+        }
+        let text_match = ctx.match_text_to_krama(ch, text_index);
+        if let Some(superscript) = text_match.superscript {
+            ctx.ta_ext_skip_index = superscript.index as isize;
+        }
+        match text_match.index {
+            Some(match_index) => {
+                let detached = text_match.superscript.is_some_and(|s| s.detached);
+                if ctx.emit_match(match_index, detached) {
+                    continue;
+                }
+            }
+            None => ctx.cursor.advance(1),
+        }
+        ctx.emit_krama_char(ch, text_match.index);
+    }
+    ctx.flush_prev_context();
+    let context_length = ctx.prev_context.length();
+    TransliterationOutput {
+        output: result.into_string(),
+        context_length,
+    }
+}
+
 #[cfg(test)]
 mod fast_path_parity_tests {
     use super::*;
-    use crate::custom_options::CustomOptions;
     use crate::scripts::ScriptListEnum;
 
     fn run_generic(
@@ -1765,70 +2276,7 @@ mod fast_path_parity_tests {
         to: ScriptListEnum,
         opts: TransliterationFnOptions,
     ) -> TransliterationOutput {
-        let from_data = ScriptData::get_script_data(&from);
-        let to_data = ScriptData::get_script_data(&to);
-        let trans_options = CustomOptions::default();
-        let custom_rules: &[&crate::script_data::Rule] = &[];
-        let prepared = if opts.typing_mode && from == ScriptListEnum::Normal {
-            helpers::apply_typing_input_aliases(text, &to)
-        } else {
-            Cow::Borrowed(text)
-        };
-        let mode = ContextMode::of(&from, from_data, to_data, opts.typing_mode);
-        let cap = if mode == ContextMode::OtherToBrahmic {
-            prepared.len() * 3
-        } else {
-            prepared.len()
-        };
-        let mut result = ResultStringBuilder::new_in(String::new(), cap, false);
-        let mut cursor = InputTextCursor::new_in(prepared.as_ref(), alloc::vec::Vec::new());
-        let mut prev_context = PrevContextBuilder::new();
-        let mut ctx = TransliterateCtx::new(
-            mode,
-            &from,
-            &to,
-            from_data,
-            to_data,
-            &trans_options,
-            custom_rules,
-            opts,
-            &mut cursor,
-            &mut result,
-            &mut prev_context,
-        );
-        let chars_len = ctx.cursor.char_count();
-        while ctx.cursor.pos() < chars_len {
-            let text_index = ctx.cursor.pos();
-            let Some(ch) = ctx.cursor.peek() else {
-                break;
-            };
-            if ctx.skip_consumed_ta_ext_superscript(text_index) {
-                continue;
-            }
-            if ctx.emit_passthrough_char(ch, text_index) {
-                continue;
-            }
-            let text_match = ctx.match_text_to_krama(ch, text_index);
-            if let Some(superscript) = text_match.superscript {
-                ctx.ta_ext_skip_index = superscript.index as isize;
-            }
-            match text_match.index {
-                Some(match_index) => {
-                    let detached = text_match.superscript.is_some_and(|s| s.detached);
-                    if ctx.emit_match(match_index, detached) {
-                        continue;
-                    }
-                }
-                None => ctx.cursor.advance(1),
-            }
-            ctx.emit_krama_char(ch, text_match.index);
-        }
-        ctx.flush_prev_context();
-        let context_length = ctx.prev_context.length();
-        TransliterationOutput {
-            output: result.into_string(),
-            context_length,
-        }
+        transliterate_generic(text, from, to, opts)
     }
 
     #[test]
@@ -1895,6 +2343,49 @@ mod fast_path_parity_tests {
                 ScriptListEnum::Brahmi,
                 &["namaskAraH shaGkhaH k.A1 123"],
             ),
+            (
+                ScriptListEnum::Normal,
+                ScriptListEnum::Iast,
+                &[
+                    "namaskAraH AUM logoM kRShNa shh chh aiI .L 123",
+                    "ka\u{0069}\u{0304} k\u{0068}\u{0323} ~ !@ jAUM",
+                ],
+            ),
+            (
+                ScriptListEnum::Normal,
+                ScriptListEnum::Romanized,
+                &["namaskAraH shh sh^ chh aiI .L 123 AUM"],
+            ),
+            (
+                ScriptListEnum::Normal,
+                ScriptListEnum::Itrans,
+                &["namaskAraH AUM kRShNa 123 x"],
+            ),
+            (
+                ScriptListEnum::Normal,
+                ScriptListEnum::Normal,
+                &["namaskAraH AUM x kSh 123"],
+            ),
+            (
+                ScriptListEnum::Iast,
+                ScriptListEnum::Normal,
+                &["saṃskṛtam Kṛṣṇa oṃ logoṃ ka\u{0069}\u{0304} k\u{0068}\u{0323} 123 ~"],
+            ),
+            (
+                ScriptListEnum::Slp1,
+                ScriptListEnum::Iast,
+                &["jAUM saMskftam OM kfzRa 123"],
+            ),
+            (
+                ScriptListEnum::HarvardKyoto,
+                ScriptListEnum::Itrans,
+                &["kRSNa ~a OM 123"],
+            ),
+            (
+                ScriptListEnum::Romanized,
+                ScriptListEnum::Slp1,
+                &["saṁskr̥tam kr̥ṣṇa ōm 123"],
+            ),
         ];
 
         for &(from, to, inputs) in pairs {
@@ -1921,6 +2412,149 @@ mod fast_path_parity_tests {
                             );
                         }
                     }
+                }
+            }
+        }
+    }
+
+    fn all_scripts() -> Vec<ScriptListEnum> {
+        (1..=u8::MAX)
+            .filter_map(crate::scripts::Script::from_id)
+            .map(ScriptListEnum::from)
+            .collect()
+    }
+
+    fn assert_fast_matches_generic(
+        text: &str,
+        from: ScriptListEnum,
+        to: ScriptListEnum,
+        opts: TransliterationFnOptions,
+    ) {
+        let fast = transliterate_text(text, from, to, None, Some(opts));
+        let generic = run_generic(text, from, to, opts);
+        assert_eq!(
+            (fast.output.as_str(), fast.context_length),
+            (generic.output.as_str(), generic.context_length),
+            "mismatch {from:?}->{to:?} opts={opts:?} input={text:?}"
+        );
+    }
+
+    /// The inputs of the YAML test data without options, as (from, to, input)
+    fn yaml_inputs() -> Vec<(String, String, String)> {
+        use serde_yaml_ng as yaml;
+        use std::path::{Path, PathBuf};
+
+        #[derive(serde::Deserialize)]
+        struct Case {
+            from: String,
+            to: String,
+            input: String,
+            #[serde(default)]
+            options: Option<serde_yaml_ng::Value>,
+        }
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|e| e == "yaml") {
+                    out.push(path);
+                }
+            }
+        }
+        let root =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test_data/transliteration");
+        let mut files = Vec::new();
+        walk(&root, &mut files);
+        files.sort();
+        assert!(
+            !files.is_empty(),
+            "no test data, run `bun run gen:test-data`"
+        );
+        let mut out = Vec::new();
+        for file in files {
+            let cases: Vec<Case> =
+                yaml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+            for case in cases {
+                if case.options.is_none() {
+                    out.push((case.from, case.to, case.input));
+                }
+            }
+        }
+        out
+    }
+
+    /// Every input of the test data (without options) through the fast paths and the generic
+    /// path; the `Normal` inputs also in typing mode into every script
+    #[test]
+    fn fast_paths_match_generic_path_on_test_data() {
+        use core::str::FromStr;
+        let scripts = all_scripts();
+        let mut count = 0usize;
+        for (from, to, input) in yaml_inputs() {
+            let from = ScriptListEnum::from(crate::scripts::Script::from_str(&from).unwrap());
+            let to = ScriptListEnum::from(crate::scripts::Script::from_str(&to).unwrap());
+            for (use_native_numerals, include_inherent_vowel) in
+                [(true, false), (false, false), (true, true)]
+            {
+                let opts = TransliterationFnOptions {
+                    typing_mode: false,
+                    use_native_numerals,
+                    include_inherent_vowel,
+                };
+                assert_fast_matches_generic(&input, from, to, opts);
+                count += 1;
+            }
+            if from == ScriptListEnum::Normal {
+                for &typing_to in &scripts {
+                    let opts = TransliterationFnOptions {
+                        typing_mode: true,
+                        ..Default::default()
+                    };
+                    assert_fast_matches_generic(&input, from, typing_to, opts);
+                    count += 1;
+                }
+            }
+        }
+        assert!(count > 10_000, "only {count} comparisons");
+    }
+
+    /// Random keys (from the typing map of each script) in typing mode, every prefix
+    #[test]
+    fn typing_fast_paths_match_generic_path_fuzz() {
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for to in all_scripts() {
+            let to_data = ScriptData::get_script_data(&to);
+            let map = to_data.typing_text_to_krama_map;
+            let mut keys: Vec<&str> = (0..map.len())
+                .map(|i| map.text(i))
+                .filter(|t| !t.is_empty())
+                .collect();
+            keys.extend([
+                " ", "a", "k", "x", "1", "~", ".", "\u{0304}", "\u{0323}", "AUM",
+            ]);
+            for _ in 0..300 {
+                let mut text = String::new();
+                for _ in 0..(1 + next() % 6) {
+                    text.push_str(keys[(next() % keys.len() as u64) as usize]);
+                }
+                for (use_native_numerals, include_inherent_vowel) in [(true, false), (false, true)]
+                {
+                    let opts = TransliterationFnOptions {
+                        typing_mode: true,
+                        use_native_numerals,
+                        include_inherent_vowel,
+                    };
+                    for (end, _) in text.char_indices().skip(1) {
+                        assert_fast_matches_generic(&text[..end], ScriptListEnum::Normal, to, opts);
+                    }
+                    assert_fast_matches_generic(&text, ScriptListEnum::Normal, to, opts);
                 }
             }
         }
