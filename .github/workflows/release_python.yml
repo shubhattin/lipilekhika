@@ -19,12 +19,10 @@ permissions:
   id-token: write
   contents: read
 
-# Stable ABI wheels (see packages/python/binding/Cargo.toml), two per OS/arch:
-# - abi3:  `cp310-abi3`, every GIL enabled CPython >= 3.10 (built with a 3.10 interpreter)
-# - abi3t: `cp315-abi3.abi3t` (PEP 803), the free-threaded and GIL enabled CPython >= 3.15
-env:
-  ABI3_ARGS: "--interpreter 3.10"
-  ABI3T_ARGS: "--interpreter 3.15 --no-default-features --features abi3t"
+# Wheels (see packages/python/binding/Cargo.toml), three per OS/arch (the `abi` matrix axis):
+# - abi3:   `cp310-abi3`, every GIL enabled CPython >= 3.10 (built with a 3.10 interpreter)
+# - abi3t:  `cp315-abi3.abi3t` (PEP 803), the free-threaded and GIL enabled CPython >= 3.15
+# - cp314t: `cp314-cp314t`, the free-threaded CPython 3.14 (no stable ABI before 3.15)
 
 jobs:
   # Job 1: Run tests to ensure quality before building
@@ -124,7 +122,7 @@ jobs:
           path: .pgo/python.profdata
           if-no-files-found: error
 
-  # Job 2: Build Linux wheels (x86_64 and aarch64; glibc and musl; abi3 and abi3t)
+  # Job 2: Build Linux wheels (x86_64 and aarch64; glibc and musl; abi3, abi3t and cp314t)
   build-linux:
     name: Build Linux (${{ matrix.libc }} ${{ matrix.target }} ${{ matrix.abi }})
     needs: test
@@ -133,7 +131,14 @@ jobs:
       matrix:
         target: [x86_64, aarch64]
         libc: [manylinux, musllinux]
-        abi: [abi3, abi3t]
+        abi: [abi3, abi3t, cp314t]
+        include:
+          - abi: abi3
+            args: --interpreter 3.10
+          - abi: abi3t
+            args: --interpreter 3.15 --no-default-features --features abi3t
+          - abi: cp314t
+            args: --interpreter 3.14t --no-default-features
     steps:
       - name: Checkout repo
         uses: actions/checkout@v7
@@ -161,7 +166,7 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
-          args: --release --out dist ${{ matrix.abi == 'abi3' && env.ABI3_ARGS || env.ABI3T_ARGS }}
+          args: --release --out dist ${{ matrix.args }}
           manylinux: ${{ matrix.libc == 'musllinux' && 'musllinux_1_2' || 'auto' }}
           working-directory: packages/python
           before-script-linux: |
@@ -186,7 +191,7 @@ jobs:
           name: wheels-linux-${{ matrix.libc }}-${{ matrix.target }}-${{ matrix.abi }}
           path: packages/python/dist
 
-  # Job 3: Build macOS wheels (x86_64 and aarch64; abi3 and abi3t)
+  # Job 3: Build macOS wheels (x86_64 and aarch64; abi3, abi3t and cp314t)
   build-macos:
     name: Build macOS (${{ matrix.target }} ${{ matrix.abi }})
     needs: test
@@ -194,7 +199,14 @@ jobs:
     strategy:
       matrix:
         target: [x86_64, aarch64]
-        abi: [abi3, abi3t]
+        abi: [abi3, abi3t, cp314t]
+        include:
+          - abi: abi3
+            args: --interpreter 3.10
+          - abi: abi3t
+            args: --interpreter 3.15 --no-default-features --features abi3t
+          - abi: cp314t
+            args: --interpreter 3.14t --no-default-features
     steps:
       - name: Checkout repo
         uses: actions/checkout@v7
@@ -212,12 +224,12 @@ jobs:
         with:
           targets: ${{ matrix.target == 'x86_64' && 'x86_64-apple-darwin' || 'aarch64-apple-darwin' }}
 
-      # the abi3t build needs a Python 3.15 (the abi3 build finds 3.10 as before)
-      - name: Setup Python 3.15
-        if: matrix.abi == 'abi3t'
+      # the abi3t / cp314t builds need a Python 3.15 / 3.14t (the abi3 build finds 3.10 as before)
+      - name: Setup Python (abi3t / cp314t build)
+        if: matrix.abi != 'abi3'
         uses: actions/setup-python@v6
         with:
-          python-version: "3.15"
+          python-version: ${{ matrix.abi == 'abi3t' && '3.15' || '3.14t' }}
 
       - name: Prepare Python package
         run: |
@@ -250,7 +262,7 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target == 'x86_64' && 'x86_64-apple-darwin' || 'aarch64-apple-darwin' }}
-          args: --release --out dist ${{ matrix.abi == 'abi3' && env.ABI3_ARGS || env.ABI3T_ARGS }}
+          args: --release --out dist ${{ matrix.args }}
           working-directory: packages/python
 
       - name: Upload wheels
@@ -259,15 +271,21 @@ jobs:
           name: wheels-macos-${{ matrix.target }}-${{ matrix.abi }}
           path: packages/python/dist
 
-  # Job 4: Build Windows wheels (x86_64 and aarch64; abi3 and abi3t)
+  # Job 4: Build Windows wheels (x86_64 and aarch64; abi3, abi3t and cp314t)
   build-windows:
     name: Build Windows (${{ matrix.target }} ${{ matrix.abi }})
     needs: test
     strategy:
       matrix:
         target: [x86_64, aarch64]
-        abi: [abi3, abi3t]
+        abi: [abi3, abi3t, cp314t]
         include:
+          - abi: abi3
+            args: --interpreter 3.10
+          - abi: abi3t
+            args: --interpreter 3.15 --no-default-features --features abi3t
+          - abi: cp314t
+            args: --interpreter 3.14t --no-default-features
           - target: x86_64
             runner: windows-latest
           - target: aarch64
@@ -290,12 +308,12 @@ jobs:
         with:
           targets: ${{ matrix.target == 'x86_64' && 'x86_64-pc-windows-msvc' || 'aarch64-pc-windows-msvc' }}
 
-      # the abi3t build needs a Python 3.15 (the abi3 build finds 3.10 as before)
-      - name: Setup Python 3.15
-        if: matrix.abi == 'abi3t'
+      # the abi3t / cp314t builds need a Python 3.15 / 3.14t (the abi3 build finds 3.10 as before)
+      - name: Setup Python (abi3t / cp314t build)
+        if: matrix.abi != 'abi3'
         uses: actions/setup-python@v6
         with:
-          python-version: "3.15"
+          python-version: ${{ matrix.abi == 'abi3t' && '3.15' || '3.14t' }}
 
       - name: Prepare Python package
         shell: bash
@@ -329,7 +347,7 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
-          args: --release --out dist ${{ matrix.abi == 'abi3' && env.ABI3_ARGS || env.ABI3T_ARGS }}
+          args: --release --out dist ${{ matrix.args }}
           working-directory: packages/python
 
       - name: Upload wheels
@@ -436,7 +454,7 @@ jobs:
           path: packages/python/dist
 
   # Job 7: Install and smoke-test the built wheels on every OS/arch with a GitHub runner, on the
-  # oldest and newest Pythons of each wheel: 3.10 / 3.14 (abi3), 3.15 / 3.15t (abi3t, free-threaded)
+  # oldest and newest Pythons of each wheel: 3.10 / 3.14 (abi3), 3.14t (cp314t), 3.15 / 3.15t (abi3t)
   verify-wheels:
     name: Verify wheels (${{ matrix.name }})
     needs: [build-linux, build-macos, build-windows]
@@ -463,7 +481,7 @@ jobs:
             runner: windows-11-arm
             artifacts: wheels-windows-aarch64-*
             # no Windows ARM64 build of Python 3.10
-            pythons: "3.11 3.14 3.15 3.15t"
+            pythons: "3.11 3.14 3.14t 3.15 3.15t"
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout repo (for smoke check script)
@@ -484,7 +502,7 @@ jobs:
         run: |
           set -euo pipefail
           ls -la wheels
-          for py in ${{ matrix.pythons || '3.10 3.14 3.15 3.15t' }}; do
+          for py in ${{ matrix.pythons || '3.10 3.14 3.14t 3.15 3.15t' }}; do
             echo "::group::Python $py"
             # --no-build: a wheel of the folder, never the sdist
             uv run --no-cache --isolated --python "$py" --no-project --no-index --find-links wheels \

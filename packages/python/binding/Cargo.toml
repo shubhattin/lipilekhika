@@ -13,7 +13,8 @@ crate-type = ["cdylib"]
 # - `abi3t` (PEP 803, `--no-default-features --features abi3t`, with a 3.15 or newer interpreter):
 #   the free-threaded and GIL enabled CPython >= 3.15 (`cp315-abi3.abi3t` wheel)
 # Two builds, not one with both features: maturin then builds `abi3t` only and makes the builds
-# for older interpreters version-specific.
+# for older interpreters version-specific. The free-threaded 3.14t (no stable ABI) is a
+# version-specific build: `--no-default-features` with a 3.14t interpreter.
 [features]
 default = ["abi3"]
 abi3 = ["pyo3/abi3-py310"]

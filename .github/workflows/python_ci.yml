@@ -42,6 +42,10 @@ jobs:
           - python: "3.10"
             build_args: ""
             lint: true
+          # the free-threaded Python 3.14t (no GIL), its version-specific build (`cp314t`)
+          - python: "3.14t"
+            build_args: "--no-default-features"
+            lint: false
           # the free-threaded Python (no GIL), with the `abi3t` build (the wheel of 3.15+ and 3.15t+)
           - python: "3.15t"
             build_args: "--no-default-features --features abi3t"

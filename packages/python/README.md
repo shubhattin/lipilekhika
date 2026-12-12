@@ -24,7 +24,7 @@
 pip install lipilekhika
 ```
 
-**Requirements:** Python 3.10+ (CPython). Prebuilt wheels for Linux (glibc and musl), macOS and Windows: one stable ABI (`abi3`) wheel covers every Python from 3.10 on, and the free-threaded Python (no GIL) from 3.15 on (`3.15t`) has its own `abi3t` wheel. Android: Python 3.14.
+**Requirements:** Python 3.10+ (CPython). Prebuilt wheels for Linux (glibc and musl), macOS and Windows: one stable ABI (`abi3`) wheel covers every Python from 3.10 on, and the free-threaded Python (no GIL) has wheels too: `3.14t`, and one `abi3t` wheel for `3.15t` on. Android: Python 3.14.
 
 ## 🚀 Quick Start
 
