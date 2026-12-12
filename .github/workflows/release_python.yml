@@ -375,11 +375,57 @@ jobs:
           name: wheels-android-arm64
           path: packages/python/dist
 
-  # Job 7: Publish to PyPI
+  # Job 7: Install and smoke-test the built wheel on every OS/arch with a GitHub runner
+  verify-wheels:
+    name: Verify wheels (${{ matrix.name }})
+    needs: [build-linux, build-macos, build-windows]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64
+            runner: ubuntu-latest
+            artifact: wheels-linux-x86_64
+          - name: linux-arm64
+            runner: ubuntu-24.04-arm
+            artifact: wheels-linux-aarch64
+          - name: macos-x64
+            runner: macos-15-intel
+            artifact: wheels-macos-x86_64
+          - name: macos-arm64
+            runner: macos-latest
+            artifact: wheels-macos-aarch64
+          - name: windows-x64
+            runner: windows-latest
+            artifact: wheels-windows-x86_64
+          - name: windows-arm64
+            runner: windows-11-arm
+            artifact: wheels-windows-aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout repo (for smoke check script)
+        uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.3.3
+
+      - name: Download built wheels
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ matrix.artifact }}
+          path: wheels
+
+      - name: Smoke-test installed wheel
+        shell: bash
+        run: |
+          uv run --python 3.12 --no-project --no-index --find-links wheels --with lipilekhika \
+            packages/python/scripts/smoke_check.py
+
+  # Job 8: Publish to PyPI
   publish:
     name: Publish to PyPI
     runs-on: ubuntu-latest
-    needs: [build-linux, build-macos, build-windows, build-sdist, build-android]
+    needs: [build-linux, build-macos, build-windows, build-sdist, build-android, verify-wheels]
     environment:
       name: release
       url: https://pypi.org/project/lipilekhika/
