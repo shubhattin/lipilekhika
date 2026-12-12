@@ -32,7 +32,8 @@ pub fn default_include_inherent_vowel() -> bool {
     lipilekhika::typing::DEFAULT_INCLUDE_INHERENT_VOWEL
 }
 
-#[pyclass(module = "lipilekhika.typing")]
+/// `from_py_object`: taken by value as the `options` argument of `create_typing_context`
+#[pyclass(module = "lipilekhika.typing", from_py_object)]
 #[derive(Clone)]
 pub struct TypingContextOptions {
     #[pyo3(get)]

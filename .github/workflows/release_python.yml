@@ -19,8 +19,10 @@ permissions:
   id-token: write
   contents: read
 
-env:
-  PYTHON_VERSIONS: "3.10 3.11 3.12 3.13 3.14"
+# Wheels (see packages/python/binding/Cargo.toml), three per OS/arch (the `abi` matrix axis):
+# - abi3:   `cp310-abi3`, every GIL enabled CPython >= 3.10 (built with a 3.10 interpreter)
+# - abi3t:  `cp315-abi3.abi3t` (PEP 803), the free-threaded and GIL enabled CPython >= 3.15
+# - cp314t: `cp314-cp314t`, the free-threaded CPython 3.14 (no stable ABI before 3.15)
 
 jobs:
   # Job 1: Run tests to ensure quality before building
@@ -103,7 +105,8 @@ jobs:
           PY_BIN="$PWD/packages/python/.venv/bin/python"
           PY_SO="$(cd packages/python && uv run python -c 'import lipilekhika._lipilekhika as m; print(m.__file__)')"
           cp "$PY_SO" "$RUNNER_TEMP/py-orig.so"
-          PYO3_PYTHON="$PY_BIN" CARGO_TARGET_DIR="$PGO_TARGET" RUSTFLAGS="-Cprofile-generate=$PROF_DIR" \
+          # PYO3_BUILD_EXTENSION_MODULE: built like maturin builds it (no libpython link)
+          PYO3_BUILD_EXTENSION_MODULE=1 PYO3_PYTHON="$PY_BIN" CARGO_TARGET_DIR="$PGO_TARGET" RUSTFLAGS="-Cprofile-generate=$PROF_DIR" \
             cargo build --release --manifest-path packages/python/binding/Cargo.toml
           cp "$PGO_TARGET/release/lib_lipilekhika.so" "$PY_SO"
           (cd packages/python && uv run pytest benchmarks/bench_lipilekhika.py --benchmark-disable -q)
@@ -119,13 +122,23 @@ jobs:
           path: .pgo/python.profdata
           if-no-files-found: error
 
-  # Job 2: Build Linux wheels (x86_64 and aarch64)
+  # Job 2: Build Linux wheels (x86_64 and aarch64; glibc and musl; abi3, abi3t and cp314t)
   build-linux:
+    name: Build Linux (${{ matrix.libc }} ${{ matrix.target }} ${{ matrix.abi }})
     needs: test
     runs-on: ubuntu-latest
     strategy:
       matrix:
         target: [x86_64, aarch64]
+        libc: [manylinux, musllinux]
+        abi: [abi3, abi3t, cp314t]
+        include:
+          - abi: abi3
+            args: --interpreter 3.10
+          - abi: abi3t
+            args: --interpreter 3.15 --no-default-features --features abi3t
+          - abi: cp314t
+            args: --interpreter 3.14t --no-default-features
     steps:
       - name: Checkout repo
         uses: actions/checkout@v7
@@ -153,8 +166,8 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
-          args: --release --out dist --interpreter ${{ env.PYTHON_VERSIONS }}
-          manylinux: auto
+          args: --release --out dist ${{ matrix.args }}
+          manylinux: ${{ matrix.libc == 'musllinux' && 'musllinux_1_2' || 'auto' }}
           working-directory: packages/python
           before-script-linux: |
             # Apply PGO if the manylinux container's rustc/LLVM version reads the profile cleanly;
@@ -167,24 +180,33 @@ jobs:
             if [ -f "$PGO_FILE" ] && [ -z "$PROBE_OUT" ]; then
               mkdir -p .cargo
               printf '[build]\nrustflags = ["-Cprofile-use=%s"]\n' "$PGO_FILE" > .cargo/config.toml
-              echo "PGO enabled for manylinux build ($(rustc --version)) using $PGO_FILE"
+              echo "PGO enabled for ${{ matrix.libc }} build ($(rustc --version)) using $PGO_FILE"
             else
-              echo "::warning::Skipping PGO in manylinux container (PGO_FILE=$PGO_FILE, $(rustc --version)): $PROBE_OUT"
+              echo "::warning::Skipping PGO in ${{ matrix.libc }} container (PGO_FILE=$PGO_FILE, $(rustc --version)): $PROBE_OUT"
             fi
 
       - name: Upload wheels
         uses: actions/upload-artifact@v7
         with:
-          name: wheels-linux-${{ matrix.target }}
+          name: wheels-linux-${{ matrix.libc }}-${{ matrix.target }}-${{ matrix.abi }}
           path: packages/python/dist
 
-  # Job 3: Build macOS wheels (x86_64 and aarch64)
+  # Job 3: Build macOS wheels (x86_64 and aarch64; abi3, abi3t and cp314t)
   build-macos:
+    name: Build macOS (${{ matrix.target }} ${{ matrix.abi }})
     needs: test
     runs-on: macos-latest
     strategy:
       matrix:
         target: [x86_64, aarch64]
+        abi: [abi3, abi3t, cp314t]
+        include:
+          - abi: abi3
+            args: --interpreter 3.10
+          - abi: abi3t
+            args: --interpreter 3.15 --no-default-features --features abi3t
+          - abi: cp314t
+            args: --interpreter 3.14t --no-default-features
     steps:
       - name: Checkout repo
         uses: actions/checkout@v7
@@ -201,6 +223,13 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target == 'x86_64' && 'x86_64-apple-darwin' || 'aarch64-apple-darwin' }}
+
+      # the abi3t / cp314t builds need a Python 3.15 / 3.14t (the abi3 build finds 3.10 as before)
+      - name: Setup Python (abi3t / cp314t build)
+        if: matrix.abi != 'abi3'
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.abi == 'abi3t' && '3.15' || '3.14t' }}
 
       - name: Prepare Python package
         run: |
@@ -233,21 +262,30 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target == 'x86_64' && 'x86_64-apple-darwin' || 'aarch64-apple-darwin' }}
-          args: --release --out dist --interpreter ${{ env.PYTHON_VERSIONS }}
+          args: --release --out dist ${{ matrix.args }}
           working-directory: packages/python
 
       - name: Upload wheels
         uses: actions/upload-artifact@v7
         with:
-          name: wheels-macos-${{ matrix.target }}
+          name: wheels-macos-${{ matrix.target }}-${{ matrix.abi }}
           path: packages/python/dist
 
-  # Job 4: Build Windows wheels (x86_64 and aarch64)
+  # Job 4: Build Windows wheels (x86_64 and aarch64; abi3, abi3t and cp314t)
   build-windows:
+    name: Build Windows (${{ matrix.target }} ${{ matrix.abi }})
     needs: test
     strategy:
       matrix:
+        target: [x86_64, aarch64]
+        abi: [abi3, abi3t, cp314t]
         include:
+          - abi: abi3
+            args: --interpreter 3.10
+          - abi: abi3t
+            args: --interpreter 3.15 --no-default-features --features abi3t
+          - abi: cp314t
+            args: --interpreter 3.14t --no-default-features
           - target: x86_64
             runner: windows-latest
           - target: aarch64
@@ -269,6 +307,13 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target == 'x86_64' && 'x86_64-pc-windows-msvc' || 'aarch64-pc-windows-msvc' }}
+
+      # the abi3t / cp314t builds need a Python 3.15 / 3.14t (the abi3 build finds 3.10 as before)
+      - name: Setup Python (abi3t / cp314t build)
+        if: matrix.abi != 'abi3'
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.abi == 'abi3t' && '3.15' || '3.14t' }}
 
       - name: Prepare Python package
         shell: bash
@@ -302,13 +347,13 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
-          args: --release --out dist --interpreter ${{ env.PYTHON_VERSIONS }}
+          args: --release --out dist ${{ matrix.args }}
           working-directory: packages/python
 
       - name: Upload wheels
         uses: actions/upload-artifact@v7
         with:
-          name: wheels-windows-${{ matrix.target }}
+          name: wheels-windows-${{ matrix.target }}-${{ matrix.abi }}
           path: packages/python/dist
 
   # Job 5: Build source distribution
@@ -397,7 +442,9 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           target: aarch64-linux-android
-          args: --release --out dist --find-interpreter --zig
+          # version-specific (not abi3): an Android extension links the libpython of the version it
+          # is built for (maturin-action's Android Python, 3.14), so it loads on that version only
+          args: --release --out dist --find-interpreter --zig --no-default-features
           working-directory: packages/python
 
       - name: Upload wheels
@@ -406,7 +453,8 @@ jobs:
           name: wheels-android-arm64
           path: packages/python/dist
 
-  # Job 7: Install and smoke-test the built wheel on every OS/arch with a GitHub runner
+  # Job 7: Install and smoke-test the built wheels on every OS/arch with a GitHub runner, on the
+  # oldest and newest Pythons of each wheel: 3.10 / 3.14 (abi3), 3.14t (cp314t), 3.15 / 3.15t (abi3t)
   verify-wheels:
     name: Verify wheels (${{ matrix.name }})
     needs: [build-linux, build-macos, build-windows]
@@ -416,22 +464,24 @@ jobs:
         include:
           - name: linux-x64
             runner: ubuntu-latest
-            artifact: wheels-linux-x86_64
+            artifacts: wheels-linux-manylinux-x86_64-*
           - name: linux-arm64
             runner: ubuntu-24.04-arm
-            artifact: wheels-linux-aarch64
+            artifacts: wheels-linux-manylinux-aarch64-*
           - name: macos-x64
             runner: macos-15-intel
-            artifact: wheels-macos-x86_64
+            artifacts: wheels-macos-x86_64-*
           - name: macos-arm64
             runner: macos-latest
-            artifact: wheels-macos-aarch64
+            artifacts: wheels-macos-aarch64-*
           - name: windows-x64
             runner: windows-latest
-            artifact: wheels-windows-x86_64
+            artifacts: wheels-windows-x86_64-*
           - name: windows-arm64
             runner: windows-11-arm
-            artifact: wheels-windows-aarch64
+            artifacts: wheels-windows-aarch64-*
+            # no Windows ARM64 build of Python 3.10
+            pythons: "3.11 3.14 3.14t 3.15 3.15t"
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout repo (for smoke check script)
@@ -443,20 +493,64 @@ jobs:
       - name: Download built wheels
         uses: actions/download-artifact@v8
         with:
-          name: ${{ matrix.artifact }}
+          pattern: ${{ matrix.artifacts }}
           path: wheels
+          merge-multiple: true
 
-      - name: Smoke-test installed wheel
+      - name: Smoke-test installed wheels
         shell: bash
         run: |
-          uv run --python 3.12 --no-project --no-index --find-links wheels --with lipilekhika \
-            packages/python/scripts/smoke_check.py
+          set -euo pipefail
+          ls -la wheels
+          for py in ${{ matrix.pythons || '3.10 3.14 3.14t 3.15 3.15t' }}; do
+            echo "::group::Python $py"
+            # --no-build: a wheel of the folder, never the sdist
+            uv run --no-cache --isolated --python "$py" --no-project --no-index --find-links wheels \
+              --no-build --with lipilekhika packages/python/scripts/smoke_check.py
+            echo "::endgroup::"
+          done
+
+  # Job 7b: the musllinux wheels, in Alpine Linux containers
+  verify-wheels-musl:
+    name: Verify wheels (musllinux-${{ matrix.target }})
+    needs: build-linux
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64
+            runner: ubuntu-latest
+          - target: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout repo (for smoke check script)
+        uses: actions/checkout@v7
+
+      - name: Download built wheels
+        uses: actions/download-artifact@v8
+        with:
+          pattern: wheels-linux-musllinux-${{ matrix.target }}-*
+          path: wheels
+          merge-multiple: true
+
+      - name: Smoke-test installed wheels
+        run: |
+          set -euo pipefail
+          ls -la wheels
+          for py in 3.10 3.15; do
+            echo "::group::Python $py (Alpine)"
+            docker run --rm -v "$PWD:/w:ro" -w /tmp "python:$py-alpine" sh -euc \
+              'pip install -q --root-user-action=ignore --no-index --only-binary :all: --find-links /w/wheels lipilekhika
+               python /w/packages/python/scripts/smoke_check.py'
+            echo "::endgroup::"
+          done
 
   # Job 8: Publish to PyPI
   publish:
     name: Publish to PyPI
     runs-on: ubuntu-latest
-    needs: [build-linux, build-macos, build-windows, build-sdist, build-android, verify-wheels]
+    needs: [build-linux, build-macos, build-windows, build-sdist, build-android, verify-wheels, verify-wheels-musl]
     environment:
       name: release
       url: https://pypi.org/project/lipilekhika/
