@@ -150,7 +150,7 @@ where
         tail.extend(tail_sup);
         let tail_is_matra = from_script_data
             .text_to_krama_map_index(&tail, false)
-            .and_then(|i| from_script_data.text_to_krama_map[i].1.krama.as_deref())
+            .and_then(|i| from_script_data.text_to_krama_map.krama(i))
             .and_then(|krama| match krama {
                 &[k] => from_script_data.krama_kind(k),
                 _ => None,

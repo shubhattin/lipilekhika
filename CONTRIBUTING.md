@@ -51,7 +51,7 @@ The script data that every package uses is defined in [`lipi_script_data`](lipi_
 | Package | Gets | Committed |
 | --- | --- | --- |
 | JS | `packages/js/src/script_data/`, `src/custom_options.json` | no |
-| Rust | the JSON in `packages/rust/data/`, from which `lipilekhika-datagen` writes `src/generated/lipi_data.bin`, `src/scripts.rs`, `src/custom_options.rs` | the generated files |
+| Rust | `src/generated/lipi_data.bin` (written by `make-script-data` itself), and the JSON in `packages/rust/data/`, from which `lipilekhika-datagen` writes `src/scripts.rs`, `src/custom_options.rs` | the generated files |
 | Go | the JSON in `packages/go/lipilekhika/data/`, from which `cmd/generate-data` writes `data/gob/*.gob` | the gob files |
 | Python | `packages/python/lipilekhika/types.py` | yes |
 
@@ -120,13 +120,13 @@ cargo bench             # statistical benchmark suite (criterion), see Benchmark
 
 The crate embeds generated files that are **committed to git**:
 
-- `src/generated/lipi_data.bin` — bincode blob with the data of all scripts and the custom option rules
+- `src/generated/lipi_data.bin` — the data of all scripts and the custom option rules, with their lookup tables, in the layout the crate reads in place (no decoding, no heap: see [`lipi_data_bin.ts`](lipi_script_data/src/lipi_data_bin.ts) for the format)
 - `src/scripts.rs` — the `Script` / `ScriptListEnum` enums and the script/language/alias lists
 - `src/custom_options.rs` — the `CustomOptions` struct and its builder
 
-They are written by [`datagen/`](packages/rust/datagen) (`lipilekhika-datagen`, not published), which reads the JSON that `bun run make-script-data` ([script data](#script-data-lipi_script_data)) copies into `packages/rust/data/` (gitignored). The Rust files are generated with `quote!` and formatted with `rustfmt` (needs the `rustfmt` component).
+`lipi_data.bin` is written by `bun run make-script-data` ([script data](#script-data-lipi_script_data)), which checks it against the JSON in `bun run test` (`lipi_data_bin.test.ts`). The Rust files are written by [`datagen/`](packages/rust/datagen) (`lipilekhika-datagen`, not published), which reads the JSON that `make-script-data` copies into `packages/rust/data/` (gitignored); they are generated with `quote!` and formatted with `rustfmt` (needs the `rustfmt` component).
 
-After changing script data, run `bun run make-script-data` from the repo root (it runs `cargo run -p lipilekhika-datagen`) and commit the updated files. Encoding is deterministic and a file is only rewritten when its content changes, so unchanged data never shows up in `git status`. CI fails if the committed files are out of date (`cargo run -p lipilekhika-datagen -- --check`).
+After changing script data, run `bun run make-script-data` from the repo root (it also runs `cargo run -p lipilekhika-datagen`) and commit the updated files. Encoding is deterministic and a file is only rewritten when its content changes, so unchanged data never shows up in `git status`. CI fails if the committed files are out of date (`cargo run -p lipilekhika-datagen -- --check`, then `git diff` of the generated files). A change to the layout of `lipi_data.bin` raises `LIPI_DATA_VERSION` in `lipi_data_bin.ts` and `VERSION` in `src/script_data/blob.rs` together.
 
 ## Python package (`packages/python`)
 

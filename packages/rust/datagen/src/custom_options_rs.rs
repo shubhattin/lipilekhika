@@ -4,7 +4,7 @@ use proc_macro2::TokenStream;
 use quote::quote;
 use syn::Ident;
 
-use crate::schema::CustomOptionMapJson;
+use crate::json_schema::CustomOptionMapJson;
 
 pub fn render_custom_options_rs(
     custom_options: &CustomOptionMapJson,

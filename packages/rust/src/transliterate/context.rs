@@ -4,7 +4,7 @@ use super::helpers::{
 };
 use super::transliterate::TransliterationFnOptions;
 use crate::custom_options::CustomOptions;
-use crate::script_data::{CheckInEnum, ListKind, ListMeta, Rule, ScriptData, TextToKramaMap};
+use crate::script_data::{CheckInEnum, ListKind, ListMeta, MapTable, Rule, ScriptData};
 use crate::scripts::ScriptListEnum;
 use alloc::string::String;
 use core::borrow::Borrow;
@@ -71,7 +71,7 @@ pub(super) struct TransliterateCtx<'a, R> {
     /// the script data whose (typing) text to krama map is looked up
     pub(super) lookup_data: &'a ScriptData,
     /// The map whose indices the lookups (`text_to_krama_map_index`, ...) return
-    pub(super) text_to_krama_map: &'a [(String, TextToKramaMap)],
+    pub(super) text_to_krama_map: MapTable,
     pub(super) from_is_other: bool,
     /// `~` is a letter in some romanization schemes (Harvard-Kyoto candrabindu, ITRANS `~N`),
     /// there it is read instead of skipped
@@ -115,10 +115,10 @@ where
     ) -> Self {
         let (brahmic_nuqta, brahmic_halant) = match (from_script_data, to_script_data) {
             (ScriptData::Brahmic { nuqta, halant, .. }, ScriptData::Other { .. }) => {
-                (nuqta.as_deref(), Some(halant.as_str()))
+                (*nuqta, Some(*halant))
             }
             (ScriptData::Other { .. }, ScriptData::Brahmic { nuqta, halant, .. }) => {
-                (nuqta.as_deref(), Some(halant.as_str()))
+                (*nuqta, Some(*halant))
             }
             _ => (None, None),
         };
@@ -132,9 +132,9 @@ where
             from_script_data
         };
         let text_to_krama_map = if use_typing_map {
-            &to_script_data.typing_text_to_krama_map
+            to_script_data.typing_text_to_krama_map
         } else {
-            &from_script_data.text_to_krama_map
+            from_script_data.text_to_krama_map
         };
         let has_in_match_rules = custom_rules.iter().any(|rule| match rule.borrow() {
             Rule::DirectReplace { use_replace, .. } => use_replace != &Some(true),
@@ -303,7 +303,7 @@ where
     fn update_prev_context(
         &mut self,
         item: PrevContextItem<'a>,
-        next: Option<&[String]>,
+        has_next: bool,
         emits_ta_ext_superscript_tail: bool,
     ) {
         let is_nuqta = self.brahmic_nuqta.is_some() && item.0 == self.brahmic_nuqta;
@@ -313,7 +313,7 @@ where
         }
         // custom typing mode context clear logic
         // only clear context if there are no next characters
-        if next.map(|n| n.is_empty()).unwrap_or(true)
+        if !has_next
             // the case below is to enable typing of _, ' (Vedic svara chihnas too)
             && !(self.is_to_tamil_ext
                 && (emits_ta_ext_superscript_tail
@@ -331,17 +331,17 @@ where
     /// the halant, or the item itself as a mAtrA), then adds the item to the context.
     ///
     /// - `item`: the text of the current item (stored in the context) and its list metadata
-    /// - `next`: the keys that can follow the item (typing mode: the context is kept while more
-    ///   keys can follow)
+    /// - `has_next`: keys can follow the item (typing mode: the context is kept while more keys
+    ///   can follow)
     ///
     /// Returns `true` when the current write already handled concatenation/reordering.
     #[inline(always)]
     pub(super) fn prev_context_cleanup(
         &mut self,
         item: PrevContextItem<'a>,
-        next: Option<&[String]>,
+        has_next: bool,
     ) -> bool {
-        self.prev_context_cleanup_ext(item, next, false)
+        self.prev_context_cleanup_ext(item, has_next, false)
     }
 
     /// [`Self::prev_context_cleanup`] with `emits_ta_ext_superscript_tail`: the text of the
@@ -355,7 +355,7 @@ where
     pub(super) fn prev_context_cleanup_ext(
         &mut self,
         item: PrevContextItem<'a>,
-        next: Option<&[String]>,
+        has_next: bool,
         emits_ta_ext_superscript_tail: bool,
     ) -> bool {
         let (item_text, item_meta) = item;
@@ -370,7 +370,7 @@ where
             }
             ContextMode::TypingToOther | ContextMode::None => {}
         }
-        self.update_prev_context(item, next, emits_ta_ext_superscript_tail);
+        self.update_prev_context(item, has_next, emits_ta_ext_superscript_tail);
         result_str_concat_status
     }
 
