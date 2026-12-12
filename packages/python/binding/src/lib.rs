@@ -179,7 +179,12 @@ impl From<&lipilekhika::ScriptListData> for PyScriptListData {
 }
 
 /// Python bindings to be exported
-#[pymodule]
+///
+/// `gil_used = false` (the PyO3 default, stated here): the module is safe on free-threaded Python,
+/// so importing it does not turn the GIL back on. The script data is immutable `'static` data and
+/// the mutable classes (`TypingContext`, `TypingContextOptions`) go through PyO3's runtime borrow
+/// check: using one object from two threads at the same time raises `RuntimeError`.
+#[pymodule(gil_used = false)]
 fn _lipilekhika(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(transliterate, m)?)?;
     m.add_function(wrap_pyfunction!(preload_script_data, m)?)?;

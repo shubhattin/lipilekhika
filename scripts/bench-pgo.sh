@@ -175,18 +175,20 @@ bench_python() {
     exit 1
   fi
   PY_SO_BACKUP="$TMP_DIR/py-orig.so"
+  # cargo builds the extension the way maturin does (PyO3 no longer has an `extension-module`
+  # feature for it): no libpython link
   cp "$PY_SO_PATH" "$PY_SO_BACKUP"
 
   local prof_dir="$TMP_DIR/py-prof"
   local profdata="$TMP_DIR/py.profdata"
   mkdir -p "$prof_dir"
 
-  PYO3_PYTHON="$py_bin" CARGO_TARGET_DIR="$TMP_DIR/py-base" \
+  PYO3_BUILD_EXTENSION_MODULE=1 PYO3_PYTHON="$py_bin" CARGO_TARGET_DIR="$TMP_DIR/py-base" \
     cargo build --release --manifest-path "$REPO_ROOT/packages/python/binding/Cargo.toml"
   local base_so="$TMP_DIR/py-base.so"
   cp "$TMP_DIR/py-base/release/lib_lipilekhika.so" "$base_so"
 
-  PYO3_PYTHON="$py_bin" CARGO_TARGET_DIR="$TMP_DIR/py-gen" \
+  PYO3_BUILD_EXTENSION_MODULE=1 PYO3_PYTHON="$py_bin" CARGO_TARGET_DIR="$TMP_DIR/py-gen" \
     RUSTFLAGS="-Cprofile-generate=$prof_dir" \
     cargo build --release --manifest-path "$REPO_ROOT/packages/python/binding/Cargo.toml"
   cp "$TMP_DIR/py-gen/release/lib_lipilekhika.so" "$PY_SO_PATH"
@@ -194,7 +196,7 @@ bench_python() {
   (cd "$REPO_ROOT/packages/python" && uv run pytest benchmarks/bench_lipilekhika.py --benchmark-disable -q)
   "$LLVM_PROFDATA" merge -o "$profdata" "$prof_dir"
 
-  PYO3_PYTHON="$py_bin" CARGO_TARGET_DIR="$TMP_DIR/py-use" \
+  PYO3_BUILD_EXTENSION_MODULE=1 PYO3_PYTHON="$py_bin" CARGO_TARGET_DIR="$TMP_DIR/py-use" \
     RUSTFLAGS="-Cprofile-use=$profdata" \
     cargo build --release --manifest-path "$REPO_ROOT/packages/python/binding/Cargo.toml"
   local pgo_so="$TMP_DIR/py-pgo.so"

@@ -8,9 +8,19 @@ publish = false
 name = "_lipilekhika"
 crate-type = ["cdylib"]
 
+# The extension is built on the stable ABI, one wheel per OS/arch for many Python versions:
+# - `abi3` (default): every GIL enabled CPython >= 3.10 (`cp310-abi3` wheel)
+# - `abi3t` (PEP 803, `--no-default-features --features abi3t`, with a 3.15 or newer interpreter):
+#   the free-threaded and GIL enabled CPython >= 3.15 (`cp315-abi3.abi3t` wheel)
+# Two builds, not one with both features: maturin then builds `abi3t` only and makes the builds
+# for older interpreters version-specific.
+[features]
+default = ["abi3"]
+abi3 = ["pyo3/abi3-py310"]
+abi3t = ["pyo3/abi3t-py315"]
+
 [dependencies]
 lipilekhika = { path = "../../rust", features = ["std"] }
-pyo3 = { version = "0.27.2", features = [
-    "extension-module",
-    "generate-import-lib",
-] }
+# maturin sets `PYO3_BUILD_EXTENSION_MODULE` (the deprecated `extension-module` feature) and
+# Windows links through raw-dylib (the deprecated `generate-import-lib` feature)
+pyo3 = "0.30.1"

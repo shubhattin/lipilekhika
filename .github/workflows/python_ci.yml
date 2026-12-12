@@ -31,7 +31,24 @@ env:
 # The cargo cache (Swatinem/rust-cache) is saved on main only; other branches start from main's.
 jobs:
   build_and_test:
+    name: Build and test (Python ${{ matrix.python }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # the oldest supported Python, with the `abi3` build (the wheel of every GIL enabled
+          # Python >= 3.10); lint and typecheck run here
+          - python: "3.10"
+            build_args: ""
+            lint: true
+          # the free-threaded Python (no GIL), with the `abi3t` build (the wheel of 3.15+ and 3.15t+)
+          - python: "3.15t"
+            build_args: "--no-default-features --features abi3t"
+            lint: false
+    env:
+      # uv's interpreter for `uv sync` / `uv build` / `uv run` (over `.python-version`)
+      UV_PYTHON: ${{ matrix.python }}
     steps:
       - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
@@ -58,19 +75,27 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: python-ci
+          shared-key: python-ci-${{ matrix.python }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build, Check, and Test
         working-directory: packages/python
+        env:
+          BUILD_ARGS: ${{ matrix.build_args }}
+          LINT: ${{ matrix.lint }}
         run: |
+          set -euo pipefail
           uv sync --no-install-project
-          uv build
+          # the maturin args of this build only (not of a dependency built from source)
+          MATURIN_PEP517_ARGS="$BUILD_ARGS" uv build
+          ls dist
           uv pip install --force-reinstall dist/*.whl
           # Copy the compiled extension from the built wheel into the source package so
           # `pytest` (which adds `packages/python` to sys.path via `tests/__init__.py`) loads it
           # without a second Rust/maturin build.
           unzip -j -o dist/*.whl 'lipilekhika/_lipilekhika*.so' -d lipilekhika/
-          uvx ruff check .
-          uvx ty check
+          if [[ "$LINT" == "true" ]]; then
+            uvx ruff check .
+            uvx ty check
+          fi
           uv run --no-sync pytest

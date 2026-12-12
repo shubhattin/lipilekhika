@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import platform
 import sys
+import sysconfig
+from concurrent.futures import ThreadPoolExecutor
+from importlib.resources import files
 
 import lipilekhika
 from lipilekhika import SCRIPT_LIST, transliterate
@@ -90,9 +93,33 @@ def main() -> None:
     else:
         raise AssertionError("TypingDiff should be frozen")
 
+    # PEP 561 marker shipped in the wheel
+    check("py.typed", files("lipilekhika").joinpath("py.typed").is_file(), True)
+
+    # Threads (in parallel on free-threaded Python): each thread its own typing context
+    def work(i: int) -> tuple[str, str]:
+        ctx = create_typing_context("Devanagari")
+        typed = ""
+        for ch in "kRShNa":
+            diff = ctx.take_key_input(ch)
+            if diff.to_delete_chars_count:
+                typed = typed[: -diff.to_delete_chars_count]
+            typed += diff.diff_add_text
+        return transliterate(f"namaste {i}", "Normal", "Devanagari"), typed
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(work, range(64)))
+    check("threads", results[7], ("नमस्ते ७", "कृष्ण"))
+    check("threads all", len({r[1] for r in results}), 1)
+
+    # Free-threaded Python: importing the module must not turn the GIL back on
+    free_threaded = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
+    if free_threaded and sys.version_info >= (3, 13):
+        check("GIL stays disabled", sys._is_gil_enabled(), False)
+
     print(
         f"Python wheel smoke check passed ({platform.system()} {platform.machine()}, "
-        f"Python {sys.version.split()[0]}, from {lipilekhika.__file__})"
+        f"Python {sys.version.split()[0]}{' free-threaded' if free_threaded else ''}, from {lipilekhika.__file__})"
     )
 
 
