@@ -12,8 +12,15 @@
 //   (`--platform browser`): they leave `new URL('../lipilekhika.wasm', import.meta.url)` as it is, so
 //   `lipilekhika/wasm` falls back to the embedded module (one warning) unless the `.wasm` file is
 //   copied above the bundle (as the docs say: then no warning); `lipilekhika` works as is
-// - the UMD build (`dist/lipilekhika.umd.js`): `window.lipilekhika.transliterate`, its script data
-//   (fetched from the CDN URL of the same version) served from the package; in a Node.js VM too
+// - the UMD build (`dist/lipilekhika.umd.js`): `window.lipilekhika.transliterate` and a typing
+//   session of `lipilekhika.typing`, its script data (fetched from the CDN URL of the same version)
+//   served from the package; in a Node.js VM too
+// - Browser ESM with no bundler (the CDN usage of the docs): the package's `dist/` served as it is
+//   and imported by `<script type="module">` pages: `dist/esm/index.mjs` (`transliterate` loads no
+//   WASM, `transliterate_wasm` the embedded module), `dist/esm/wasm.browser.mjs` (fetches the `.wasm`
+//   file next to it, no warning), `dist/esm/wasm_slim.mjs` (`initWasm(fetch(...))`) and
+//   `dist/esm/typing.mjs` (a typing session). Without a browser their static and dynamic imports are
+//   checked to be there
 //
 // Without a browser, the builds and their outputs (assets, chunks) and the UMD in a VM are still
 // checked and the runs in the browser are skipped (`--require-browser` fails instead). The browser
@@ -21,7 +28,7 @@
 //
 //   bun run build && bun run test:browser
 //   node scripts/browser_wasm_check.mjs --tarball lipilekhika-1.1.0.tgz   (a tarball packed before)
-//   node scripts/browser_wasm_check.mjs --only vite,umd                    (some of the checks)
+//   node scripts/browser_wasm_check.mjs --only vite,umd,cdn                (some of the checks)
 //   node scripts/browser_wasm_check.mjs --require-browser                  (fail without a browser)
 import { spawn, spawnSync } from 'node:child_process';
 import {
@@ -67,6 +74,8 @@ const only = arg('--only')?.split(',');
 const REQUIRE_BROWSER = process.argv.includes('--require-browser');
 const CONCURRENCY = Math.max(2, Math.min(8, Math.floor(os.availableParallelism() / 2)));
 const selected = (label) => !only || only.some((name) => label.startsWith(name));
+/** the Browser ESM checks (`cdn esm ...`): `--only cdn` or `--only esm` */
+const selectedCdn = (label) => selected(label) || selected(label.replace(/^cdn /, ''));
 
 const TEXT = 'namaskAra';
 const EXPECTED = 'नमस्कार';
@@ -96,17 +105,90 @@ ${report('\n    await initWasm(wasmUrl);', CALL)}`
 };
 const HTML = (script) =>
   `<!doctype html><html><head><meta charset="utf-8"><link rel="icon" href="data:,"></head><body>${script}</body></html>\n`;
+/**
+ * A typing session (`TEXT` typed key by key into a Devanagari context, the diffs applied), as the
+ * source of an async function of `createTypingContext`: it resolves with the typed text. In the
+ * pages and in the Node.js VM
+ */
+const TYPE_TEXT = `async (createTypingContext) => {
+  const ctx = createTypingContext('Devanagari');
+  await ctx.ready;
+  let typed = '';
+  for (const key of ${JSON.stringify(TEXT)}) {
+    const diff = ctx.takeKeyInput(key);
+    if (diff.to_delete_chars_count > 0) typed = typed.slice(0, -diff.to_delete_chars_count);
+    typed += diff.diff_add_text;
+  }
+  return typed;
+}`;
 const UMD_HTML = HTML(`<script src="./lipilekhika.umd.js"></script>
 <script>
-window.__report = (async () => {
-  try {
-    if (typeof lipilekhika.typing.createTypingContext !== 'function') throw new Error('no typing');
-    return { result: await lipilekhika.transliterate(${JSON.stringify(TEXT)}, 'Normal', 'Devanagari') };
-  } catch (error) {
-    return { error: String((error && error.message) || error) };
+${report(
+  `
+    const typed = await (${TYPE_TEXT})(lipilekhika.typing.createTypingContext);
+    if (typed !== ${JSON.stringify(EXPECTED)}) throw new Error('typing: ' + JSON.stringify(typed));`,
+  `lipilekhika.transliterate(${JSON.stringify(TEXT)}, 'Normal', 'Devanagari')`
+)}</script>`);
+
+/**
+ * The pages of the Browser ESM checks (no bundler): `out/cdn/<page>.html` next to the package's
+ * `dist/` (`out/cdn/dist`), importing its files by relative URL as a page does from a CDN
+ */
+const CDN_PAGE = (imports, setup, call) =>
+  HTML(`<script type="module">
+${imports}
+${report(setup, call)}</script>`);
+const CDN_CASES = [
+  {
+    id: 'cdn esm index.mjs (transliterate)',
+    page: 'index-js',
+    imports: ['esm/index.mjs'],
+    html: CDN_PAGE(
+      `import { transliterate } from './dist/esm/index.mjs';`,
+      '',
+      `transliterate(${JSON.stringify(TEXT)}, 'Normal', 'Devanagari')`
+    ),
+    // no WASM at all: neither the `.wasm` file nor the chunk of the embedded module (`bind-*.js`)
+    expect: { warnings: 0, wasmFetched: false, base64Loaded: false, bindFetched: false }
+  },
+  {
+    id: 'cdn esm index.mjs (transliterate_wasm)',
+    page: 'index-wasm',
+    imports: ['esm/index.mjs'],
+    html: CDN_PAGE(`import { transliterate_wasm } from './dist/esm/index.mjs';`, '', CALL),
+    expect: { warnings: 0, wasmFetched: false, base64Loaded: true, bindFetched: true }
+  },
+  {
+    id: 'cdn esm wasm.browser.mjs',
+    page: 'wasm-browser',
+    imports: ['esm/wasm.browser.mjs', 'lipilekhika.wasm'],
+    html: CDN_PAGE(`import { transliterate_wasm } from './dist/esm/wasm.browser.mjs';`, '', CALL),
+    // `new URL('../lipilekhika.wasm', import.meta.url)` is there: no fallback
+    expect: { warnings: 0, wasmFetched: true, base64Loaded: false, bindFetched: false }
+  },
+  {
+    id: 'cdn esm wasm_slim.mjs (fetch)',
+    page: 'wasm-slim',
+    imports: ['esm/wasm_slim.mjs', 'lipilekhika.wasm'],
+    html: CDN_PAGE(
+      `import { initWasm, transliterate_wasm } from './dist/esm/wasm_slim.mjs';`,
+      `\n    await initWasm(fetch('./dist/lipilekhika.wasm'));`,
+      CALL
+    ),
+    expect: { warnings: 0, wasmFetched: true, base64Loaded: false, bindFetched: false }
+  },
+  {
+    id: 'cdn esm typing.mjs',
+    page: 'typing',
+    imports: ['esm/typing.mjs'],
+    html: CDN_PAGE(
+      `import { createTypingContext } from './dist/esm/typing.mjs';`,
+      '',
+      `(${TYPE_TEXT})(createTypingContext)`
+    ),
+    expect: { warnings: 0, wasmFetched: false, base64Loaded: false, bindFetched: false }
   }
-})();
-</script>`);
+];
 
 const VITE_CONFIG = (outDir) => `export default {
   base: './',
@@ -399,6 +481,40 @@ function eagerFiles(dir, html) {
   return [...seen];
 }
 
+/**
+ * The files a Browser ESM page of `dist/` can load from `entries` (relative to `dist`): their static
+ * and dynamic relative imports, followed. `missing`: imports that are not there; `bare`: static
+ * imports of a package name (a browser cannot resolve them without an import map)
+ */
+function importGraph(dist, entries) {
+  const queue = entries.map((f) => path.join(dist, f));
+  const seen = new Set();
+  const missing = [];
+  const bare = [];
+  while (queue.length > 0) {
+    const file = queue.pop();
+    if (seen.has(file)) continue;
+    seen.add(file);
+    if (!existsSync(file)) {
+      missing.push(path.relative(dist, file));
+      continue;
+    }
+    if (!/\.(m|c)?js$/.test(file)) continue;
+    const code = readFileSync(file, 'utf8');
+    for (const m of code.matchAll(
+      /(?:\bimport|\bexport)\s*(?:[\w$*{},\s]+?\s*from\s*)?["'](\.{1,2}\/[^"']+)["']|\bimport\s*\(\s*["'](\.{1,2}\/[^"']+)["']\s*\)/g
+    )) {
+      queue.push(path.resolve(path.dirname(file), m[1] ?? m[2]));
+    }
+    for (const m of code.matchAll(
+      /(?:^|;)\s*(?:import|export)\s*(?:[\w$*{},\s]+?\s*from\s*)?["']([^./"'][^"']*)["']/gm
+    )) {
+      bare.push(`${path.relative(dist, file)}: ${m[1]}`);
+    }
+  }
+  return { files: seen.size - missing.length, missing, bare };
+}
+
 /** Where the base64 module is in a build: `none`, `lazy` or `eager` (see `CASES`) */
 function base64Placement(dir, html) {
   const js = filesIn(dir)
@@ -480,6 +596,8 @@ async function runPage(browser, url, routes) {
       errors,
       wasmFetched: requests.some((r) => /\.wasm(\?\S*)? 200$/.test(r)),
       base64Loaded: loaded.some((s) => s.body.includes(WASM_BASE64_MAGIC)),
+      // the package's chunk of the embedded module (Browser ESM, not bundled)
+      bindFetched: requests.some((r) => /\/bind-[\w-]+\.js \d+$/.test(r)),
       requests
     };
   } finally {
@@ -504,6 +622,9 @@ function browserProblems(c, out) {
     problems.push(
       `base64 module loaded: expected ${c.expect.base64Loaded}, got ${out.base64Loaded}`
     );
+  }
+  if (c.expect.bindFetched !== undefined && out.bindFetched !== c.expect.bindFetched) {
+    problems.push(`bind-*.js fetched: expected ${c.expect.bindFetched}, got ${out.bindFetched}`);
   }
   if (problems.length > 0) problems.push(`requests: ${out.requests.join(', ')}`);
   return problems;
@@ -648,7 +769,12 @@ async function umdInVm(app, version) {
   if (result !== EXPECTED) {
     throw new Error(`transliterate: ${JSON.stringify(result)} (fetched ${fetched.join(', ')})`);
   }
-  return `script data from lipilekhika@${version} on the CDN (${fetched.length} files)`;
+  // the same typing session as the pages (the function made in the VM, as a page would)
+  const typed = await vm.runInContext(`(${TYPE_TEXT})`, context)(lib.typing.createTypingContext);
+  if (typed !== EXPECTED) {
+    throw new Error(`typing: ${JSON.stringify(typed)} (fetched ${fetched.join(', ')})`);
+  }
+  return `transliterate and typing, script data from lipilekhika@${version} on the CDN (${fetched.length} files)`;
 }
 
 /** Answers the UMD's CDN requests from the installed package (offline) */
@@ -840,12 +966,53 @@ try {
         results.push(
           pass(
             'umd in the browser',
-            `window.lipilekhika.transliterate, ${cdn.length} CDN files served locally`
+            `window.lipilekhika.transliterate and typing, ${cdn.length} CDN files served locally`
           )
         );
       }
     }
     print(results);
+  }
+
+  console.log('Browser ESM, no bundler (dist/ as a CDN serves it)');
+  const cdnCases = CDN_CASES.filter((c) => selectedCdn(c.id));
+  if (cdnCases.length > 0) {
+    const site = path.join(app, 'out', 'cdn');
+    const dist = path.join(site, 'dist');
+    // the files a CDN serves of the package (not the native binaries, not needed in a browser)
+    cpSync(path.join(app, 'node_modules', 'lipilekhika', 'dist'), dist, {
+      recursive: true,
+      filter: (src) => path.basename(src) !== 'native'
+    });
+    print(
+      await pool(
+        cdnCases.map((c) => async () => {
+          writeFileSync(path.join(site, `${c.page}.html`), c.html);
+          const graph = importGraph(dist, c.imports);
+          if (graph.missing.length > 0 || graph.bare.length > 0) {
+            return failure(
+              c.id,
+              [
+                graph.missing.length > 0 && `not in dist/: ${graph.missing.join(', ')}`,
+                graph.bare.length > 0 && `bare imports: ${graph.bare.join(', ')}`
+              ]
+                .filter(Boolean)
+                .join('\n')
+            );
+          }
+          const note = `${graph.files} files`;
+          if (!browser) return skipped(c.id, `${note} there; not run: no browser`);
+          const out = await runPage(browser, `${server.url}/cdn/${c.page}.html`);
+          const runProblems = browserProblems(c, out);
+          if (runProblems.length > 0) return failure(c.id, runProblems.join('\n'));
+          return pass(
+            c.id,
+            `${note}; ${EXPECTED}, ${out.warnings.length} warnings, ${out.wasmFetched ? '.wasm fetched' : out.base64Loaded ? 'embedded module' : 'no WASM'}`
+          );
+        }),
+        CONCURRENCY
+      )
+    );
   }
 } finally {
   await browser?.close().catch(() => {});
