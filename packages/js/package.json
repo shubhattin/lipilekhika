@@ -103,6 +103,9 @@
   "files": [
     "dist"
   ],
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "build": "bun build.ts",
     "build:lib": "vite build --logLevel warn",
@@ -124,6 +127,7 @@
     "test:workerd": "node scripts/workerd_check.mjs",
     "test:package": "node scripts/package_check.mjs",
     "test:bundlers": "node scripts/bundler_check.mjs",
+    "test:browser": "node scripts/browser_wasm_check.mjs",
     "complexity": "bun run build:lib && node scripts/complexity.mjs"
   },
   "devDependencies": {

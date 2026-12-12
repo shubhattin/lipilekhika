@@ -83,9 +83,12 @@ bun run test:run           # run tests once
 bun run test:runtime       # JS, WASM and N-API under vite-node and bun (needs bindings)
 bun run test:runtime:dist  # same against the built package, under node and bun (after `bun run build`)
 bun run test:workerd       # `lipilekhika/wasm` in the Cloudflare Workers runtime (workerd, after `bun run build`)
-bun run test:package       # the packed tarball: every entry with import / require, types, @vercel/nft tracing
-bun run test:bundlers      # `lipilekhika/node` through bundlers and Next.js / SvelteKit / Nitro / Netlify deployments (after `bun run build`; `--pm npm|pnpm`)
+bun run test:package       # the packed tarball: every entry (JS, WASM, N-API) with import / require under node, bun and deno (`--runtimes`), types, @vercel/nft tracing
+bun run test:bundlers      # `lipilekhika/node` and `lipilekhika/wasm` through bundlers and Next.js / SvelteKit / Nitro / Netlify deployments (after `bun run build`; `--pm npm|pnpm`, `--only <names>`)
+bun run test:browser       # `lipilekhika/wasm` bundled for the browser, the UMD build and `dist/esm` imported with no bundler (CDN), run in headless Chrome / Chromium (after `bun run build`; `--only <names>`)
 ```
+
+The `test:package`, `test:bundlers`, `test:browser` and `test:workerd` checks pack the package themselves, or take a packed one with `--tarball <file>`. In CI ([`js_ci.yml`](.github/workflows/js_ci.yml)) one job builds and packs the package, and the checks of the tarball run in parallel jobs: the package check on Node 22, 24 and 26 (with Bun and Deno on 24), the bundlers (Bun plus pnpm's isolated layout via `--pnpm-strict`), the browser (Chrome of the runner, `--require-browser`) and workerd. Only the Linux x64 native binary is built there; the release ([`release_js.yml`](.github/workflows/release_js.yml)) checks the tarball with every native binary on each platform, the musl ones in an Alpine container, and the bundlers on Windows too, in parallel with the browser and workerd checks.
 
 Tests need native bindings — run once (or after binding changes in rust package):
 
@@ -364,6 +367,7 @@ npm, PyPI and crates.io are published with trusted publishing (OIDC), so there a
    ```
 
    - npm: `npm view lipilekhika dist-tags` (npm can take a few minutes after the run to list the new version)
+   - jsDelivr: after publishing to `latest`, the JS workflow purges jsDelivr's cache of the unversioned and `@latest` URLs (`https://cdn.jsdelivr.net/npm/lipilekhika`, `dist/esm/index.mjs`, ...) so they serve the new version right away. This is best effort: if the "Purge jsDelivr cache" step warns, run `node packages/js/scripts/purge_jsdelivr.mjs` (or paste the URLs from `--list` into the [purge tool](https://www.jsdelivr.com/tools/purge)). Without a purge these URLs can serve the old version for up to 7 days (jsDelivr caches version aliases like `latest` that long). jsDelivr rate-limits the purge API and says purge access is given on request (d@jsdelivr.com), so it may stop working without notice; the step then only warns.
    - PyPI: `https://pypi.org/project/lipilekhika/1.2.3/`
    - crates.io: `https://crates.io/crates/lipilekhika/1.2.3`
    - PC / mobile app: the files on the GitHub release (`gh release view pc-app@v1.2.3`)

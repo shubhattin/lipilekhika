@@ -85,7 +85,7 @@ So in a full stack app (eg. Astro on Cloudflare) the same import works on the se
 | Vite 8 (Astro 7, SvelteKit, ...), dev and build | None |
 | Vite 7 and older, build | None |
 | Vite 7 and older, dev | `optimizeDeps: { exclude: ['lipilekhika'] }` in `vite.config`, else the embedded module is used |
-| esbuild | Copy `node_modules/lipilekhika/dist/lipilekhika.wasm` to the folder above your bundle, else the embedded module is used |
+| esbuild, Rollup, Rolldown | Copy `node_modules/lipilekhika/dist/lipilekhika.wasm` to the folder above your bundle, else the embedded module is used |
 | CDN, no bundler | None |
 
 ## Manual Loading (`lipilekhika/wasm/slim`)
@@ -121,11 +121,10 @@ Call `initWasm()` once with the `.wasm` file, exported as `lipilekhika/lipilekhi
   <TabItem label="Node.js">
     ```typescript
     import { readFile } from 'node:fs/promises';
-    import { createRequire } from 'node:module';
+    import { fileURLToPath } from 'node:url';
     import { initWasm } from 'lipilekhika/wasm/slim';
 
-    const require = createRequire(import.meta.url);
-    await initWasm(await readFile(require.resolve('lipilekhika/lipilekhika.wasm')));
+    await initWasm(await readFile(fileURLToPath(import.meta.resolve('lipilekhika/lipilekhika.wasm'))));
     ```
   </TabItem>
   <TabItem label="CDN">

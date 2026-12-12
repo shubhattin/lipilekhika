@@ -29,10 +29,18 @@ const asBytes = <T>(wasm: T) =>
     ? new Uint8Array(wasm.buffer, wasm.byteOffset, wasm.byteLength)
     : wasm;
 
+/**
+ * A `WebAssembly.Module`, also one of another realm: in the Next.js edge sandbox the module
+ * imported with `?module` comes from outside the sandbox, `instanceof` is `false` there
+ */
+const isWasmModule = (wasm: unknown) =>
+  wasm instanceof WebAssembly.Module ||
+  Object.prototype.toString.call(wasm) === '[object WebAssembly.Module]';
+
 /** A `WasmSource`: a module, bytes, a `Response`, a URL, or a promise (checked when awaited) */
 const isWasmSource = (wasm: unknown) =>
   typeof wasm === 'string' ||
-  wasm instanceof WebAssembly.Module ||
+  isWasmModule(wasm) ||
   wasm instanceof ArrayBuffer ||
   ArrayBuffer.isView(wasm) ||
   wasm instanceof URL ||

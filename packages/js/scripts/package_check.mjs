@@ -3,17 +3,25 @@
 // - loads every entry with `import` (ESM) and `require` (CommonJS) under Node and Bun, each entry
 //   in its own process (the WASM entries share one wasm-bindgen instance, so a process that used
 //   two of them would only ever check the first one's way of loading it): the pure JS, WASM and
-//   N-API (native binary of this platform) transliteration and typing agree with the expected text
+//   N-API (native binary of this platform) transliteration and typing agree with the expected text.
+//   The same under Deno (`deno run -A`, the `node_modules` npm installed), and `lipilekhika/node`
+//   under Deno with no permissions: it loads, reports no native binding and the calls reject (no
+//   crash), the JS fallback works
 // - type-checks a consumer of every entry with TypeScript, as an ES module and as CommonJS
 //   (`moduleResolution` `nodenext`) and for a bundler (`moduleResolution` `bundler`)
 // - traces `lipilekhika/node` (`import` and `require`) with `@vercel/nft`, the file tracer of
 //   Vercel, Next.js and SvelteKit's adapter-vercel: the native binary of this platform and every
 //   other one in the package (all of them in a release build) must be in the traced files, or a
-//   deployment made by those tools has no binary
+//   deployment made by those tools has no binary. And `lipilekhika/wasm/slim` given the path of
+//   `lipilekhika/lipilekhika.wasm` (`import.meta.resolve`, `require.resolve`): the `.wasm` file
+//   must be traced
 //
 //   bun run build && bun run test:package
 //   node scripts/package_check.mjs --tarball lipilekhika-1.1.0.tgz   (a tarball packed before)
 //   node scripts/package_check.mjs --runtimes node                     (only Node)
+//
+// `--runtimes` defaults to `node,bun,deno`, skipping the ones not installed; the runtimes given
+// with `--runtimes` must all be there
 import { spawnSync } from 'node:child_process';
 import {
   existsSync,
@@ -31,9 +39,13 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const PACKAGE_ROOT = fileURLToPath(new URL('..', import.meta.url));
 const TYPESCRIPT_VERSION = '5.9.3';
-/** installed in the consumer (the release checks run without the repo's dependencies) */
-const NFT_VERSION = JSON.parse(readFileSync(path.join(PACKAGE_ROOT, 'package.json'), 'utf8'))
-  .devDependencies['@vercel/nft'];
+/**
+ * installed in the consumer (the release checks run without the repo's dependencies): the exact
+ * version of the repo's (a range would let a new release change the result of an unchanged commit)
+ */
+const NFT_VERSION = JSON.parse(
+  readFileSync(path.join(PACKAGE_ROOT, 'package.json'), 'utf8')
+).devDependencies['@vercel/nft'].replace(/^[\^~]/, '');
 const IS_WINDOWS = process.platform === 'win32';
 
 const arg = (name) => {
@@ -55,6 +67,9 @@ const ENTRIES = {
     checkEq('transliterate_wasm (options)', await m.transliterate_wasm('गङ्गा', 'Devanagari', 'Gujarati', { 'brahmic_to_brahmic:replace_pancham_varga_varna_with_anusvAra': true }), 'ગંગા');
     if (!m.SCRIPT_LIST.includes('Devanagari')) throw new Error('SCRIPT_LIST');`,
   'lipilekhika/node': `
+    checkEq('isNativeAvailable', await m.isNativeAvailable(), true);
+    checkEq('setNativeFallback', typeof m.setNativeFallback, 'function');
+    await m.preloadNode();
     check('transliterate_node', await m.transliterate_node(TEXT, 'Normal', 'Devanagari'));
     checkEq('transliterate_node (ascii out)', await m.transliterate_node(EXPECTED, 'Devanagari', 'Normal'), TEXT);
     checkEq('transliterate_node (brahmi)', await m.transliterate_node('गङ्गा', 'Devanagari', 'Brahmi'), '𑀕𑀗𑁆𑀕𑀸');
@@ -117,7 +132,14 @@ main().then(
 
 /** Every entry's types, as a user writes them */
 const TYPES_CONSUMER = `import { transliterate, transliterate_wasm, getAllOptions, type ScriptListType } from 'lipilekhika';
-import { transliterate_node, createTypingContext as createNodeTypingContext } from 'lipilekhika/node';
+import {
+  transliterate_node,
+  createTypingContext as createNodeTypingContext,
+  isNativeAvailable,
+  setNativeFallback,
+  preloadNode,
+  type NativeFallback
+} from 'lipilekhika/node';
 import { createTypingContext, type TypingDiff } from 'lipilekhika/typing';
 import { transliterate_wasm as transliterate_wasm_entry } from 'lipilekhika/wasm';
 import { initWasm, type WasmSource } from 'lipilekhika/wasm/slim';
@@ -129,10 +151,14 @@ export async function use(source: WasmSource) {
   const c: string = await transliterate_node('ka', 'Normal', script);
   const d: string = await transliterate_wasm_entry('ka', 'Normal', script);
   const options: string[] = await getAllOptions('Normal', script);
+  const fallback: NativeFallback = 'js';
+  setNativeFallback(fallback);
+  await preloadNode();
+  const native: boolean = await isNativeAvailable();
   await initWasm(source);
   const diff: TypingDiff = createTypingContext(script).takeKeyInput('k');
-  const native: TypingDiff = createNodeTypingContext(script).takeKeyInput('k');
-  return [a, b, c, d, options, diff, native];
+  const nativeDiff: TypingDiff = createNodeTypingContext(script).takeKeyInput('k');
+  return [a, b, c, d, options, native, diff, nativeDiff];
 }
 `;
 /** Consumers of `lipilekhika/node` traced with `@vercel/nft`, as a server bundle has them */
@@ -196,11 +222,83 @@ async function traceNativeBinaries(app) {
 }
 
 const WASM_MODULE_CONSUMER = `import wasmModule from 'lipilekhika/lipilekhika.wasm';
+import wasmModuleQuery from 'lipilekhika/lipilekhika.wasm?module';
 import { initWasm } from 'lipilekhika/wasm/slim';
 
 const module: WebAssembly.Module = wasmModule;
-export const ready = initWasm(module);
+const moduleQuery: WebAssembly.Module = wasmModuleQuery;
+export const ready = Promise.all([initWasm(module), initWasm(moduleQuery)]);
 `;
+
+/**
+ * `lipilekhika/wasm/slim` given the `.wasm` file by its path, as a Node.js server does: file
+ * tracers (`@vercel/nft`) must copy the file into the deployment. `[file, code, required]`: nft
+ * (1.11) traces `import.meta.resolve` and a `require.resolve` whose result is kept in a variable,
+ * but not `createRequire(import.meta.url).resolve` (ES modules) nor `require.resolve` written
+ * inside the `readFile` call (known, reported but not failed)
+ */
+const TRACE_WASM_ENTRIES = {
+  'import.meta.resolve': [
+    'trace_wasm_meta.mjs',
+    `import { readFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
+import { initWasm } from 'lipilekhika/wasm/slim';
+export const ready = initWasm(
+  await readFile(fileURLToPath(import.meta.resolve('lipilekhika/lipilekhika.wasm')))
+);
+`,
+    true
+  ],
+  'require.resolve (in a variable)': [
+    'trace_wasm_var.cjs',
+    `const { readFileSync } = require('node:fs');
+const { initWasm } = require('lipilekhika/wasm/slim');
+const wasmPath = require.resolve('lipilekhika/lipilekhika.wasm');
+exports.ready = initWasm(readFileSync(wasmPath));
+`,
+    true
+  ],
+  'createRequire().resolve': [
+    'trace_wasm_create_require.mjs',
+    `import { readFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { initWasm } from 'lipilekhika/wasm/slim';
+const require = createRequire(import.meta.url);
+export const ready = initWasm(await readFile(require.resolve('lipilekhika/lipilekhika.wasm')));
+`,
+    false
+  ],
+  'readFileSync(require.resolve())': [
+    'trace_wasm_inline.cjs',
+    `const { readFileSync } = require('node:fs');
+const { initWasm } = require('lipilekhika/wasm/slim');
+exports.ready = initWasm(readFileSync(require.resolve('lipilekhika/lipilekhika.wasm')));
+`,
+    false
+  ]
+};
+
+/** @returns the number of failed checks */
+async function traceWasmFile(app) {
+  const nftPath = createRequire(path.join(app, 'package.json')).resolve('@vercel/nft');
+  const { nodeFileTrace } = await import(pathToFileURL(nftPath).href);
+  const wasm = path.join('node_modules', 'lipilekhika', 'dist', 'lipilekhika.wasm');
+  let failures = 0;
+  for (const [label, [file, code, required]] of Object.entries(TRACE_WASM_ENTRIES)) {
+    writeFileSync(path.join(app, file), code);
+    const { fileList } = await nodeFileTrace([path.join(app, file)], { base: app });
+    const name = `nft ${label} lipilekhika/lipilekhika.wasm`;
+    if (fileList.has(wasm)) {
+      console.log(`  ok  ${name}: traced${required ? '' : ' (not traced by nft before)'}`);
+    } else if (!required) {
+      console.log(`  ok  ${name}: not traced (known nft limitation)`);
+    } else {
+      failures++;
+      console.log(`  FAIL ${name}: NOT traced`);
+    }
+  }
+  return failures;
+}
 
 function run(command, args, cwd, options = {}) {
   const res = spawnSync(command, args, {
@@ -218,6 +316,58 @@ function runOrThrow(command, args, cwd) {
 }
 
 const hasRuntime = (runtime) => run(runtime, ['--version'], process.cwd()).ok;
+
+/**
+ * The command that runs a file with a runtime. Deno: every permission (`-A`) and the
+ * `node_modules` that npm installed (`--node-modules-dir=manual`, as in a project with a
+ * `package.json`)
+ */
+const runtimeArgs = (runtime, file) =>
+  runtime === 'deno' ? ['run', '-A', '--node-modules-dir=manual', file] : [file];
+
+/**
+ * `lipilekhika/node` under Deno with no permissions (no `--allow-read`, `--allow-env`,
+ * `--allow-sys`, `--allow-ffi`): importing it must not throw, `isNativeAvailable` is `false`, the
+ * calls reject (Deno's `NotCapable`, not an uncaught error that ends the process) and the JS
+ * fallback gives the JS output
+ */
+const DENO_RESTRICTED = `import * as m from 'lipilekhika/node';
+process.exitCode = 1;
+const TEXT = ${JSON.stringify(TEXT)};
+const EXPECTED = ${JSON.stringify(EXPECTED)};
+const checkEq = (label, actual, expected) => {
+  if (actual !== expected) {
+    throw new Error(label + ': expected ' + JSON.stringify(expected) + ', got ' + JSON.stringify(actual));
+  }
+};
+async function main() {
+  checkEq('isNativeAvailable', await m.isNativeAvailable(), false);
+  const error = await m.transliterate_node(TEXT, 'Normal', 'Devanagari').then(
+    (out) => 'no error: ' + out,
+    (e) => (e instanceof Error ? 'rejected' : 'rejected with a non-Error: ' + e)
+  );
+  checkEq('transliterate_node without permissions', error, 'rejected');
+  const ctx = m.createTypingContext('Devanagari');
+  checkEq('typing without permissions', await ctx.ready.then(() => 'ready', () => 'rejected'), 'rejected');
+  const warn = console.warn;
+  let warnings = 0;
+  console.warn = () => warnings++;
+  m.setNativeFallback('js');
+  await m.preloadNode();
+  checkEq('transliterate_node (JS fallback)', await m.transliterate_node(TEXT, 'Normal', 'Devanagari'), EXPECTED);
+  console.warn = warn;
+  checkEq('JS fallback warnings', warnings, 1);
+}
+main().then(
+  () => {
+    process.exitCode = 0;
+  },
+  (error) => {
+    console.error(error);
+    process.exitCode = 1;
+  }
+);
+`;
 
 const tmp = mkdtempSync(path.join(os.tmpdir(), 'lipilekhika-package-'));
 let failed = 0;
@@ -250,8 +400,11 @@ try {
     app
   );
 
-  const runtimes = (arg('--runtimes') ?? 'node,bun').split(',').filter((runtime) => {
+  // the default runtimes are skipped when not installed, the ones given must all be there
+  const explicit = arg('--runtimes');
+  const runtimes = (explicit ?? 'node,bun,deno').split(',').filter((runtime) => {
     if (hasRuntime(runtime)) return true;
+    if (explicit) throw new Error(`${runtime} (from --runtimes) not found`);
     console.log(`  --  ${runtime} not found, skipped`);
     return false;
   });
@@ -264,7 +417,7 @@ try {
       writeFileSync(path.join(app, file), consumerScript(entry, kind));
       for (const runtime of runtimes) {
         const label = `${runtime.padEnd(4)} ${kind === 'esm' ? 'import ' : 'require'} ${entry}`;
-        const res = run(runtime, [file], app);
+        const res = run(runtime, runtimeArgs(runtime, file), app);
         if (res.ok) {
           console.log(`  ok  ${label}`);
         } else {
@@ -274,6 +427,21 @@ try {
       }
     }
   }
+  if (runtimes.includes('deno')) {
+    writeFileSync(path.join(app, 'check_deno_restricted.mjs'), DENO_RESTRICTED);
+    const label = 'deno import  lipilekhika/node (no permissions)';
+    const res = run(
+      'deno',
+      ['run', '--no-prompt', '--node-modules-dir=manual', 'check_deno_restricted.mjs'],
+      app
+    );
+    if (res.ok) {
+      console.log(`  ok  ${label}`);
+    } else {
+      failed++;
+      console.log(`  FAIL ${label}\n${res.output.replace(/^/gm, '        ')}`);
+    }
+  }
 
   // types: ESM and CommonJS (`nodenext`; `node16`, where a CommonJS file can not `require` an ES
   // module, so it needs the CommonJS types of the `require` condition), and a bundler
@@ -281,6 +449,7 @@ try {
   writeFileSync(path.join(app, 'types_cjs.cts'), TYPES_CONSUMER);
   writeFileSync(path.join(app, 'types_wasm_module.mts'), WASM_MODULE_CONSUMER);
   writeFileSync(path.join(app, 'types_bundler.ts'), TYPES_CONSUMER);
+  writeFileSync(path.join(app, 'types_wasm_module_bundler.ts'), WASM_MODULE_CONSUMER);
   const tsc = path.join(app, 'node_modules', 'typescript', 'bin', 'tsc');
   const TSC_COMMON = ['--noEmit', '--strict', '--lib', 'es2022,dom'];
   for (const [label, args] of [
@@ -289,7 +458,17 @@ try {
       ['--module', 'nodenext', 'types_esm.mts', 'types_cjs.cts', 'types_wasm_module.mts']
     ],
     ['node16 (ESM + CommonJS)', ['--module', 'node16', 'types_esm.mts', 'types_cjs.cts']],
-    ['bundler', ['--module', 'esnext', '--moduleResolution', 'bundler', 'types_bundler.ts']]
+    [
+      'bundler',
+      [
+        '--module',
+        'esnext',
+        '--moduleResolution',
+        'bundler',
+        'types_bundler.ts',
+        'types_wasm_module_bundler.ts'
+      ]
+    ]
   ]) {
     const res = run(process.execPath, [tsc, ...TSC_COMMON, ...args], app, { shell: false });
     if (res.ok) {
@@ -302,6 +481,7 @@ try {
 
   // file tracing (Vercel, Next.js, SvelteKit's adapter-vercel): the native binaries are deployed
   failed += await traceNativeBinaries(app);
+  failed += await traceWasmFile(app);
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

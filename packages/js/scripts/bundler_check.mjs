@@ -1,32 +1,50 @@
-// Checks `lipilekhika/node` the way it is used through bundlers and server frameworks: packs the
-// package (or takes a packed tarball), installs it with every tool in one temp project, builds a
-// consumer (`import` and `require`) with each and runs what was built.
+// Checks `lipilekhika/node`, `lipilekhika/wasm` and `transliterate_wasm` of `lipilekhika` the way
+// they are used through bundlers and server frameworks: packs the package (or takes a packed
+// tarball), installs it with every tool in one temp project, builds consumers (`import` and
+// `require`) with each and runs what was built.
 //
-// - bundlers that put the package into the output (esbuild, Rollup, Rolldown, webpack, Vite SSR,
-//   Bun; `import` and `require`, ESM and CommonJS output): the build succeeds and the output loads
-//   without throwing. Out of the box it uses the native binary (where the bundler kept a path to the
-//   package) or fails with "Missing native Lipilekhika binary"; with `LIPILEKHIKA_NATIVE_LIBRARY_PATH`
-//   it uses the native binary, with `LIPILEKHIKA_NATIVE_FALLBACK=js` and no binary the JS engine
+// - bundlers that put the package into the output (esbuild, Rollup, Rolldown, webpack (also
+//   minified), Vite SSR, Bun; `import` and `require`, ESM (also as one file, without code
+//   splitting) and CommonJS output). Every bundle runs with the installed package hidden (the whole
+//   `node_modules/lipilekhika`), so a bundle that still reads the package from the build machine's
+//   `node_modules` does not pass:
+//   - `lipilekhika/node`: out of the box it fails with "Missing native Lipilekhika binary" (the
+//     expected behaviour of each bundle is listed in `NATIVE_OUT_OF_THE_BOX`, a change either way
+//     fails); with `LIPILEKHIKA_NATIVE_LIBRARY_PATH` it uses the native binary (transliteration and
+//     typing), with `LIPILEKHIKA_NATIVE_FALLBACK=js` and no binary the JS engine
+//   - `lipilekhika/wasm` and `lipilekhika` (`transliterate_wasm`): the embedded module, bundled
 // - deployments (Vite SSR and SvelteKit adapter-node, run where `node_modules` is installed; Next.js
 //   standalone, SvelteKit adapter-vercel, Netlify Functions and Nitro, copied out of the project and
-//   run with the project's binaries hidden, as on a server that only has the deployment): the
-//   native binary must work. The known exceptions (Next.js and Netlify's esbuild bundler without
-//   the config of the docs) must still build and load
+//   run with the project's package hidden, as on a server that only has the deployment): the native
+//   binary must work, and every binary the package ships (all platforms in a release build) must
+//   be in the deployment. The known exceptions (Next.js and Netlify's esbuild bundler without the
+//   config of the docs) must still build and load. Each one also has WASM routes (separate files,
+//   so the `lipilekhika/node` route is traced alone): `lipilekhika/wasm` and `lipilekhika`, and for
+//   Next.js the edge runtime (`lipilekhika/wasm`, which imports `lipilekhika.wasm?module`, and
+//   `lipilekhika/wasm/slim` given `lipilekhika/lipilekhika.wasm?module`)
+// - pnpm's default (isolated, symlinked) layout, in its own project when pnpm is installed
+//   (`--pnpm-strict`: fail when it is not): `@vercel/nft` traces every binary through the
+//   `.pnpm` store, and Next.js standalone works with the config for pnpm (the `.pnpm` path) and,
+//   with Turbopack, the one of the docs. With webpack the config of the docs makes a
+//   `node_modules/lipilekhika` directory that hides the package's link (known, checked)
 //
 // The tools are pinned below and installed with Bun (the fastest; `--pm npm` or `--pm pnpm` for
-// another one, npm when Bun is not there). The checks run in parallel: the bundlers, then the
-// deployment builds, then every deployment with the binaries hidden at once.
+// another one, npm when Bun is not there; pnpm with the hoisted layout, as npm). Everything builds
+// in parallel, then every bundle and deployment runs at once with the package hidden.
 //
 //   bun run build && bun run test:bundlers
 //   node scripts/bundler_check.mjs --tarball lipilekhika-1.1.0.tgz   (a tarball packed before)
 //   node scripts/bundler_check.mjs --only esbuild,next                 (some of the checks)
 //   node scripts/bundler_check.mjs --pm npm                            (install with npm)
+//   node scripts/bundler_check.mjs --only pnpm --pnpm-strict           (the pnpm layout, required)
 import { spawn, spawnSync } from 'node:child_process';
 import {
+  copyFileSync,
   cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   readdirSync,
   renameSync,
   rmSync,
@@ -60,12 +78,22 @@ const TOOLS = {
   '@sveltejs/vite-plugin-svelte': '7.3.3',
   svelte: '5.60.2'
 };
+/** the pnpm (isolated layout) project: Next.js and the file tracer (the repo's exact version) */
+const STRICT_TOOLS = {
+  next: TOOLS.next,
+  react: TOOLS.react,
+  'react-dom': TOOLS['react-dom'],
+  '@vercel/nft': JSON.parse(
+    readFileSync(path.join(PACKAGE_ROOT, 'package.json'), 'utf8')
+  ).devDependencies['@vercel/nft'].replace(/^[\^~]/, '')
+};
 
 const arg = (name) => {
   const i = process.argv.indexOf(name);
   return i === -1 ? undefined : process.argv[i + 1];
 };
 const only = arg('--only')?.split(',');
+const PNPM_STRICT_REQUIRED = process.argv.includes('--pnpm-strict');
 /** builds at the same time (each one is a process, Next.js builds use several cores) */
 const CONCURRENCY = Math.max(2, Math.min(8, Math.floor(os.availableParallelism() / 2)));
 
@@ -73,41 +101,96 @@ const TEXT = 'namaskAra';
 const EXPECTED = 'नमस्कार';
 const MISSING = 'Missing native Lipilekhika binary';
 
-/** What every consumer reports (the module is `m`), as JSON */
-const REPORT_BODY = `
+/**
+ * The `lipilekhika/node` bundles that use the native binary out of the box, with the package
+ * hidden (the others must fail with the missing binary error): none, a bundler does not copy the
+ * binaries into its output
+ */
+const NATIVE_OUT_OF_THE_BOX = new Set([]);
+
+/** What every `lipilekhika/node` consumer reports (the module is `m`), as JSON */
+const NODE_REPORT = `
   const out = { native: await m.isNativeAvailable() };
   try {
     out.result = await m.transliterate_node(${JSON.stringify(TEXT)}, 'Normal', 'Devanagari');
   } catch (error) {
     out.error = String(error && error.message);
   }
+  if (out.native === true) {
+    try {
+      const ctx = m.createTypingContext('Devanagari');
+      await ctx.ready;
+      let typed = '';
+      for (const key of ${JSON.stringify(TEXT)}) {
+        const diff = ctx.takeKeyInput(key);
+        typed = typed.slice(0, typed.length - diff.to_delete_chars_count) + diff.diff_add_text;
+      }
+      out.typed = typed;
+    } catch (error) {
+      out.typingError = String(error && error.message);
+    }
+  }
   return out;`;
-const asResponse = (body) => body.replace('return out;', 'return Response.json(out);');
+/** What every WASM consumer reports (the module is `w`, `setup` runs first), as JSON */
+const wasmReport = (setup = '') => `
+  const out = {};
+  try {${setup}
+    out.result = await w.transliterate_wasm(${JSON.stringify(TEXT)}, 'Normal', 'Devanagari');
+  } catch (error) {
+    out.error = String(error && error.message);
+  }
+  return out;`;
+const WASM_REPORT = wasmReport();
+const asResponse = (body) => body.replace(/return out;$/, 'return Response.json(out);');
 
-const ESM_ENTRY = `import * as m from 'lipilekhika/node';
-async function report() {${REPORT_BODY}
+/** The consumers: `node` (`lipilekhika/node`), `wasm` (`lipilekhika/wasm`), `wasm-root` */
+const KINDS = {
+  node: { specifier: 'lipilekhika/node', ns: 'm', body: NODE_REPORT, file: 'entry' },
+  wasm: { specifier: 'lipilekhika/wasm', ns: 'w', body: WASM_REPORT, file: 'wasm' },
+  'wasm-root': { specifier: 'lipilekhika', ns: 'w', body: WASM_REPORT, file: 'wasm-root' }
+};
+const esmEntry = ({ specifier, ns, body }) => `import * as ${ns} from '${specifier}';
+async function report() {${body}
 }
 report().then((out) => console.log('REPORT ' + JSON.stringify(out)));
 `;
-const CJS_ENTRY = `const m = require('lipilekhika/node');
-async function report() {${REPORT_BODY}
+const cjsEntry = ({ specifier, ns, body }) => `const ${ns} = require('${specifier}');
+async function report() {${body}
 }
 report().then((out) => console.log('REPORT ' + JSON.stringify(out)));
 `;
 
-const NEXT_ROUTE = `import * as m from 'lipilekhika/node';
+/** A route of a server framework (`GET`, answers the report as JSON) */
+const route = ({ specifier, ns, body }, head = '') => `${head}import * as ${ns} from '${specifier}';
 export const dynamic = 'force-dynamic';
-export async function GET() {${asResponse(REPORT_BODY)}
+export async function GET() {${asResponse(body)}
 }
 `;
-const NITRO_ROUTE = `import * as m from 'lipilekhika/node';
-export default defineEventHandler(async () => {${REPORT_BODY}
+/** The Next.js routes: `lipilekhika/node` alone in `/api/t` (traced alone), WASM, edge runtime */
+const NEXT_ROUTES = {
+  t: route(KINDS.node),
+  wasm: route(KINDS.wasm),
+  'wasm-root': route(KINDS['wasm-root']),
+  // `edge-light`: `wasm.edge-light.mjs`, which imports `../lipilekhika.wasm?module`
+  'edge-wasm': route(KINDS.wasm, "export const runtime = 'edge';\n"),
+  'edge-slim': `export const runtime = 'edge';
+import * as w from 'lipilekhika/wasm/slim';
+import wasmModule from 'lipilekhika/lipilekhika.wasm?module';
+export const dynamic = 'force-dynamic';
+export async function GET() {${asResponse(wasmReport('\n    await w.initWasm(wasmModule);'))}
+}
+`
+};
+const NITRO_ROUTE = ({ specifier, ns, body }) => `import * as ${ns} from '${specifier}';
+export default defineEventHandler(async () => {${body}
 });
 `;
-const SVELTEKIT_ROUTE = `import * as m from 'lipilekhika/node';
-export async function GET() {${asResponse(REPORT_BODY)}
+const SVELTEKIT_ROUTE = ({ specifier, ns, body }) => `import * as ${ns} from '${specifier}';
+export async function GET() {${asResponse(body)}
 }
 `;
+/** the routes of SvelteKit and Nitro: path -> kind */
+const SERVER_ROUTES = { t: 'node', wasm: 'wasm', 'wasm-root': 'wasm-root' };
 const SVELTEKIT_CONFIG = (adapter) => `import { sveltekit } from '@sveltejs/kit/vite';
 import adapter from '@sveltejs/adapter-${adapter}';
 export default {
@@ -118,13 +201,13 @@ const SVELTEKIT_HTML =
   '<!doctype html><html><head>%sveltekit.head%</head><body><div>%sveltekit.body%</div></body></html>\n';
 
 // Netlify Functions: `export default` (v2) and `exports.handler` (v1)
-const NETLIFY_V2 = `import * as m from 'lipilekhika/node';
-export default async () => {${asResponse(REPORT_BODY)}
+const NETLIFY_V2 = ({ specifier, ns, body }) => `import * as ${ns} from '${specifier}';
+export default async () => {${asResponse(body)}
 };
 `;
-const NETLIFY_V1 = `const m = require('lipilekhika/node');
-exports.handler = async () => {${REPORT_BODY.replace(
-  'return out;',
+const NETLIFY_V1 = ({ specifier, ns, body }) => `const ${ns} = require('${specifier}');
+exports.handler = async () => {${body.replace(
+  /return out;$/,
   'return { statusCode: 200, body: JSON.stringify(out) };'
 )}
 };
@@ -150,16 +233,27 @@ const body =
     : (await createRequire(import.meta.url)(file).handler({}, {})).body;
 console.log('REPORT ' + body);
 `;
-/** Runs a Vercel function (Build Output API, `.vc-config.json`) as its launcher does: `fetch` */
+/**
+ * Runs a Vercel function (Build Output API, `.vc-config.json`) as its launcher does (`fetch`), for
+ * each route: prints `REPORT <route> <body>`
+ */
 const VERCEL_RUN = `import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-const [funcDir, route] = process.argv.slice(2);
+const [funcDir, ...routes] = process.argv.slice(2);
 const config = JSON.parse(readFileSync(path.join(funcDir, '.vc-config.json'), 'utf8'));
 process.chdir(funcDir);
 const mod = await import(pathToFileURL(path.join(funcDir, config.handler)).href);
-const res = await mod.default.fetch(new Request('http://localhost' + route));
-console.log('REPORT ' + (await res.text()));
+for (const route of routes) {
+  const res = await mod.default.fetch(new Request('http://localhost' + route));
+  console.log('REPORT ' + route + ' ' + (await res.text()));
+}
+`;
+/** The `.node` files `@vercel/nft` traces from a file, as JSON */
+const NFT_TRACE = `import { nodeFileTrace } from '@vercel/nft';
+const [file, base] = process.argv.slice(2);
+const { fileList } = await nodeFileTrace([file], { base });
+console.log('TRACED ' + JSON.stringify([...fileList].filter((f) => f.endsWith('.node'))));
 `;
 
 const ROLLUP_CONFIG = `import { nodeResolve } from '@rollup/plugin-node-resolve';
@@ -197,12 +291,17 @@ export default defineConfig({
   }
 });
 `;
+// CommonJS (`main.js`), or an ES module (`main.mjs`); minified with Terser (the magic comments
+// `webpackIgnore` and the dynamic imports must survive it)
 const WEBPACK_CONFIG = `module.exports = (env) => ({
   mode: 'production',
   target: 'node',
   entry: env.entry,
-  output: { path: env.out, filename: 'main.js', library: { type: 'commonjs2' } },
-  optimization: { minimize: false }
+  output: env.esm
+    ? { path: env.out, filename: 'main.mjs', module: true, chunkFormat: 'module', library: { type: 'module' } }
+    : { path: env.out, filename: 'main.js', library: { type: 'commonjs2' } },
+  experiments: env.esm ? { outputModule: true } : {},
+  optimization: { minimize: Boolean(env.minify) }
 });
 `;
 
@@ -261,6 +360,26 @@ function findVercelFunction(dir) {
   return null;
 }
 
+/** The names of the package's binaries (`index.*.node`) in a deployment (links not followed) */
+function deployedBinaries(dir) {
+  const found = new Set();
+  const walk = (d) => {
+    for (const entry of readdirSync(d, { withFileTypes: true })) {
+      const full = path.join(d, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (
+        entry.isFile() &&
+        /^index\..+\.node$/.test(entry.name) &&
+        full.includes('lipilekhika')
+      ) {
+        found.add(entry.name);
+      }
+    }
+  };
+  walk(dir);
+  return found;
+}
+
 /** Runs `tasks` (functions returning promises), at most `limit` at a time, in order of results */
 async function pool(tasks, limit) {
   const results = Array.from({ length: tasks.length });
@@ -275,6 +394,8 @@ async function pool(tasks, limit) {
   return results;
 }
 
+/** ports given out: servers start in parallel, a closed port could be handed out again */
+const usedPorts = new Set();
 const freePort = () =>
   new Promise((resolve, reject) => {
     const server = net.createServer();
@@ -282,7 +403,11 @@ const freePort = () =>
     server.on('error', reject);
     server.listen(0, '127.0.0.1', () => {
       const { port } = server.address();
-      server.close(() => resolve(String(port)));
+      server.close(() => {
+        if (usedPorts.has(port)) return freePort().then(resolve, reject);
+        usedPorts.add(port);
+        resolve(String(port));
+      });
     });
   });
 
@@ -297,12 +422,27 @@ function parseReport({ ok, output }) {
   }
 }
 
+/** The reports of `VERCEL_RUN` (`REPORT <route> {json}`), by route */
+function parseRouteReports({ ok, output }, routes) {
+  const reports = {};
+  for (const r of routes) {
+    const line = output.split('\n').find((l) => l.startsWith(`REPORT ${r} `));
+    try {
+      reports[r] = line ? JSON.parse(line.slice(`REPORT ${r} `.length)) : null;
+    } catch {
+      reports[r] = null;
+    }
+    reports[r] ??= { loadError: `${ok ? '' : 'failed: '}${tail(output)}` };
+  }
+  return reports;
+}
+
 /** Runs a built file, returns its report */
 const runReport = async (file, env = {}) =>
   parseReport(await exec(process.execPath, [file], path.dirname(file), env, 60_000));
 
-/** Starts a built server, fetches its route, returns its report */
-async function serverReport(server, cwd, route, env = {}) {
+/** Starts a built server, fetches each of its routes, returns their reports by route */
+async function serverReports(server, cwd, routes, env = {}) {
   const port = await freePort();
   const child = spawn(process.execPath, [server], {
     cwd,
@@ -319,22 +459,33 @@ async function serverReport(server, cwd, route, env = {}) {
   let output = '';
   child.stdout.on('data', (d) => (output += d));
   child.stderr.on('data', (d) => (output += d));
+  const get = async (r) => {
+    const res = await fetch(`http://127.0.0.1:${port}${r}`);
+    const body = await res.text();
+    try {
+      return JSON.parse(body);
+    } catch {
+      return { loadError: `HTTP ${res.status}: ${tail(body, 10)}\n${tail(output)}` };
+    }
+  };
   try {
+    const reports = {};
     const deadline = Date.now() + 60_000;
-    while (Date.now() < deadline && child.exitCode === null) {
+    // wait for the server with the first route
+    while (Date.now() < deadline && child.exitCode === null && !reports[routes[0]]) {
       try {
-        const res = await fetch(`http://127.0.0.1:${port}${route}`);
-        const body = await res.text();
-        try {
-          return JSON.parse(body);
-        } catch {
-          return { loadError: `HTTP ${res.status}: ${tail(body, 10)}\n${tail(output)}` };
-        }
+        reports[routes[0]] = await get(routes[0]);
       } catch {
         await new Promise((resolve) => setTimeout(resolve, 300));
       }
     }
-    return { loadError: `server did not answer\n${tail(output)}` };
+    for (const r of routes) {
+      if (!reports[r] && reports[routes[0]]) {
+        reports[r] = await get(r).catch((error) => ({ loadError: `${error}\n${tail(output)}` }));
+      }
+      reports[r] ??= { loadError: `server did not answer\n${tail(output)}` };
+    }
+    return reports;
   } finally {
     child.kill();
   }
@@ -346,7 +497,7 @@ let failed = 0;
 const pass = (label, note) => ({ label, ok: true, note });
 const failure = (label, detail) => ({ label, ok: false, detail });
 function print(results) {
-  for (const r of results.filter(Boolean)) {
+  for (const r of results.flat(Infinity).filter(Boolean)) {
     if (r.ok) console.log(`  ok  ${r.label}${r.note ? ` (${r.note})` : ''}`);
     else {
       failed++;
@@ -355,12 +506,19 @@ function print(results) {
   }
 }
 
-/** The report of a working native binding, or why not */
+/** The report of a working native binding (transliteration and typing), or why not */
 const nativeProblem = (r) =>
   r.loadError
     ? `failed to load:\n${r.loadError}`
-    : r.native !== true || r.result !== EXPECTED
+    : r.native !== true || r.result !== EXPECTED || r.typed !== EXPECTED
       ? `native: ${JSON.stringify(r)}`
+      : null;
+/** The report of a working WASM consumer, or why not */
+const wasmProblem = (r) =>
+  r.loadError
+    ? `failed to load:\n${r.loadError}`
+    : r.result !== EXPECTED
+      ? `wasm: ${JSON.stringify(r)}`
       : null;
 
 /**
@@ -373,19 +531,34 @@ function deploymentResult(label, report, required, known, note) {
   if (!required && report.error?.includes(MISSING)) return pass(label, known);
   return failure(label, problem);
 }
+const wasmResult = (label, report, note) => {
+  const problem = wasmProblem(report);
+  return problem ? failure(label, problem) : pass(label, note);
+};
+/** Every binary the package ships is in the deployment (a release ships one per platform) */
+function binariesResult(label, deployed, shipped) {
+  const found = deployedBinaries(deployed);
+  const missing = shipped.filter((b) => !found.has(b));
+  return missing.length === 0
+    ? pass(`${label}: binaries`, `${shipped.length} of ${shipped.length} deployed`)
+    : failure(`${label}: binaries`, `not deployed: ${missing.join(', ')}`);
+}
 
 /**
- * A bundle that has the package in it: loads; native or "Missing native binary" out of the box;
- * native with the path env var; the JS engine with the fallback
+ * A `lipilekhika/node` bundle, run with the package hidden: out of the box the native binary (if
+ * listed in `NATIVE_OUT_OF_THE_BOX`) or the missing binary error; native with the path env var;
+ * the JS engine with the fallback
  */
-async function checkBundle(label, file, binaryPath) {
+async function checkNodeBundle(label, file, binaryPath) {
   const plain = await runReport(file);
   if (plain.loadError) return failure(label, `failed to load:\n${plain.loadError}`);
-  let note;
-  if (plain.native === true && plain.result === EXPECTED) note = 'native out of the box';
-  else if (plain.native === false && plain.error?.includes(MISSING))
-    note = 'no binary found, as expected';
-  else return failure(label, `out of the box: ${JSON.stringify(plain)}`);
+  const expectNative = NATIVE_OUT_OF_THE_BOX.has(label);
+  if (expectNative) {
+    const problem = nativeProblem(plain);
+    if (problem) return failure(label, `out of the box (native expected): ${problem}`);
+  } else if (plain.native !== false || !plain.error?.includes(MISSING)) {
+    return failure(label, `out of the box (missing binary expected): ${JSON.stringify(plain)}`);
+  }
 
   const problem = nativeProblem(
     await runReport(file, { LIPILEKHIKA_NATIVE_LIBRARY_PATH: binaryPath })
@@ -399,7 +572,7 @@ async function checkBundle(label, file, binaryPath) {
   if (fallback.loadError || fallback.native !== false || fallback.result !== EXPECTED) {
     return failure(label, `with the JS fallback: ${JSON.stringify(fallback)}`);
   }
-  return pass(label, note);
+  return pass(label, expectNative ? 'native out of the box' : 'no binary found, as expected');
 }
 
 /** The single `.js` / `.mjs` / `.cjs` entry file a bundler wrote into `dir` */
@@ -414,12 +587,10 @@ function builtFile(dir, name) {
 
 // --- the checks ---
 
-/** `{ label, build: () => Promise<file | { error }> }` per bundle */
+/** `{ label, kind, build: () => Promise<file | { error }> }` per bundle */
 function bundlerChecks(app, hasBun) {
-  const esm = path.join(app, 'entry.mjs');
-  const cjs = path.join(app, 'entry.cjs');
   const out = (name) => path.join(app, 'out', name);
-  const build = async (command, args, outDir, name = 'entry', env = {}) => {
+  const build = async (command, args, outDir, name, env = {}) => {
     const res = await exec(command, args, app, env);
     if (!res.ok) return { error: tail(res.output) };
     try {
@@ -429,41 +600,45 @@ function bundlerChecks(app, hasBun) {
     }
   };
   const checks = [];
-  for (const [format, entry, ext] of [
-    ['esm', esm, 'mjs'],
-    ['cjs', esm, 'cjs'],
-    ['cjs', cjs, 'cjs'],
-    // the CommonJS build in ES module output: no `__dirname` there (it threw as it was loaded)
-    ['esm', cjs, 'mjs']
-  ]) {
-    const from = entry === esm ? 'import' : 'require';
-    const id = `${from}-${format}`;
-    checks.push({
-      label: `esbuild ${from} -> ${format}`,
-      build: () =>
+  for (const [kind, { file: name }] of Object.entries(KINDS)) {
+    const esm = path.join(app, `${name}.mjs`);
+    const cjs = path.join(app, `${name}.cjs`);
+    // `lipilekhika/node` keeps the labels it always had (`--only` of the release workflow)
+    const what = kind === 'node' ? '' : ` ${KINDS[kind].specifier}`;
+    const add = (label, run) => checks.push({ label, kind, build: run });
+    for (const [format, entry, ext] of [
+      ['esm', esm, 'mjs'],
+      ['cjs', esm, 'cjs'],
+      ['cjs', cjs, 'cjs'],
+      // the CommonJS build in ES module output: no `__dirname` there (it threw as it was loaded)
+      ['esm', cjs, 'mjs']
+    ]) {
+      const from = entry === esm ? 'import' : 'require';
+      const id = `${kind}-${from}-${format}`;
+      const esbuildArgs = (outDir, splitting) => [
+        entry,
+        '--bundle',
+        '--platform=node',
+        `--format=${format}`,
+        ...(splitting ? ['--splitting'] : []),
+        // what esbuild users add so that `require` works in ES module output
+        ...(format === 'esm' && entry === cjs
+          ? [
+              "--banner:js=import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);"
+            ]
+          : []),
+        `--outdir=${outDir}`,
+        `--out-extension:.js=.${ext}`
+      ];
+      add(`esbuild${what} ${from} -> ${format}`, () =>
         build(
           bin(app, 'esbuild'),
-          [
-            entry,
-            '--bundle',
-            '--platform=node',
-            `--format=${format}`,
-            ...(format === 'esm' ? ['--splitting'] : []),
-            // what esbuild users add so that `require` works in ES module output
-            ...(format === 'esm' && entry === cjs
-              ? [
-                  "--banner:js=import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);"
-                ]
-              : []),
-            `--outdir=${out(`esbuild-${id}`)}`,
-            `--out-extension:.js=.${ext}`
-          ],
-          out(`esbuild-${id}`)
+          esbuildArgs(out(`esbuild-${id}`), format === 'esm'),
+          out(`esbuild-${id}`),
+          name
         )
-    });
-    checks.push({
-      label: `rollup ${from} -> ${format}`,
-      build: () =>
+      );
+      add(`rollup${what} ${from} -> ${format}`, () =>
         build(
           bin(app, 'rollup'),
           [
@@ -472,12 +647,11 @@ function bundlerChecks(app, hasBun) {
             '--environment',
             `INPUT:${entry},FORMAT:${format},EXT:${ext}`
           ],
-          out(`rollup-${format}-${path.basename(entry)}`)
+          out(`rollup-${format}-${path.basename(entry)}`),
+          name
         )
-    });
-    checks.push({
-      label: `rolldown ${from} -> ${format}`,
-      build: () =>
+      );
+      add(`rolldown${what} ${from} -> ${format}`, () =>
         build(
           bin(app, 'rolldown'),
           [
@@ -493,24 +667,44 @@ function bundlerChecks(app, hasBun) {
             '--chunk-file-names',
             `[name]-[hash].${ext}`
           ],
-          out(`rolldown-${id}`)
+          out(`rolldown-${id}`),
+          name
         )
-    });
-    checks.push({
-      label: `vite ssr (bundled) ${from} -> ${format}`,
-      build: () =>
+      );
+      add(`vite ssr (bundled)${what} ${from} -> ${format}`, () =>
         build(
           bin(app, 'vite'),
           ['build', '--config', 'vite.config.mjs', '--logLevel', 'error'],
           out(`vite-${id}`),
-          'entry',
+          name,
           { VITE_INPUT: entry, VITE_FORMAT: format, VITE_OUT: out(`vite-${id}`), VITE_EXT: ext }
         )
-    });
-    if (format === 'cjs') {
-      checks.push({
-        label: `webpack ${from} -> cjs`,
-        build: () =>
+      );
+      if (format === 'cjs') {
+        for (const minify of [false, true]) {
+          const variant = minify ? ' (minified)' : '';
+          const dir = out(`webpack${minify ? '-min' : ''}-${id}`);
+          add(`webpack${variant}${what} ${from} -> cjs`, () =>
+            build(
+              bin(app, 'webpack'),
+              [
+                '--config',
+                'webpack.config.cjs',
+                '--env',
+                `entry=${entry}`,
+                '--env',
+                `out=${dir}`,
+                ...(minify ? ['--env', 'minify'] : [])
+              ],
+              dir,
+              'main'
+            )
+          );
+        }
+      }
+      if (format === 'esm' && entry === esm) {
+        // ES module output (`output.module`)
+        add(`webpack${what} import -> esm`, () =>
           build(
             bin(app, 'webpack'),
             [
@@ -519,42 +713,67 @@ function bundlerChecks(app, hasBun) {
               '--env',
               `entry=${entry}`,
               '--env',
-              `out=${out(`webpack-${id}`)}`
+              `out=${out(`webpack-${id}`)}`,
+              '--env',
+              'esm'
             ],
             out(`webpack-${id}`),
             'main'
           )
-      });
-    }
-    if (hasBun) {
-      checks.push({
-        label: `bun build ${from} -> ${format}`,
-        build: () =>
+        );
+        // one ES module file (no code splitting), as AWS CDK, Lambda and CLI tools bundle
+        add(`esbuild (single file)${what} import -> esm`, () =>
           build(
-            'bun',
-            [
-              'build',
-              entry,
-              '--target=node',
-              `--format=${format}`,
-              `--outdir=${out(`bun-${id}`)}`,
-              `--entry-naming=[name].${ext}`,
-              ...(format === 'esm' ? ['--splitting'] : [])
-            ],
-            out(`bun-${id}`)
+            bin(app, 'esbuild'),
+            esbuildArgs(out(`esbuild-single-${id}`), false),
+            out(`esbuild-single-${id}`),
+            name
           )
-      });
+        );
+      }
+      if (hasBun) {
+        const bunArgs = (outDir, splitting) => [
+          'build',
+          entry,
+          '--target=node',
+          `--format=${format}`,
+          `--outdir=${outDir}`,
+          `--entry-naming=[name].${ext}`,
+          ...(splitting ? ['--splitting'] : [])
+        ];
+        add(`bun build${what} ${from} -> ${format}`, () =>
+          build('bun', bunArgs(out(`bun-${id}`), format === 'esm'), out(`bun-${id}`), name)
+        );
+        if (format === 'esm' && entry === esm) {
+          add(`bun build (single file)${what} import -> esm`, () =>
+            build('bun', bunArgs(out(`bun-single-${id}`), false), out(`bun-single-${id}`), name)
+          );
+        }
+      }
     }
   }
   return checks;
 }
 
 /**
- * The deployments, `{ label, build: () => Promise<step> }`. A step is a result (failed build, or a
- * check run in place), or `{ run: () => Promise<result> }`: a deployed copy, run once the project's
- * binaries are hidden. Each `lane` is built in order (they share a project), the lanes in parallel
+ * The reports of a deployment's routes: `lipilekhika/node` (`node`, the native binary, or for a
+ * known exception the missing binary error) and every WASM route
  */
-function deploymentLanes(app, tmp) {
+function routeResults(label, reports, kinds, { required, known, note } = {}) {
+  return Object.entries(kinds).map(([r, kind]) =>
+    kind === 'node'
+      ? deploymentResult(label, reports[r], required, known, note)
+      : wasmResult(`${label} ${r}`, reports[r])
+  );
+}
+
+/**
+ * The deployments, `{ label, build: () => Promise<step> }`. A step is a result (or results: a
+ * failed build, or a check run in place), or `{ run: () => Promise<results> }`: a deployed copy,
+ * run once the project's package is hidden. Each `lane` is built in order (they share a project),
+ * the lanes in parallel
+ */
+function deploymentLanes(app, tmp, shipped) {
   const lanes = [];
 
   // Vite SSR keeps dependencies external by default: the package is loaded from node_modules (run
@@ -586,9 +805,8 @@ function deploymentLanes(app, tmp) {
   // build machine's path for `import.meta.url`), so out of the box the binary is not found where it
   // is deployed (known; the build must still succeed). The config of the docs
   // (`serverExternalPackages` + `outputFileTracingIncludes`) must work with webpack and Turbopack,
-  // also in a monorepo (`node_modules` above the Next.js project)
-  const nextConfig = (nodeModules) =>
-    `serverExternalPackages: ['lipilekhika'], outputFileTracingIncludes: { '/**': ['${nodeModules}/lipilekhika/dist/native/**'] }`;
+  // also in a monorepo (`node_modules` above the Next.js project). The WASM routes and the edge
+  // routes must always work
   lanes.push(
     [
       ['next (webpack) standalone', ['build', '--webpack'], false, false, false],
@@ -605,52 +823,25 @@ function deploymentLanes(app, tmp) {
       ['next (turbopack) standalone', ['build'], false, false, false]
     ].map(([label, args, nested, config, required]) => ({
       label,
-      build: async () => {
-        // single package: the Next.js project is the temp project (its node_modules); monorepo: a
-        // directory below it
-        const nextApp = nested ? path.join(app, 'next-app') : app;
-        mkdirSync(path.join(nextApp, 'app', 'api', 't'), { recursive: true });
-        if (nested) writeFileSync(path.join(nextApp, 'package.json'), '{ "private": true }\n');
-        const root = JSON.stringify(app);
-        const extra = config
-          ? `, ${nextConfig(nested ? '../node_modules' : './node_modules')}`
-          : '';
-        writeFileSync(
-          path.join(nextApp, 'next.config.mjs'),
-          `export default { output: 'standalone', outputFileTracingRoot: ${root}, turbopack: { root: ${root} }${extra} };\n`
-        );
-        writeFileSync(path.join(nextApp, 'app', 'api', 't', 'route.js'), NEXT_ROUTE);
-        try {
-          // the build itself must always succeed (it failed on `new URL('../native/', ...)`)
-          const res = await exec(bin(app, 'next'), args, nextApp, { NEXT_TELEMETRY_DISABLED: '1' });
-          if (!res.ok) return failure(label, `build failed:\n${tail(res.output)}`);
-          const deployed = path.join(tmp, `deploy-${idOf(label)}`);
-          cpSync(path.join(nextApp, '.next', 'standalone'), deployed, COPY);
-          const server = path.join(deployed, nested ? 'next-app' : '', 'server.js');
-          return {
-            run: async () =>
-              deploymentResult(
-                label,
-                await serverReport(server, path.dirname(server), '/api/t', {
-                  NEXT_TELEMETRY_DISABLED: '1'
-                }),
-                required,
-                'builds; binary not traced without the config of the docs, known'
-              )
-          };
-        } finally {
-          // the next build starts from a project without this one's files
-          for (const file of ['next.config.mjs', 'app', '.next']) {
-            rmSync(path.join(nextApp, file), { recursive: true, force: true });
-          }
-        }
-      }
+      build: () =>
+        nextDeployment(app, tmp, shipped, {
+          label,
+          args,
+          nested,
+          include: config
+            ? `${nested ? '../node_modules' : './node_modules'}/lipilekhika/dist/native/**`
+            : null,
+          required,
+          known: 'builds; binary not traced without the config of the docs, known'
+        })
     }))
   );
 
   // SvelteKit (`lipilekhika` in the app's `dependencies`, as a user has it). adapter-vercel traces
   // the function's files with nft (the setup that broke): run as Vercel's launcher does, from a copy.
   // adapter-node keeps dependencies external: run where `node_modules` is installed
+  const routes = Object.keys(SERVER_ROUTES).map((r) => `/api/${r}`);
+  const kinds = Object.fromEntries(Object.entries(SERVER_ROUTES).map(([r, k]) => [`/api/${r}`, k]));
   for (const adapter of ['vercel', 'node']) {
     const label = `sveltekit (adapter-${adapter})`;
     lanes.push([
@@ -658,22 +849,25 @@ function deploymentLanes(app, tmp) {
         label,
         build: async () => {
           const skApp = path.join(app, `sveltekit-${adapter}`);
-          mkdirSync(path.join(skApp, 'src', 'routes', 'api', 't'), { recursive: true });
           writeFileSync(
-            path.join(skApp, 'package.json'),
+            path.join(mkdirP(skApp), 'package.json'),
             '{ "private": true, "type": "module", "dependencies": { "lipilekhika": "*" } }\n'
           );
           writeFileSync(path.join(skApp, 'vite.config.js'), SVELTEKIT_CONFIG(adapter));
-          writeFileSync(path.join(skApp, 'src', 'app.html'), SVELTEKIT_HTML);
-          writeFileSync(
-            path.join(skApp, 'src', 'routes', 'api', 't', '+server.js'),
-            SVELTEKIT_ROUTE
-          );
+          writeFileSync(path.join(mkdirP(skApp, 'src'), 'app.html'), SVELTEKIT_HTML);
+          for (const [r, kind] of Object.entries(SERVER_ROUTES)) {
+            writeFileSync(
+              path.join(mkdirP(skApp, 'src', 'routes', 'api', r), '+server.js'),
+              SVELTEKIT_ROUTE(KINDS[kind])
+            );
+          }
           const res = await exec(bin(app, 'vite'), ['build'], skApp);
           if (!res.ok) return failure(label, `build failed:\n${tail(res.output)}`);
           if (adapter === 'node') {
             const server = path.join(skApp, 'build', 'index.js');
-            return deploymentResult(label, await serverReport(server, skApp, '/api/t'), true);
+            return routeResults(label, await serverReports(server, skApp, routes), kinds, {
+              required: true
+            });
           }
           const functions = path.join(skApp, '.vercel', 'output', 'functions');
           const func = findVercelFunction(functions);
@@ -681,18 +875,22 @@ function deploymentLanes(app, tmp) {
           const deployed = path.join(tmp, `deploy-${idOf(label)}`);
           cpSync(func, deployed, COPY);
           return {
-            run: async () =>
-              deploymentResult(
+            run: async () => [
+              ...routeResults(
                 label,
-                parseReport(
+                parseRouteReports(
                   await exec(
                     process.execPath,
-                    [path.join(app, 'vercel_run.mjs'), deployed, '/api/t'],
+                    [path.join(app, 'vercel_run.mjs'), deployed, ...routes],
                     deployed
-                  )
+                  ),
+                  routes
                 ),
-                true
-              )
+                kinds,
+                { required: true }
+              ),
+              binariesResult(label, deployed, shipped)
+            ]
           };
         }
       }
@@ -702,28 +900,52 @@ function deploymentLanes(app, tmp) {
   // Netlify Functions, packaged by Netlify's bundler (zip-it-and-ship-it) as a directory, copied
   // out of the project. `export default` functions are always traced (nft), `handler` ones with the
   // configured `node_bundler`: esbuild bundles the package, so it needs `external_node_modules`
-  for (const [label, file, source, config, required] of [
-    ['netlify function (export default)', 'fn.mjs', NETLIFY_V2, {}, true],
-    ['netlify function (handler)', 'fn.js', NETLIFY_V1, {}, true],
+  // (`lipilekhika/node`; the WASM entries are bundled with their embedded module)
+  for (const [label, file, source, kind, config, required] of [
+    ['netlify function (export default)', 'fn.mjs', NETLIFY_V2, 'node', {}, true],
+    ['netlify function (handler)', 'fn.js', NETLIFY_V1, 'node', {}, true],
     [
       'netlify function (handler, esbuild + external_node_modules)',
       'fn.js',
       NETLIFY_V1,
+      'node',
       { nodeBundler: 'esbuild', externalNodeModules: ['lipilekhika'] },
       true
     ],
-    ['netlify function (handler, esbuild)', 'fn.js', NETLIFY_V1, { nodeBundler: 'esbuild' }, false]
+    [
+      'netlify function (handler, esbuild)',
+      'fn.js',
+      NETLIFY_V1,
+      'node',
+      { nodeBundler: 'esbuild' },
+      false
+    ],
+    ['netlify function lipilekhika/wasm (export default)', 'fn.mjs', NETLIFY_V2, 'wasm', {}, true],
+    [
+      'netlify function lipilekhika/wasm (handler, esbuild)',
+      'fn.js',
+      NETLIFY_V1,
+      'wasm',
+      { nodeBundler: 'esbuild' },
+      true
+    ],
+    [
+      'netlify function lipilekhika (handler, esbuild)',
+      'fn.js',
+      NETLIFY_V1,
+      'wasm-root',
+      { nodeBundler: 'esbuild' },
+      true
+    ]
   ]) {
     lanes.push([
       {
         label,
         build: async () => {
           const id = idOf(label);
-          const functions = path.join(app, `netlify-${id}`, 'functions');
-          mkdirSync(functions, { recursive: true });
-          writeFileSync(path.join(functions, file), source);
-          const out = path.join(app, 'out', id);
-          mkdirSync(out, { recursive: true });
+          const functions = mkdirP(app, `netlify-${id}`, 'functions');
+          writeFileSync(path.join(functions, file), source(KINDS[kind]));
+          const out = mkdirP(app, 'out', id);
           const res = await exec(
             process.execPath,
             ['netlify_zip.mjs', functions, out, app, JSON.stringify(config)],
@@ -739,21 +961,28 @@ function deploymentLanes(app, tmp) {
             result.runtimeAPIVersion === 2
               ? path.join(fnDir, path.relative(app, result.mainFile))
               : path.join(fnDir, result.entryFilename);
+          const note = `bundler ${result.bundler}`;
           return {
-            run: async () =>
-              deploymentResult(
-                label,
-                parseReport(
-                  await exec(
-                    process.execPath,
-                    [path.join(app, 'netlify_run.mjs'), entry, String(result.runtimeAPIVersion)],
-                    fnDir
-                  )
+            run: async () => {
+              const report = parseReport(
+                await exec(
+                  process.execPath,
+                  [path.join(app, 'netlify_run.mjs'), entry, String(result.runtimeAPIVersion)],
+                  fnDir
+                )
+              );
+              if (kind !== 'node') return wasmResult(label, report, note);
+              return [
+                deploymentResult(
+                  label,
+                  report,
+                  required,
+                  'loads; binary not packaged without external_node_modules, known',
+                  note
                 ),
-                required,
-                'loads; binary not packaged without external_node_modules, known',
-                `bundler ${result.bundler}`
-              )
+                required && binariesResult(label, fnDir, shipped)
+              ];
+            }
           };
         }
       }
@@ -766,9 +995,10 @@ function deploymentLanes(app, tmp) {
       label: 'nitro (node-server) .output',
       build: async (label) => {
         const nitroApp = path.join(app, 'nitro-app');
-        mkdirSync(path.join(nitroApp, 'routes'), { recursive: true });
-        writeFileSync(path.join(nitroApp, 'nitro.config.mjs'), 'export default {};\n');
-        writeFileSync(path.join(nitroApp, 'routes', 't.js'), NITRO_ROUTE);
+        writeFileSync(path.join(mkdirP(nitroApp), 'nitro.config.mjs'), 'export default {};\n');
+        for (const [r, kind] of Object.entries(SERVER_ROUTES)) {
+          writeFileSync(path.join(mkdirP(nitroApp, 'routes'), `${r}.js`), NITRO_ROUTE(KINDS[kind]));
+        }
         const res = await exec(bin(app, 'nitropack'), ['build'], nitroApp, {
           NITRO_PRESET: 'node-server'
         });
@@ -776,8 +1006,17 @@ function deploymentLanes(app, tmp) {
         const deployed = path.join(tmp, 'deploy-nitro');
         cpSync(path.join(nitroApp, '.output'), deployed, COPY);
         const server = path.join(deployed, 'server', 'index.mjs');
+        const nitroRoutes = Object.keys(SERVER_ROUTES).map((r) => `/${r}`);
         return {
-          run: async () => deploymentResult(label, await serverReport(server, deployed, '/t'), true)
+          run: async () => [
+            ...routeResults(
+              label,
+              await serverReports(server, deployed, nitroRoutes),
+              Object.fromEntries(Object.entries(SERVER_ROUTES).map(([r, k]) => [`/${r}`, k])),
+              { required: true }
+            ),
+            binariesResult(label, deployed, shipped)
+          ]
         };
       }
     }
@@ -785,12 +1024,162 @@ function deploymentLanes(app, tmp) {
   return lanes;
 }
 
+/** `mkdir -p` of the joined path, returns it */
+function mkdirP(...parts) {
+  const dir = path.join(...parts);
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+/**
+ * A Next.js standalone build of `project` (or its `next-app` directory, `nested`) with the
+ * routes of `NEXT_ROUTES`, `include` the binaries' path for `outputFileTracingIncludes` (with
+ * `serverExternalPackages`), or `null` for no config. Copied out of the project, its server is
+ * run once the project's package is hidden
+ */
+async function nextDeployment(
+  project,
+  tmp,
+  shipped,
+  { label, args, nested, include, required, known }
+) {
+  const nextApp = nested ? path.join(project, 'next-app') : project;
+  for (const r of Object.keys(NEXT_ROUTES)) mkdirP(nextApp, 'app', 'api', r);
+  if (nested) writeFileSync(path.join(nextApp, 'package.json'), '{ "private": true }\n');
+  const root = JSON.stringify(project);
+  const extra = include
+    ? `, serverExternalPackages: ['lipilekhika'], outputFileTracingIncludes: { '/**': ['${include}'] }`
+    : '';
+  writeFileSync(
+    path.join(nextApp, 'next.config.mjs'),
+    `export default { output: 'standalone', outputFileTracingRoot: ${root}, turbopack: { root: ${root} }${extra} };\n`
+  );
+  for (const [r, source] of Object.entries(NEXT_ROUTES)) {
+    writeFileSync(path.join(nextApp, 'app', 'api', r, 'route.js'), source);
+  }
+  try {
+    // the build itself must always succeed (it failed on `new URL('../native/', ...)`)
+    const res = await exec(bin(project, 'next'), args, nextApp, { NEXT_TELEMETRY_DISABLED: '1' });
+    if (!res.ok) return failure(label, `build failed:\n${tail(res.output)}`);
+    const deployed = path.join(tmp, `deploy-${idOf(label)}`);
+    cpSync(path.join(nextApp, '.next', 'standalone'), deployed, COPY);
+    const server = path.join(deployed, nested ? 'next-app' : '', 'server.js');
+    const routes = Object.keys(NEXT_ROUTES).map((r) => `/api/${r}`);
+    return {
+      run: async () => {
+        const reports = await serverReports(server, path.dirname(server), routes, {
+          NEXT_TELEMETRY_DISABLED: '1'
+        });
+        return [
+          ...routeResults(
+            label,
+            reports,
+            Object.fromEntries(
+              Object.keys(NEXT_ROUTES).map((r) => [`/api/${r}`, r === 't' ? 'node' : 'wasm'])
+            ),
+            { required, known }
+          ),
+          required && binariesResult(label, deployed, shipped)
+        ];
+      }
+    };
+  } finally {
+    // the next build starts from a project without this one's files
+    for (const file of ['next.config.mjs', 'app', '.next']) {
+      rmSync(path.join(nextApp, file), { recursive: true, force: true });
+    }
+  }
+}
+
+/**
+ * pnpm's default layout (isolated: `node_modules/lipilekhika` links into `node_modules/.pnpm`),
+ * in its own project `strict`: nft traces every binary of `lipilekhika/node`; Next.js standalone
+ * with the config for pnpm (the `.pnpm` path, webpack and Turbopack) and the one of the docs
+ * (Turbopack; with webpack its `node_modules/lipilekhika` directory hides the package's link: known,
+ * the route fails to load)
+ */
+function strictPnpmLanes(strict, tmp, shipped) {
+  const PNPM_INCLUDE = './node_modules/.pnpm/lipilekhika@*/node_modules/lipilekhika/dist/native/**';
+  const DOCS_INCLUDE = './node_modules/lipilekhika/dist/native/**';
+  const known = 'docs config: its node_modules/lipilekhika directory hides the pnpm link, known';
+  return [
+    [
+      {
+        label: 'pnpm strict: nft lipilekhika/node',
+        build: async (label) => {
+          const res = await exec(
+            process.execPath,
+            ['nft_trace.mjs', path.join(strict, 'trace_node.mjs'), strict],
+            strict
+          );
+          const line = res.output.split('\n').find((l) => l.startsWith('TRACED '));
+          if (!res.ok || !line) return failure(label, `trace failed:\n${tail(res.output)}`);
+          const traced = new Set(
+            JSON.parse(line.slice('TRACED '.length)).map((f) => path.basename(f))
+          );
+          const missing = shipped.filter((b) => !traced.has(b));
+          return missing.length === 0
+            ? pass(label, `${shipped.length} of ${shipped.length} binaries traced through .pnpm`)
+            : failure(label, `not traced: ${missing.join(', ')}`);
+        }
+      }
+    ],
+    [
+      [
+        'pnpm strict: next (webpack) standalone + pnpm config',
+        ['build', '--webpack'],
+        PNPM_INCLUDE,
+        true
+      ],
+      ['pnpm strict: next (turbopack) standalone + pnpm config', ['build'], PNPM_INCLUDE, true],
+      ['pnpm strict: next (turbopack) standalone + docs config', ['build'], DOCS_INCLUDE, true],
+      [
+        'pnpm strict: next (webpack) standalone + docs config',
+        ['build', '--webpack'],
+        DOCS_INCLUDE,
+        false
+      ]
+    ].map(([label, args, include, required]) => ({
+      label,
+      build: async () => {
+        const step = await nextDeployment(strict, tmp, shipped, {
+          label,
+          args,
+          nested: false,
+          include,
+          required: true,
+          known
+        });
+        if (required || !step.run) return step;
+        // known to fail: the route of `lipilekhika/node` does not load (`Cannot find module`)
+        return {
+          run: async () =>
+            (await step.run()).map((r) =>
+              r &&
+              !r.ok &&
+              r.label === label &&
+              /Cannot find module|ERR_MODULE_NOT_FOUND/.test(r.detail)
+                ? pass(label, known)
+                : r &&
+                    !r.ok &&
+                    r.label.startsWith(`${label} `) &&
+                    /Cannot find module|ERR_MODULE_NOT_FOUND/.test(r.detail)
+                  ? pass(r.label, 'known, as the lipilekhika/node route')
+                  : r
+            )
+        };
+      }
+    }))
+  ];
+}
+
 /** Installs the tarball and the tools into `app` with Bun, pnpm or npm */
 function install(pm, app, tarball) {
   const specs = Object.entries(TOOLS).map(([name, version]) => `${name}@${version}`);
   if (pm === 'bun') return runOrThrow('bun', ['add', '--no-summary', tarball, ...specs], app);
   if (pm === 'pnpm') {
-    // the npm (hoisted) layout, like the other two: the tools resolve their own dependencies
+    // the npm (hoisted) layout, like the other two: the tools resolve their own dependencies (the
+    // isolated layout has its own checks, `strictPnpmLanes`)
     return runOrThrow(
       'pnpm',
       ['add', '--config.node-linker=hoisted', '--allow-build=esbuild', tarball, ...specs],
@@ -809,6 +1198,11 @@ const pm = arg('--pm') ?? (hasBun ? 'bun' : 'npm');
 const selected = (label) => !only || only.some((name) => label.startsWith(name));
 
 const tmp = mkdtempSync(path.join(os.tmpdir(), 'lipilekhika-bundlers-'));
+/** renamed while the bundles and deployments run: `[from, to]` */
+const hidden = [];
+const restore = () => {
+  for (const [from, to] of hidden.splice(0)) renameSync(to, from);
+};
 try {
   let tarball = arg('--tarball');
   if (tarball) {
@@ -823,14 +1217,51 @@ try {
   const app = path.join(tmp, 'app');
   mkdirSync(app);
   writeFileSync(path.join(app, 'package.json'), '{ "private": true }\n');
+
+  // the pnpm (isolated layout) project, installed while the main one is
+  const strictSelected = selected('pnpm strict');
+  const hasPnpm = strictSelected && has('pnpm');
+  if (strictSelected && !hasPnpm && PNPM_STRICT_REQUIRED) {
+    throw new Error('pnpm not found, and --pnpm-strict was given');
+  }
+  const strict = path.join(tmp, 'strict');
+  let strictInstall = null;
+  if (hasPnpm) {
+    mkdirSync(strict);
+    writeFileSync(path.join(strict, 'package.json'), '{ "private": true }\n');
+    strictInstall = exec(
+      'pnpm',
+      ['add', tarball, ...Object.entries(STRICT_TOOLS).map(([n, v]) => `${n}@${v}`)],
+      strict
+    );
+  }
+
   const started = Date.now();
   install(pm, app, tarball);
   console.log(`Installed with ${pm} in ${((Date.now() - started) / 1000).toFixed(1)} s`);
+  if (strictInstall) {
+    const res = await strictInstall;
+    if (!res.ok) throw new Error(`pnpm (isolated layout) install failed:\n${tail(res.output)}`);
+    writeFileSync(path.join(strict, 'nft_trace.mjs'), NFT_TRACE);
+    writeFileSync(
+      path.join(strict, 'trace_node.mjs'),
+      `import { transliterate_node } from 'lipilekhika/node';\nexport const t = transliterate_node;\n`
+    );
+    console.log(
+      `Installed with pnpm (isolated layout) in ${((Date.now() - started) / 1000).toFixed(1)} s`
+    );
+  } else if (strictSelected) {
+    console.log('  --  pnpm not found: the pnpm (isolated layout) checks are skipped');
+  }
 
-  const nativeDir = path.join(app, 'node_modules', 'lipilekhika', 'dist', 'native');
-  const binaries = existsSync(nativeDir) ? readdirSync(nativeDir) : [];
-  // the binary this platform loads (for the env var check)
-  const binaryPath = binaries
+  const packageDir = path.join(app, 'node_modules', 'lipilekhika');
+  const nativeDir = path.join(packageDir, 'dist', 'native');
+  const shipped = existsSync(nativeDir)
+    ? readdirSync(nativeDir).filter((f) => f.endsWith('.node'))
+    : [];
+  // the binary this platform loads (for the env var check), copied out of the package: it is
+  // hidden while the bundles run
+  const hostBinary = shipped
     .map((f) => path.join(nativeDir, f))
     .find((f) => {
       try {
@@ -840,11 +1271,15 @@ try {
         return false;
       }
     });
-  if (!binaryPath) throw new Error(`no native binary for this platform in ${nativeDir}`);
+  if (!hostBinary) throw new Error(`no native binary for this platform in ${nativeDir}`);
+  const binaryPath = path.join(mkdirP(tmp, 'native'), path.basename(hostBinary));
+  copyFileSync(hostBinary, binaryPath);
 
+  for (const [kind, { file }] of Object.entries(KINDS)) {
+    writeFileSync(path.join(app, `${file}.mjs`), esmEntry(KINDS[kind]));
+    writeFileSync(path.join(app, `${file}.cjs`), cjsEntry(KINDS[kind]));
+  }
   for (const [file, content] of [
-    ['entry.mjs', ESM_ENTRY],
-    ['entry.cjs', CJS_ENTRY],
     ['rollup.config.mjs', ROLLUP_CONFIG],
     ['vite.config.mjs', VITE_CONFIG],
     ['webpack.config.cjs', WEBPACK_CONFIG],
@@ -855,27 +1290,21 @@ try {
     writeFileSync(path.join(app, file), content);
   }
 
-  console.log(`Bundlers (the package in the output; ${CONCURRENCY} at a time)`);
+  // builds: the deployment lanes first (the long ones), then every bundle
   const bundlers = bundlerChecks(app, hasBun).filter((c) => selected(c.label));
-  print(
-    await pool(
-      bundlers.map(({ label, build }) => async () => {
-        const file = await build();
-        if (typeof file !== 'string') return failure(label, `build failed:\n${file.error}`);
-        return checkBundle(label, file, binaryPath);
-      }),
-      CONCURRENCY
-    )
-  );
-
-  console.log('Deployments (the native binary must work)');
-  // builds (and the checks run in place), lanes in parallel
-  const lanes = deploymentLanes(app, tmp)
+  const lanes = [
+    ...deploymentLanes(app, tmp, shipped),
+    ...(hasPnpm ? strictPnpmLanes(strict, tmp, shipped) : [])
+  ]
     .map((lane) => lane.filter((c) => selected(c.label)))
     .filter((lane) => lane.length > 0);
-  const steps = (
-    await pool(
-      lanes.map((lane) => async () => {
+  console.log(
+    `Building ${bundlers.length} bundles and ${lanes.flat().length} deployments (${CONCURRENCY} at a time)`
+  );
+  const buildStarted = Date.now();
+  const built = await pool(
+    [
+      ...lanes.map((lane) => async () => {
         const done = [];
         for (const { label, build } of lane) {
           let step;
@@ -888,22 +1317,58 @@ try {
         }
         return done;
       }),
-      CONCURRENCY
-    )
-  ).flat();
-  // the deployed copies, all at once with the project's binaries hidden: a build can have the
-  // project's absolute path in it (webpack writes the path of `import.meta.url`), which would find
-  // them here and pass where a real deployment fails
-  const deployedRuns = steps.filter((s) => s.step.run);
-  if (deployedRuns.length > 0) renameSync(nativeDir, `${nativeDir}.hidden`);
-  try {
-    const ran = await Promise.all(deployedRuns.map((s) => s.step.run()));
-    deployedRuns.forEach((s, i) => (s.step = ran[i]));
-  } finally {
-    if (deployedRuns.length > 0) renameSync(`${nativeDir}.hidden`, nativeDir);
+      ...bundlers.map((check) => async () => ({ check, file: await check.build() }))
+    ],
+    CONCURRENCY
+  );
+  const steps = built.slice(0, lanes.length).flat();
+  const bundles = built.slice(lanes.length);
+  console.log(`Built in ${((Date.now() - buildStarted) / 1000).toFixed(1)} s`);
+
+  // every bundle and deployed copy, all at once with the project's package hidden: a build can
+  // have the project's absolute path in it (webpack writes the path of `import.meta.url`), which
+  // would find it here and pass where a real deployment fails
+  const toHide = [[packageDir, `${packageDir}.hidden`]];
+  if (hasPnpm)
+    toHide.push([path.join(strict, 'node_modules'), path.join(strict, 'node_modules.hidden')]);
+  for (const [from, to] of toHide) {
+    renameSync(from, to);
+    hidden.push([from, to]);
   }
+  const runStarted = Date.now();
+  let bundleResults;
+  try {
+    const deployedRuns = steps.filter((s) => s.step?.run);
+    [bundleResults] = await Promise.all([
+      pool(
+        bundles.map(({ check, file }) => async () => {
+          if (typeof file !== 'string') return failure(check.label, `build failed:\n${file.error}`);
+          if (check.kind === 'node') return checkNodeBundle(check.label, file, binaryPath);
+          return wasmResult(check.label, await runReport(file), 'embedded module, bundled');
+        }),
+        CONCURRENCY * 2
+      ),
+      Promise.all(
+        deployedRuns.map(async (s) => {
+          try {
+            s.step = await s.step.run();
+          } catch (error) {
+            s.step = failure(s.label, `failed:\n${error.stack ?? error}`);
+          }
+        })
+      )
+    ]);
+  } finally {
+    restore();
+  }
+  console.log(
+    `Bundlers (the package in the output, run with the package hidden; ran in ${((Date.now() - runStarted) / 1000).toFixed(1)} s)`
+  );
+  print(bundleResults);
+  console.log('Deployments (the native binary must work, and the WASM routes)');
   print(steps.map((s) => s.step));
 } finally {
+  restore();
   rmSync(tmp, { recursive: true, force: true });
 }
 if (failed > 0) {

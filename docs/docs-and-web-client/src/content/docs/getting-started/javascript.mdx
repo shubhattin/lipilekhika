@@ -219,6 +219,8 @@ export default {
 };
 ```
 
+With **pnpm's default isolated layout** (and webpack), use `./node_modules/.pnpm/lipilekhika@*/node_modules/lipilekhika/dist/native/**` instead (with `./node_modules/lipilekhika/...`, standalone output creates a plain `node_modules/lipilekhika` directory that shadows pnpm's symlink to the package).
+
 - **`LIPILEKHIKA_NATIVE_LIBRARY_PATH`** (or `NAPI_RS_NATIVE_LIBRARY_PATH`) — the full path of the `.node` file to load, in place of the one in the package.
 - Up to 1.1.0 (from 1.0.14) the binaries were not found by file tracers at all (the deployment threw `Missing native Lipilekhika binary`): update to a newer version.
 - For a stack not listed, **exercise a production-like build** before relying on it, and check with `isNativeAvailable()`.
