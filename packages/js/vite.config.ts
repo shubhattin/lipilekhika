@@ -194,11 +194,24 @@ function nativeDirPlugin(): Plugin {
  *   import.meta.url)`, which library mode would inline as base64 into the glue chunk that every
  *   WASM entry shares. The bindings always pass the module explicitly, so the fallback is removed:
  *   only the chunk of `wasm/bind.ts` carries the base64 copy.
+ * - The glue's `typeof Response` / `typeof Request` checks are skipped for a `WebAssembly.Module`
+ *   or bytes: in Node.js the first access of those globals loads `undici` (~20 ms of cold start),
+ *   though the embedded module and most `initWasm` sources are never a `Response` / `Request`.
  */
 function wasmModuleImportsPlugin(): Plugin {
   // Vite ids use `/` on every OS: compare normalized paths (without a query)
   const GLUE_PATH = normalizePath(path.resolve(__dirname, 'wasm/pkg/lipilekhika_wasm.js'));
   const DEFAULT_URL = "module_or_path = new URL('lipilekhika_wasm_bg.wasm', import.meta.url);";
+  const notBytes = (v: string) =>
+    `!(${v} instanceof WebAssembly.Module || ArrayBuffer.isView(${v}) || ${v} instanceof ArrayBuffer)`;
+  const RESPONSE_CHECK = "typeof Response === 'function' && module instanceof Response";
+  const REQUEST_CHECK = "(typeof Request === 'function' && module_or_path instanceof Request)";
+  /** glue text -> its replacement */
+  const GLUE_REWRITES: [string, string][] = [
+    [DEFAULT_URL, "throw new Error('lipilekhika: the WASM module must be passed to init()');"],
+    [RESPONSE_CHECK, `${notBytes('module')} && ${RESPONSE_CHECK}`],
+    [REQUEST_CHECK, `(${notBytes('module_or_path')} && ${REQUEST_CHECK.slice(1)}`]
+  ];
   const BIND_PATH = normalizePath(path.resolve(__dirname, 'wasm/bind.ts'));
   const BIND_URL = "new URL('./pkg/lipilekhika_wasm_bg.wasm', import.meta.url)";
   const BROWSER_BIND_PATH = normalizePath(path.resolve(__dirname, 'wasm/bind_browser.ts'));
@@ -240,14 +253,14 @@ function wasmModuleImportsPlugin(): Plugin {
         return code.replace(BIND_URL, BROWSER_URL_PLACEHOLDER);
       }
       if (id !== GLUE_PATH) return null;
-      if (!code.includes(DEFAULT_URL)) {
-        this.error(`wasm-bindgen glue changed: \`${DEFAULT_URL}\` not found in ${id}`);
+      for (const [from, to] of GLUE_REWRITES) {
+        if (code.split(from).length !== 2) {
+          this.error(`wasm-bindgen glue changed: \`${from}\` not found once in ${id}`);
+        }
+        code = code.replace(from, to);
       }
       rewritten.add(id);
-      return code.replace(
-        DEFAULT_URL,
-        "throw new Error('lipilekhika: the WASM module must be passed to init()');"
-      );
+      return code;
     },
     buildEnd(error) {
       if (error) return;

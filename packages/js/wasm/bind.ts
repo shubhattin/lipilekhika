@@ -9,11 +9,25 @@
 import init, { initSync, type InitOutput } from './pkg/lipilekhika_wasm.js';
 import { createWasmBackend } from './core';
 
-/** base64 to bytes (`Uint8Array.fromBase64` where available, else `atob`) */
+/**
+ * base64 to bytes: `Uint8Array.fromBase64` where available (Node 25+, Bun, Deno, current
+ * browsers), else Node's `Buffer` (Node 22/24, much faster than the loop), else `atob`.
+ * `Buffer` is read from `globalThis`: a bare `Buffer` makes browser bundlers inject a polyfill.
+ */
 export function bytesFromBase64(base64: string): Uint8Array<ArrayBuffer> {
   const from_base64 = (Uint8Array as { fromBase64?: (b: string) => Uint8Array<ArrayBuffer> })
     .fromBase64;
   if (typeof from_base64 === 'function') return from_base64(base64);
+  const buffer = (
+    globalThis as {
+      Buffer?: { from(s: string, encoding: 'base64'): Uint8Array<ArrayBuffer> };
+    }
+  ).Buffer;
+  if (typeof buffer?.from === 'function') {
+    const buf = buffer.from(base64, 'base64');
+    // a plain view (no copy) of the `Buffer`'s memory
+    return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  }
   const binary = atob(base64);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
@@ -35,7 +49,8 @@ export async function loadEmbeddedWasm(): Promise<InitOutput> {
       return await init({ module_or_path: wasmSource() });
     } catch (cause) {
       throw new Error(
-        'Failed to load the embedded Lipi Lekhika WASM module. On runtimes that do not allow ' +
+        'Failed to load the embedded Lipi Lekhika WASM module. In browsers, ensure your Content ' +
+          "Security Policy allows 'wasm-unsafe-eval' in script-src. On runtimes that do not allow " +
           "compiling WebAssembly from bytes (Cloudflare Workers, Vercel Edge) use 'lipilekhika/wasm'.",
         { cause }
       );
