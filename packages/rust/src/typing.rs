@@ -4,6 +4,7 @@
 
 use crate::custom_options::CustomOptions;
 use crate::scripts::{Script, ScriptListEnum};
+use alloc::borrow::ToOwned;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -14,17 +15,20 @@ use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
 use crate::script_data::{ListKind, ScriptData};
+use crate::transliterate::helpers::{common_prefix_len, is_standard_scheme};
 use crate::transliterate::transliterate::{
-    TransliterateScratch, TransliterationFnOptions, TransliterationOutput,
-    resolve_transliteration_rules, transliterate_other_to_brahmic_fast,
-    transliterate_text_core_with,
+    CheckpointResult, TransliterateScratch, TransliterationFnOptions, TransliterationOutput,
+    TypingCheckpoint, resolve_transliteration_rules, transliterate_other_to_brahmic_fast,
+    transliterate_other_to_other_fast, transliterate_text_core_with,
 };
 
 /// Default time in milliseconds after which the context will be cleared automatically.
 pub const DEFAULT_AUTO_CONTEXT_CLEAR_TIME_MS: u64 = 4500;
 
-/// Typing keeps the input of the current context and transliterates all of it on every key. The
-/// context is cleared at a space or punctuation, but a long run of letters would keep growing.
+/// Typing keeps the input of the current context and transliterates all of it on every key (on
+/// the fast paths only from the last token, see `TypingContext::checkpoint`, but the commit below
+/// and the other scripts read all of it). The context is cleared at a space or punctuation, but a
+/// long run of letters would keep growing.
 /// Once the context input is `CONTEXT_TRIM_LENGTH` keys (chars) long, its start is committed,
 /// keeping about the last `CONTEXT_KEEP_LENGTH` (see [`TypingContext::commit_context_start`]).
 /// Counted in chars, like the TS (code points) and Go (runes) versions, so all of them commit at
@@ -81,6 +85,29 @@ pub struct TypingDiff {
     pub context_length: usize,
 }
 
+/// The streaming fast path a typing context uses (see [`TypingContext::new`])
+#[derive(Debug, Clone, Copy)]
+enum TypingFastPath {
+    /// typing into a brahmic script
+    Brahmic {
+        halant: &'static str,
+        nuqta: Option<&'static str>,
+    },
+    /// typing into an `other` script (not `Normal`)
+    Other { om_only_at_word_start: bool },
+}
+
+/// Where the diff text of the last key is
+#[derive(Debug, Clone, Copy)]
+enum DiffText {
+    /// `curr_output[start..]`
+    Output(usize),
+    /// `scratch.out[start..]`
+    Scratch(usize),
+    /// `diff_buf`
+    Buf,
+}
+
 /// Stateful isolated context for character-by-character input typing.
 ///
 /// With the `std` feature, idle time between keys (via `std::time`) can auto-clear the
@@ -111,10 +138,21 @@ pub struct TypingContext {
     to_script_data: &'static ScriptData,
     trans_options: CustomOptions,
     custom_rules: Vec<crate::script_data::Rule>,
+    /// `None`: the generic core (Tamil-Extended, `Normal`, custom rules)
+    fast_path: Option<TypingFastPath>,
+    /// With a fast path: where the transliteration of the next key resumes. `curr_input` before
+    /// `in_pos` gave `curr_output[..out_len]`, which the next key does not change, so only the
+    /// rest is transliterated and diffed (O(1) per key instead of the whole context).
+    checkpoint: TypingCheckpoint,
     /// Buffers reused across keys; after each key `scratch.out` holds a spare output
-    /// allocation (the previous output, swapped out of `curr_output`), so steady-state
-    /// typing allocates only the returned diff text.
+    /// allocation, so steady-state typing allocates only the returned diff text.
     scratch: TransliterateScratch,
+    /// the diff text, when it is not left in `curr_output` / `scratch.out`
+    diff_buf: String,
+    diff_text: DiffText,
+    /// tests: transliterate with the generic cursor path (no fast paths at all)
+    #[cfg(test)]
+    generic_core: bool,
 }
 
 impl TypingContext {
@@ -127,6 +165,26 @@ impl TypingContext {
         let to_script_data = ScriptData::get_script_data(&typing_script);
 
         let resolved = resolve_transliteration_rules(from_script_data, to_script_data, None);
+
+        let fast_path = if !resolved.custom_rules.is_empty()
+            || typing_script == ScriptListEnum::TamilExtended
+        {
+            None
+        } else {
+            match to_script_data {
+                ScriptData::Brahmic { halant, nuqta, .. } => Some(TypingFastPath::Brahmic {
+                    halant,
+                    nuqta: *nuqta,
+                }),
+                ScriptData::Other { .. } if typing_script != ScriptListEnum::Normal => {
+                    Some(TypingFastPath::Other {
+                        om_only_at_word_start: is_standard_scheme(&ScriptListEnum::Normal)
+                            || is_standard_scheme(&typing_script),
+                    })
+                }
+                ScriptData::Other { .. } => None,
+            }
+        };
 
         Self {
             typing_script,
@@ -145,7 +203,13 @@ impl TypingContext {
             to_script_data,
             trans_options: resolved.trans_options,
             custom_rules: resolved.custom_rules,
+            fast_path,
+            checkpoint: TypingCheckpoint::default(),
             scratch: TransliterateScratch::default(),
+            diff_buf: String::new(),
+            diff_text: DiffText::Buf,
+            #[cfg(test)]
+            generic_core: false,
         }
     }
 
@@ -160,6 +224,7 @@ impl TypingContext {
         self.curr_context_length = 0;
         self.next_trim_length = CONTEXT_TRIM_LENGTH;
         self.curr_input_length = 0;
+        self.checkpoint = TypingCheckpoint::default();
     }
 
     /// Transliterates `input` (the context input or a part of it) in typing mode.
@@ -169,34 +234,95 @@ impl TypingContext {
     /// for the last vyanjana of the text (`kkk` is क्क्क, its head `kk` on its own would be क्क).
     fn transliterate_input(&mut self, input: &str, at_text_end: bool) -> TransliterationOutput {
         let include_inherent_vowel = self.include_inherent_vowel & at_text_end;
-        if self.custom_rules.is_empty()
-            && self.typing_script != ScriptListEnum::TamilExtended
-            && let ScriptData::Brahmic { halant, nuqta, .. } = self.to_script_data
-        {
-            return transliterate_other_to_brahmic_fast::<true>(
+        let Some(fast_path) = self.fast_path else {
+            let mut translit_options = self.build_translit_options();
+            translit_options.include_inherent_vowel = include_inherent_vowel;
+            #[cfg(test)]
+            if self.generic_core {
+                return crate::transliterate::transliterate::transliterate_generic(
+                    input,
+                    ScriptListEnum::Normal,
+                    self.typing_script,
+                    translit_options,
+                );
+            }
+            return transliterate_text_core_with(
                 input,
+                &ScriptListEnum::Normal,
+                &self.typing_script,
                 self.from_script_data,
                 self.to_script_data,
-                halant,
-                *nuqta,
-                self.use_native_numerals,
-                include_inherent_vowel,
-                core::mem::take(&mut self.scratch.out),
+                &self.trans_options,
+                &self.custom_rules,
+                Some(translit_options),
+                &mut self.scratch,
             );
-        }
-        let mut translit_options = self.build_translit_options();
-        translit_options.include_inherent_vowel = include_inherent_vowel;
-        transliterate_text_core_with(
+        };
+        let (output, res) = self.transliterate_fast(
+            fast_path,
             input,
-            &ScriptListEnum::Normal,
-            &self.typing_script,
-            self.from_script_data,
-            self.to_script_data,
-            &self.trans_options,
-            &self.custom_rules,
-            Some(translit_options),
-            &mut self.scratch,
-        )
+            TypingCheckpoint::default(),
+            include_inherent_vowel,
+        );
+        TransliterationOutput {
+            output,
+            context_length: res.context_length,
+        }
+    }
+
+    /// The fast path transliteration of `input` from `checkpoint`, into `scratch.out`
+    #[inline(always)]
+    fn transliterate_fast(
+        &mut self,
+        fast_path: TypingFastPath,
+        input: &str,
+        checkpoint: TypingCheckpoint,
+        include_inherent_vowel: bool,
+    ) -> (String, CheckpointResult) {
+        let out = core::mem::take(&mut self.scratch.out);
+        match fast_path {
+            TypingFastPath::Brahmic { halant, nuqta } => {
+                if self.use_native_numerals && !include_inherent_vowel {
+                    transliterate_other_to_brahmic_fast::<true, true, true>(
+                        input,
+                        checkpoint.in_pos,
+                        checkpoint.prev_ctx,
+                        self.from_script_data,
+                        self.to_script_data,
+                        halant,
+                        nuqta,
+                        true,
+                        false,
+                        out,
+                    )
+                } else {
+                    transliterate_other_to_brahmic_fast::<true, true, false>(
+                        input,
+                        checkpoint.in_pos,
+                        checkpoint.prev_ctx,
+                        self.from_script_data,
+                        self.to_script_data,
+                        halant,
+                        nuqta,
+                        self.use_native_numerals,
+                        include_inherent_vowel,
+                        out,
+                    )
+                }
+            }
+            TypingFastPath::Other {
+                om_only_at_word_start,
+            } => transliterate_other_to_other_fast::<true, true>(
+                input,
+                checkpoint.in_pos,
+                checkpoint.prev_ctx,
+                self.from_script_data,
+                self.to_script_data,
+                self.use_native_numerals,
+                om_only_at_word_start,
+                out,
+            ),
+        }
     }
 
     /// Commits the start of a long context, so that a long run of letters does not make each
@@ -205,6 +331,8 @@ impl TypingContext {
     /// the head and the tail transliterated on their own give the current output, and the tail
     /// keeps the whole context. The head's output is then final, the context continues with
     /// the tail.
+    #[cold]
+    #[inline(never)]
     fn commit_context_start(&mut self) {
         let input = core::mem::take(&mut self.curr_input);
         // start of the last `CONTEXT_KEEP_LENGTH` chars, each try moves one char back
@@ -229,11 +357,14 @@ impl TypingContext {
                 {
                     self.curr_input = String::from(&input[split..]);
                     self.curr_input_length = CONTEXT_KEEP_LENGTH + tries;
-                    self.curr_output = tail.output;
+                    self.scratch.out = core::mem::replace(&mut self.curr_output, tail.output);
                     self.next_trim_length = CONTEXT_TRIM_LENGTH;
+                    // the input and output were cut: start over (once) from the tail
+                    self.checkpoint = TypingCheckpoint::default();
                     return;
                 }
             }
+            self.scratch.out = tail.output;
         }
         // no split point found, try again after some more keys
         self.next_trim_length = self.curr_input_length + CONTEXT_KEEP_LENGTH;
@@ -273,6 +404,19 @@ impl TypingContext {
     /// Without the `std` feature, there is no automatic time-based context clearing; call
     /// [`Self::clear_context`] yourself when the session should reset.
     pub fn take_key_input_char(&mut self, ch: char) -> TypingDiff {
+        let (to_delete_chars_count, diff_add_text, context_length) =
+            self.take_key_input_char_borrowed(ch);
+        TypingDiff {
+            to_delete_chars_count,
+            diff_add_text: diff_add_text.to_owned(),
+            context_length,
+        }
+    }
+
+    /// [`Self::take_key_input_char`] without allocating the diff text: returns
+    /// `(to_delete_chars_count, diff_add_text, context_length)` (see [`TypingDiff`]), with the
+    /// diff text borrowed from the context until the next call.
+    pub fn take_key_input_char_borrowed(&mut self, ch: char) -> (usize, &str, usize) {
         #[cfg(feature = "std")]
         let now = Instant::now();
         #[cfg(feature = "std")]
@@ -285,6 +429,70 @@ impl TypingContext {
 
         self.curr_input.push(ch);
         self.curr_input_length += 1;
+
+        let (to_delete_chars_count, context_length) = match self.fast_path {
+            Some(fast_path) => self.take_key_from_checkpoint(fast_path),
+            None => self.take_key_full(),
+        };
+
+        #[cfg(feature = "std")]
+        {
+            self.last_time = Some(now);
+        }
+
+        let diff_add_text = match self.diff_text {
+            DiffText::Output(start) => &self.curr_output[start..],
+            DiffText::Scratch(start) => &self.scratch.out[start..],
+            DiffText::Buf => self.diff_buf.as_str(),
+        };
+        (to_delete_chars_count, diff_add_text, context_length)
+    }
+
+    /// A key with a fast path: the input from the checkpoint is transliterated and diffed with
+    /// the output from there.
+    ///
+    /// Returns `(to_delete_chars_count, context_length)`, the diff text is in `diff_text`
+    #[inline(always)]
+    fn take_key_from_checkpoint(&mut self, fast_path: TypingFastPath) -> (usize, usize) {
+        let checkpoint = self.checkpoint;
+        let input = core::mem::take(&mut self.curr_input);
+        let (tail, res) =
+            self.transliterate_fast(fast_path, &input, checkpoint, self.include_inherent_vowel);
+        self.curr_input = input;
+
+        // the output before `checkpoint.out_len` is the same, diff the rest
+        let (common, to_delete_chars_count) =
+            diff_common_prefix(&self.curr_output[checkpoint.out_len..], &tail);
+        let context_length = res.context_length;
+        if context_length > 0 {
+            let keep_len = checkpoint.out_len + common;
+            self.curr_output.truncate(keep_len);
+            self.curr_output.push_str(&tail[common..]);
+            self.scratch.out = tail;
+            self.curr_context_length = context_length;
+            self.checkpoint = TypingCheckpoint {
+                out_len: checkpoint.out_len + res.checkpoint.out_len,
+                ..res.checkpoint
+            };
+            self.diff_text = DiffText::Output(keep_len);
+            if self.curr_input_length >= self.next_trim_length {
+                self.diff_buf.clear();
+                self.diff_buf.push_str(&self.curr_output[keep_len..]);
+                self.diff_text = DiffText::Buf;
+                self.commit_context_start();
+            }
+        } else {
+            self.scratch.out = tail;
+            self.diff_text = DiffText::Scratch(common);
+            self.clear_context();
+        }
+        (to_delete_chars_count, context_length)
+    }
+
+    /// A key without a fast path: the whole context input is transliterated and diffed.
+    ///
+    /// Returns `(to_delete_chars_count, context_length)`, the diff text is in `diff_text`
+    fn take_key_full(&mut self) -> (usize, usize) {
         let input = core::mem::take(&mut self.curr_input);
         let result = self.transliterate_input(&input, true);
         self.curr_input = input;
@@ -292,42 +500,44 @@ impl TypingContext {
         let context_length = result.context_length;
         let output = result.output;
 
-        // Calculate the diff between previous and current output, by common prefix length.
-        let (to_delete_chars_count, diff_add_text) = compute_diff(&self.curr_output, &output);
+        // the diff between the previous and the current output, by common prefix length
+        let (common, to_delete_chars_count) = diff_common_prefix(&self.curr_output, &output);
 
         if context_length > 0 {
             // keep the new output; the old allocation becomes next key's output buffer
             self.scratch.out = core::mem::replace(&mut self.curr_output, output);
             self.curr_context_length = context_length;
+            self.diff_text = DiffText::Output(common);
             if self.curr_input_length >= self.next_trim_length {
+                self.diff_buf.clear();
+                self.diff_buf.push_str(&self.curr_output[common..]);
+                self.diff_text = DiffText::Buf;
                 self.commit_context_start();
             }
         } else {
             // reuse the new output's allocation for the next key
             self.scratch.out = output;
+            self.diff_text = DiffText::Scratch(common);
             self.clear_context();
         }
-
-        #[cfg(feature = "std")]
-        {
-            self.last_time = Some(now);
-        }
-
-        TypingDiff {
-            to_delete_chars_count,
-            diff_add_text,
-            context_length,
-        }
+        (to_delete_chars_count, context_length)
     }
 
     /// Updates whether native numerals should be used for subsequent typing.
     pub fn update_use_native_numerals(&mut self, use_native_numerals: bool) {
-        self.use_native_numerals = use_native_numerals;
+        if self.use_native_numerals != use_native_numerals {
+            self.use_native_numerals = use_native_numerals;
+            // the settled output was for the other option
+            self.checkpoint = TypingCheckpoint::default();
+        }
     }
 
     /// Updates whether inherent vowels should be included for subsequent typing.
     pub fn update_include_inherent_vowel(&mut self, include_inherent_vowel: bool) {
-        self.include_inherent_vowel = include_inherent_vowel;
+        if self.include_inherent_vowel != include_inherent_vowel {
+            self.include_inherent_vowel = include_inherent_vowel;
+            self.checkpoint = TypingCheckpoint::default();
+        }
     }
 
     pub fn get_use_native_numerals(&self) -> bool {
@@ -344,27 +554,22 @@ impl TypingContext {
     }
 }
 
-/// Compute the character-wise diff between previous and current outputs.
+/// The common prefix of the previous and the current output (backed up to a char boundary, two
+/// multi-byte chars can share leading bytes), compared 8 bytes at a time.
 ///
-/// Returns `(to_delete_chars_count, diff_add_text)`.
-fn compute_diff(prev_output: &str, output: &str) -> (usize, String) {
-    // Compare bytes first, then back up to a UTF-8 char boundary if two multi-byte chars
-    // share leading bytes.
-    let a = prev_output.as_bytes();
-    let b = output.as_bytes();
-    let min_len = a.len().min(b.len());
-    let mut common_bytes = 0;
-    while common_bytes < min_len && a[common_bytes] == b[common_bytes] {
-        common_bytes += 1;
+/// Returns `(common_bytes, to_delete_chars_count)`: the chars of `prev_output` after it.
+#[inline(always)]
+fn diff_common_prefix(prev_output: &str, output: &str) -> (usize, usize) {
+    let mut common = common_prefix_len(prev_output.as_bytes(), output.as_bytes());
+    while common > 0 && !prev_output.is_char_boundary(common) {
+        common -= 1;
     }
-    while common_bytes > 0 && !prev_output.is_char_boundary(common_bytes) {
-        common_bytes -= 1;
-    }
-
-    let to_delete_chars_count = prev_output[common_bytes..].chars().count();
-    let diff_add_text = output[common_bytes..].to_string();
-
-    (to_delete_chars_count, diff_add_text)
+    let to_delete_chars_count = if common == prev_output.len() {
+        0
+    } else {
+        prev_output[common..].chars().count()
+    };
+    (common, to_delete_chars_count)
 }
 
 /// Helper used in tests to emulate per-key typing and accumulate the final output.
@@ -376,16 +581,19 @@ pub fn emulate_typing(
 ) -> String {
     let text = text.as_ref();
     let mut ctx = TypingContext::new(typing_lang, options);
-    let mut result = String::new();
+    let mut result = String::with_capacity(match ctx.to_script_data {
+        ScriptData::Brahmic { .. } => text.len().saturating_mul(3),
+        ScriptData::Other { .. } => text.len(),
+    });
 
     for ch in text.chars() {
-        let diff = ctx.take_key_input_char(ch);
+        let (to_delete_chars_count, diff_add_text, _) = ctx.take_key_input_char_borrowed(ch);
 
-        if diff.to_delete_chars_count > 0 {
-            truncate_last_chars(&mut result, diff.to_delete_chars_count);
+        if to_delete_chars_count > 0 {
+            truncate_last_chars(&mut result, to_delete_chars_count);
         }
 
-        result.push_str(&diff.diff_add_text);
+        result.push_str(diff_add_text);
     }
 
     result
@@ -1224,5 +1432,190 @@ mod tests {
             has_mappings,
             "Expected at least some characters to have typing mappings"
         );
+    }
+
+    /// Types `text` key by key into a checkpointed context, one that re-transliterates the whole
+    /// context on every key (its checkpoint reset before each key), and (with a fast path) one
+    /// on the generic cursor path, and checks that every key gives the same diff. With
+    /// `toggle_options` the options are changed (in all three) in the middle of words.
+    fn check_typing_parity(
+        script: Script,
+        text: &str,
+        opts: &TypingContextOptions,
+        toggle_options: bool,
+    ) {
+        check_typing_parity_with(script, text, opts, |i| {
+            (toggle_options && i % 7 == 3, toggle_options && i % 5 == 2)
+        });
+    }
+
+    /// `toggles(i)`: whether to toggle (`use_native_numerals`, `include_inherent_vowel`) before
+    /// key `i`
+    fn check_typing_parity_with(
+        script: Script,
+        text: &str,
+        opts: &TypingContextOptions,
+        toggles: impl Fn(usize) -> (bool, bool),
+    ) {
+        let mut cp = TypingContext::new(script, Some(opts.clone()));
+        let mut full = TypingContext::new(script, Some(opts.clone()));
+        let mut generic = TypingContext::new(script, Some(opts.clone()));
+        let compare_generic = generic.fast_path.is_some();
+        generic.fast_path = None;
+        generic.generic_core = true;
+        for (i, ch) in text.chars().enumerate() {
+            let (toggle_numerals, toggle_inherent_vowel) = toggles(i);
+            if toggle_numerals {
+                let v = !cp.get_use_native_numerals();
+                for ctx in [&mut cp, &mut full, &mut generic] {
+                    ctx.update_use_native_numerals(v);
+                }
+            }
+            if toggle_inherent_vowel {
+                let v = !cp.get_include_inherent_vowel();
+                for ctx in [&mut cp, &mut full, &mut generic] {
+                    ctx.update_include_inherent_vowel(v);
+                }
+            }
+            full.checkpoint = TypingCheckpoint::default();
+            let d_cp = cp.take_key_input_char(ch);
+            let d_full = full.take_key_input_char(ch);
+            let msg = || format!("{script:?} {opts:?} key {i} ({ch:?}) of {text:?}");
+            assert_eq!(d_cp, d_full, "checkpointed vs full: {}", msg());
+            assert_eq!(cp.curr_output, full.curr_output, "output: {}", msg());
+            assert_eq!(cp.curr_input, full.curr_input, "input: {}", msg());
+            if compare_generic {
+                let d_generic = generic.take_key_input_char(ch);
+                assert_eq!(d_full, d_generic, "fast vs generic: {}", msg());
+                assert_eq!(full.curr_output, generic.curr_output, "output: {}", msg());
+            }
+        }
+    }
+
+    fn all_scripts() -> Vec<Script> {
+        (1..=u8::MAX).filter_map(Script::from_id).collect()
+    }
+
+    fn option_combos() -> Vec<TypingContextOptions> {
+        let mut out = Vec::new();
+        for use_native_numerals in [true, false] {
+            for include_inherent_vowel in [false, true] {
+                out.push(TypingContextOptions {
+                    use_native_numerals,
+                    include_inherent_vowel,
+                    ..Default::default()
+                });
+            }
+        }
+        out
+    }
+
+    const PARITY_TEXTS: &[&str] = &[
+        "namaskAraH kAUM k.h kqq kc k0 x #x ka\u{0069}\u{0304} k\u{0068}\u{0323} shhaShTha",
+        "kakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakaka",
+        "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+        "namaskAraM shrIkRShNa 12345 rAmaH sItA rRRi rR lRi",
+        "namaskAraH shaGkhaH k.A1 123 AUM jAUM logoM",
+        "namaskAraH AUM logoM kRShNa shh chh aiI .L 123 sh^ ~N ~a",
+        "saMskRRitamsaMskRRitamsaMskRRitamsaMskRRitamsaMskRRitamsaMskRRitamsaMskRRitam",
+        "kSh ksh kS ks k s h kaa kAA ka.a k.a a.a .. ... aa ii uu RR LL",
+        "ab abc kAUMx AUMa AU AUM kau kai k_ k' k'' k_' gu~ chchh chhh",
+        "jJN GY dny j~n ~n ~N Ng nG .n .m .h .N M H 0123456789",
+    ];
+
+    #[test]
+    fn checkpointed_typing_matches_full_retransliteration_on_every_key() {
+        for script in all_scripts() {
+            for opts in option_combos() {
+                for text in PARITY_TEXTS {
+                    check_typing_parity(script, text, &opts, false);
+                }
+            }
+            for text in PARITY_TEXTS {
+                check_typing_parity(script, text, &TypingContextOptions::default(), true);
+            }
+        }
+    }
+
+    /// The typing test data and the `Normal` transliteration test data, in its own script and
+    /// in every script
+    #[test]
+    fn checkpointed_typing_matches_full_retransliteration_on_test_data() {
+        use serde_yaml_ng as yaml;
+        let scripts = all_scripts();
+        let combos = option_combos();
+
+        let mut typing_files = Vec::new();
+        list_yaml_files_typing(&typing_test_data_root(), &mut typing_files).unwrap();
+        let mut typing_texts = Vec::new();
+        for file in typing_files {
+            let cases: Vec<TypingTestCase> =
+                yaml::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+            for case in cases {
+                let script = Script::from_str(&case.script).unwrap();
+                let opts = build_typing_options(&case.options).unwrap_or_default();
+                check_typing_parity(script, &case.text, &opts, false);
+                typing_texts.push(case.text);
+            }
+        }
+        for text in &typing_texts {
+            for &script in &scripts {
+                for opts in &combos {
+                    check_typing_parity(script, text, opts, false);
+                }
+            }
+        }
+
+        let root = transliteration_test_data_root();
+        let mut count = 0usize;
+        for folder in [
+            root.join("auto-nor-brahmic"),
+            root.join("auto-nor-other"),
+            root.clone(),
+        ] {
+            for entry in fs::read_dir(&folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().and_then(|e| e.to_str()) != Some("yaml") {
+                    continue;
+                }
+                let cases: Vec<TransliterationTestCase> =
+                    yaml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+                for case in cases {
+                    if case.from != "Normal" {
+                        continue;
+                    }
+                    let to = Script::from_str(&case.to).unwrap();
+                    for opts in &combos {
+                        check_typing_parity(to, &case.input, opts, false);
+                    }
+                    check_typing_parity(to, &case.input, &TypingContextOptions::default(), true);
+                    count += 1;
+                }
+            }
+        }
+        assert!(count > 1000, "only {count} cases");
+    }
+
+    /// An option changed before any one key of a word (the settled output was for the other
+    /// option: `kca` + `k` is क्cअक without the inherent vowel, कcअक with it)
+    #[test]
+    fn checkpointed_typing_matches_after_an_option_change_at_any_key() {
+        const TEXTS: &[&str] = &[
+            "kcakcak kca1k",
+            "k.k.ak.N k1k2 kkk",
+            "namaskAraH kAUM k.h kqq",
+            "rAmaHsItA12kRShNa",
+            "shh sh^ chh aiI .L 123",
+        ];
+        for script in all_scripts() {
+            for opts in option_combos() {
+                for text in TEXTS {
+                    for at in 0..text.chars().count() {
+                        check_typing_parity_with(script, text, &opts, |i| (i == at, false));
+                        check_typing_parity_with(script, text, &opts, |i| (false, i == at));
+                    }
+                }
+            }
+        }
     }
 }

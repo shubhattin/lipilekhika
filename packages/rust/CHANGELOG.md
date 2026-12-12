@@ -9,6 +9,7 @@
 - Script data is read in place: `lipi_data.bin` now holds every lookup table in the layout the engine uses, so loading a script decodes nothing and builds no tables (first call 24,960 allocations / 1.72 MB → 5 / 17 KB, ~2.4 → ~0.1 ms; WASM gzip 108 → 96 KB). `bincode` is no longer a dependency
 - **Breaking:** the `ScriptData` returned by `preload_script_data` no longer implements `Serialize` / `Deserialize`, and its fields are views into the embedded data (`krama_text_arr`, `list` and `text_to_krama_map` as `Vec`s are gone, `String` fields are `&'static str`). Use it only to preload a script
 - **Breaking:** big-endian targets are not supported (the data is read in place as little-endian, a big-endian build fails with a compile error)
+- Faster typing (~2.2×, 57.3 → 25.6 ms): `TypingContext` resumes from a checkpoint before the last unsettled token instead of transliterating the whole word again on every key, and diffs the output 8 bytes at a time. Faster transliteration (~6%, 11.9 → 11.2 ms): a streaming `Other → Other` fast path (IAST / ITRANS / HK / SLP1 / Normal pairs), Brahmic-first char lookup and a 3-byte UTF-8 fast path for the Indic blocks ([#252](https://github.com/shubhattin/lipilekhika/pull/252))
 
 ## rust-lib@1.2.0
 

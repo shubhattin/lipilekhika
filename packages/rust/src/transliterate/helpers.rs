@@ -129,6 +129,46 @@ pub(crate) unsafe fn decode_utf8_unchecked(bytes: &[u8], pos: usize) -> (char, u
     }
 }
 
+/// [`decode_utf8_unchecked`] for Brahmic input: the 3-byte `0xE0` lead (U+0800..=U+0FFF, the
+/// blocks of Devanagari, Bengali, Gurmukhi, Gujarati, Odia, Tamil, Telugu, Kannada, Malayalam
+/// and Sinhala) is checked first.
+///
+/// # Safety
+/// Same contract as [`decode_utf8_unchecked`].
+#[inline(always)]
+pub(crate) unsafe fn decode_utf8_brahmic_unchecked(bytes: &[u8], pos: usize) -> (char, usize) {
+    let b0 = unsafe { *bytes.get_unchecked(pos) };
+    if b0 == 0xE0 {
+        // valid UTF-8: `0xE0` starts a 3-byte sequence of U+0800..=U+0FFF
+        let b1 = unsafe { *bytes.get_unchecked(pos + 1) };
+        let b2 = unsafe { *bytes.get_unchecked(pos + 2) };
+        let cp = (((b1 & 0x3F) as u32) << 6) | ((b2 & 0x3F) as u32);
+        return (unsafe { char::from_u32_unchecked(cp) }, 3);
+    }
+    unsafe { decode_utf8_unchecked(bytes, pos) }
+}
+
+/// Length of the common byte prefix of `a` and `b`, compared 8 bytes at a time.
+#[inline]
+pub(crate) fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
+    let n = a.len().min(b.len());
+    let mut i = 0;
+    while i + 8 <= n {
+        // (little-endian load: the lowest differing byte is the first one in memory)
+        let x = u64::from_le_bytes(a[i..i + 8].try_into().unwrap());
+        let y = u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+        let diff = x ^ y;
+        if diff != 0 {
+            return i + (diff.trailing_zeros() >> 3) as usize;
+        }
+        i += 8;
+    }
+    while i < n && a[i] == b[i] {
+        i += 1;
+    }
+    i
+}
+
 /// Fast 8-byte unaligned copy of a `KramaMeta`'s text from `krama_text_blob` into `buf`.
 ///
 /// Covers `0..=8` byte krama outputs (99.5%+ of all scripts, including empty inherent-vowel
