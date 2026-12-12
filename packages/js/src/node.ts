@@ -164,12 +164,18 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
 
   let ready: Promise<void>;
   if (loadedNativeMod) {
-    native_ctx = new loadedNativeMod.NativeTypingContext(normalized_typing_lang, {
-      auto_context_clear_time_ms: resolved_options.auto_context_clear_time_ms,
-      use_native_numerals,
-      include_inherent_vowel
-    });
-    ready = RESOLVED_VOID;
+    try {
+      native_ctx = new loadedNativeMod.NativeTypingContext(normalized_typing_lang, {
+        auto_context_clear_time_ms: resolved_options.auto_context_clear_time_ms,
+        use_native_numerals,
+        include_inherent_vowel
+      });
+      ready = RESOLVED_VOID;
+    } catch (error: unknown) {
+      load_error = error;
+      ready = Promise.reject(error);
+      ready.catch(() => {});
+    }
   } else {
     ready = (async () => {
       const nativeMod = await loadNativeModule();

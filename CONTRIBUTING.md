@@ -296,7 +296,7 @@ One timed pass without warm-up (JIT warm-up is included for JS), printing the sa
 
 ### PGO benchmarks
 
-[`scripts/bench-pgo.sh`](scripts/bench-pgo.sh) compares standard release builds (`lto = true`, `codegen-units = 1`) against LLVM Profile-Guided Optimization (`-Cprofile-generate` / `llvm-profdata` / `-Cprofile-use`) in alternating rounds, pinned to a single CPU core (`PIN_CPU=0` by default). Requires `llvm-profdata` (system LLVM matching `rustc`, or `rustup component add llvm-tools`) and generated `test_data`:
+[`scripts/bench-pgo.sh`](scripts/bench-pgo.sh) (Linux only) compares standard release builds (`lto = true`, `codegen-units = 1`) against LLVM Profile-Guided Optimization (`-Cprofile-generate` / `llvm-profdata` / `-Cprofile-use`) in alternating rounds, pinned to a single CPU core (`PIN_CPU=0` by default). Requires `llvm-profdata` (system LLVM matching `rustc`, or `rustup component add llvm-tools`) and generated `test_data`:
 
 ```sh
 ./scripts/bench-pgo.sh                # rust, napi, and python

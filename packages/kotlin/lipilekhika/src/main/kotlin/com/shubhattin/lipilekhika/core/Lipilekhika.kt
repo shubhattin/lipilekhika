@@ -8,8 +8,6 @@
  */
 package com.shubhattin.lipilekhika.core
 
-import java.util.Locale
-
 /**
  * The error of an invalid argument, one of [InvalidScriptException], [UnknownOptionException] and
  * [InvalidArgumentException].
@@ -142,6 +140,22 @@ private fun pairsToMap(flat: Array<String>): Map<String, String> =
         for (i in flat.indices step 2) put(flat[i], flat[i + 1])
     }
 
+private fun asciiLowercase(s: String): String? {
+    var needsChange = false
+    for (i in s.indices) {
+        val c = s[i].code
+        if (c > 0x7F) return null
+        if (c in 'A'.code..'Z'.code) needsChange = true
+    }
+    if (!needsChange) return s
+    val out = CharArray(s.length)
+    for (i in s.indices) {
+        val c = s[i]
+        out[i] = if (c in 'A'..'Z') (c.code + 32).toChar() else c
+    }
+    return String(out)
+}
+
 private val cachedScriptIdMap: Map<String, Int> by lazy {
     val canonicalIds = HashMap<String, Int>()
     val flat = NativeLib.getScriptIds()
@@ -153,23 +167,23 @@ private val cachedScriptIdMap: Map<String, Int> by lazy {
     for (script in data.scripts) {
         val id = canonicalIds[script] ?: continue
         map[script] = id
-        map[script.lowercase(Locale.ROOT)] = id
+        asciiLowercase(script)?.let { map[it] = id }
     }
     for ((lang, script) in data.langScriptMap) {
         val id = canonicalIds[script] ?: continue
         map.putIfAbsent(lang, id)
-        map.putIfAbsent(lang.lowercase(Locale.ROOT), id)
+        asciiLowercase(lang)?.let { map.putIfAbsent(it, id) }
     }
     for ((alt, script) in data.scriptAlternatesMap) {
         val id = canonicalIds[script] ?: continue
         map.putIfAbsent(alt, id)
-        map.putIfAbsent(alt.lowercase(Locale.ROOT), id)
+        asciiLowercase(alt)?.let { map.putIfAbsent(it, id) }
     }
     map
 }
 
 private fun resolveScriptId(name: String): Int? =
-    cachedScriptIdMap[name] ?: cachedScriptIdMap[name.lowercase(Locale.ROOT)]
+    cachedScriptIdMap[name] ?: asciiLowercase(name)?.let { cachedScriptIdMap[it] }
 
 /** The lists of scripts, languages and aliases */
 fun getScriptListData(): ScriptListData = cachedScriptListData
@@ -190,34 +204,4 @@ val ALL_SCRIPT_LANG_LIST: List<String> by lazy {
             addAll(SCRIPT_LIST)
         }
         .toList()
-}
-
-/**
- * The text with each lone surrogate (half of a UTF-16 pair, which UTF-8 can not hold) replaced by
- * U+FFFD, like the JS and Python packages read it. (Converting to UTF-8 would make it `?`.)
- */
-internal fun wellFormed(text: String): String {
-    var i = 0
-    while (i < text.length) {
-        val c = text[i]
-        if (c.isSurrogate()) break
-        i++
-    }
-    if (i == text.length) return text
-    val out = StringBuilder(text.length)
-    out.append(text, 0, i)
-    while (i < text.length) {
-        val c = text[i]
-        when {
-            c.isHighSurrogate() && i + 1 < text.length && text[i + 1].isLowSurrogate() -> {
-                out.append(c).append(text[i + 1])
-                i += 2
-                continue
-            }
-            c.isSurrogate() -> out.append('\uFFFD')
-            else -> out.append(c)
-        }
-        i++
-    }
-    return out.toString()
 }

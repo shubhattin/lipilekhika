@@ -107,11 +107,11 @@ bench_rust() {
     echo "--- Rust Round $r: BASE ---"
     run_pinned "$base_bin" --bench --warm-up-time 1 --measurement-time 3 --sample-size 20 \
       "^(transliteration_all_cases|typing_emulation_normal_to_others|typing_emulation_typing_cases)$" \
-      | grep -E "time:|^(transliteration|typing)"
+      | grep -E "time:|^(transliteration|typing)" || true
     echo "--- Rust Round $r: PGO ---"
     run_pinned "$pgo_bin" --bench --warm-up-time 1 --measurement-time 3 --sample-size 20 \
       "^(transliteration_all_cases|typing_emulation_normal_to_others|typing_emulation_typing_cases)$" \
-      | grep -E "time:|^(transliteration|typing)"
+      | grep -E "time:|^(transliteration|typing)" || true
   done
 }
 
@@ -136,20 +136,7 @@ bench_napi() {
 
   (
     cd "$REPO_ROOT"
-    LIPILEKHIKA_NATIVE_LIBRARY_PATH="$gen_so" node -e "
-      import('./packages/js/scripts/bench_common.mjs').then(async ({ load_lib, load_transliteration_cases, load_typing_cases, emulate_typing }) => {
-        const { node } = await load_lib();
-        await node.preloadNode();
-        const tr = load_transliteration_cases().filter((c) => !c.todo);
-        const ty = load_typing_cases().filter((c) => !c.todo);
-        const norm = tr.filter((c) => c.from === 'Normal');
-        for (let i = 0; i < 3; i++) {
-          for (const c of tr) await node.transliterate_node(c.input, c.from, c.to, c.options ?? undefined);
-        }
-        for (const c of norm) await emulate_typing(node.createTypingContext, c.input, c.to);
-        for (const c of ty) await emulate_typing(node.createTypingContext, c.text, c.script, c.options);
-      });
-    "
+    LIPILEKHIKA_NATIVE_LIBRARY_PATH="$gen_so" node packages/js/scripts/pgo_workload.mjs
   )
   "$LLVM_PROFDATA" merge -o "$profdata" "$prof_dir"
 
@@ -167,7 +154,7 @@ bench_napi() {
       (
         cd "$REPO_ROOT/packages/js"
         LIPILEKHIKA_NATIVE_LIBRARY_PATH="$lib" run_pinned node scripts/bench_suite.mjs \
-          | grep -E "^•|^napi "
+          | grep -E "^•|^napi " || true
       )
     done
   done
@@ -223,7 +210,7 @@ bench_python() {
         cd "$REPO_ROOT/packages/python"
         run_pinned uv run pytest benchmarks/bench_lipilekhika.py \
           --benchmark-only --benchmark-columns=min,median,mean,iqr,rounds \
-          | grep -E "^test_"
+          | grep -E "^test_" || true
       )
     done
   done

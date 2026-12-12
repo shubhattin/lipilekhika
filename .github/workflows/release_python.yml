@@ -159,13 +159,17 @@ jobs:
           before-script-linux: |
             # Apply PGO if the manylinux container's rustc/LLVM version reads the profile cleanly;
             # otherwise warn and fall back to standard release LTO rather than failing the release.
+            # rustc exits 0 with a warning on unreadable profiles, so we check combined output too.
             PGO_FILE="$(cd ../.. && pwd)/.pgo/python.profdata"
-            if [ -f "$PGO_FILE" ] && rustc --crate-type lib -Cprofile-use="$PGO_FILE" -o /tmp/pgo-probe.rlib /dev/null; then
+            printf 'pub fn f(x: i32) -> i32 { x + 1 }\n' > /tmp/pgo-probe.rs
+            PROBE_OUT="$(rustc --crate-type lib -O -Cprofile-use="$PGO_FILE" -o /tmp/pgo-probe.rlib /tmp/pgo-probe.rs 2>&1 || echo PROBE_FAILED)"
+            rm -f /tmp/pgo-probe.rs /tmp/pgo-probe.rlib
+            if [ -f "$PGO_FILE" ] && [ -z "$PROBE_OUT" ]; then
               mkdir -p .cargo
               printf '[build]\nrustflags = ["-Cprofile-use=%s"]\n' "$PGO_FILE" > .cargo/config.toml
               echo "PGO enabled for manylinux build ($(rustc --version)) using $PGO_FILE"
             else
-              echo "::warning::Skipping PGO in manylinux container (PGO_FILE=$PGO_FILE, $(rustc --version))"
+              echo "::warning::Skipping PGO in manylinux container (PGO_FILE=$PGO_FILE, $(rustc --version)): $PROBE_OUT"
             fi
 
       - name: Upload wheels
@@ -214,6 +218,15 @@ jobs:
         run: |
           PGO_FILE="${GITHUB_WORKSPACE//\\//}/.pgo/python.profdata"
           test -f "$PGO_FILE"
+          PROBE_RS="${RUNNER_TEMP//\\//}/pgo-probe.rs"
+          PROBE_RLIB="${RUNNER_TEMP//\\//}/pgo-probe.rlib"
+          printf 'pub fn f(x: i32) -> i32 { x + 1 }\n' > "$PROBE_RS"
+          PROBE_OUT="$(rustc --crate-type lib -O -Cprofile-use="$PGO_FILE" -o "$PROBE_RLIB" "$PROBE_RS" 2>&1)"
+          rm -f "$PROBE_RS" "$PROBE_RLIB"
+          if [[ -n "$PROBE_OUT" ]]; then
+            echo "error: PGO profile could not be read cleanly by rustc: $PROBE_OUT" >&2
+            exit 1
+          fi
           echo "RUSTFLAGS=${RUSTFLAGS:+${RUSTFLAGS} }-Cprofile-use=${PGO_FILE}" >> "$GITHUB_ENV"
 
       - name: Build wheels
@@ -274,6 +287,15 @@ jobs:
         run: |
           PGO_FILE="${GITHUB_WORKSPACE//\\//}/.pgo/python.profdata"
           test -f "$PGO_FILE"
+          PROBE_RS="${RUNNER_TEMP//\\//}/pgo-probe.rs"
+          PROBE_RLIB="${RUNNER_TEMP//\\//}/pgo-probe.rlib"
+          printf 'pub fn f(x: i32) -> i32 { x + 1 }\n' > "$PROBE_RS"
+          PROBE_OUT="$(rustc --crate-type lib -O -Cprofile-use="$PGO_FILE" -o "$PROBE_RLIB" "$PROBE_RS" 2>&1)"
+          rm -f "$PROBE_RS" "$PROBE_RLIB"
+          if [[ -n "$PROBE_OUT" ]]; then
+            echo "error: PGO profile could not be read cleanly by rustc: $PROBE_OUT" >&2
+            exit 1
+          fi
           echo "RUSTFLAGS=${RUSTFLAGS:+${RUSTFLAGS} }-Cprofile-use=${PGO_FILE}" >> "$GITHUB_ENV"
 
       - name: Build wheels
@@ -360,6 +382,15 @@ jobs:
         run: |
           PGO_FILE="${GITHUB_WORKSPACE//\\//}/.pgo/python.profdata"
           test -f "$PGO_FILE"
+          PROBE_RS="${RUNNER_TEMP//\\//}/pgo-probe.rs"
+          PROBE_RLIB="${RUNNER_TEMP//\\//}/pgo-probe.rlib"
+          printf 'pub fn f(x: i32) -> i32 { x + 1 }\n' > "$PROBE_RS"
+          PROBE_OUT="$(rustc --crate-type lib -O -Cprofile-use="$PGO_FILE" -o "$PROBE_RLIB" "$PROBE_RS" 2>&1)"
+          rm -f "$PROBE_RS" "$PROBE_RLIB"
+          if [[ -n "$PROBE_OUT" ]]; then
+            echo "error: PGO profile could not be read cleanly by rustc: $PROBE_OUT" >&2
+            exit 1
+          fi
           echo "RUSTFLAGS=${RUSTFLAGS:+${RUSTFLAGS} }-Cprofile-use=${PGO_FILE}" >> "$GITHUB_ENV"
 
       - name: Build wheels

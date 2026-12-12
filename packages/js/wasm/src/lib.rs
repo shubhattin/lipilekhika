@@ -44,9 +44,9 @@ pub fn wasm_transliterate_buf(in_len: usize, from_id: u8, to_id: u8) -> u32 {
         let Some(bytes) = in_buf.get(..in_len) else {
             return u32::MAX;
         };
-        // Safety: callers (`core.ts`) encode into `SCRATCH_IN` using `TextEncoder.encodeInto`,
-        // which always produces valid UTF-8 (same trust model as `wasm-bindgen` `&str` decoding).
-        let text = unsafe { std::str::from_utf8_unchecked(bytes) };
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            return u32::MAX;
+        };
         let out = lipilekhika::transliterate(text, from, to, None);
         SCRATCH_OUT.with(|out_cell| {
             let mut out_buf = out_cell.borrow_mut();

@@ -75,9 +75,13 @@ class ApiTest {
         val longOut = transliterate(longInput, "Normal", "Devanagari")
         assertEquals("नमस्ते ".repeat(120) + "\uFFFD𑀓\uFFFD", longOut)
         assertEquals(
-            "namaste ".repeat(120),
-            transliterate("नमस्ते ".repeat(120), "Devanagari", "Normal").lowercase(),
+            "namastE ".repeat(120),
+            transliterate("नमस्ते ".repeat(120), "Devanagari", "Normal"),
         )
+        // Non-ASCII Unicode case-folding (Kelvin sign U+212A) must not match ASCII script names
+        assertFailsWith<InvalidScriptException> {
+            transliterate("a", "\u212Aannada", "Devanagari")
+        }
     }
 
     @Test
@@ -87,9 +91,6 @@ class ApiTest {
         // a pair is the character it encodes
         assertEquals("𑀓", transliterate("क", "Devanagari", "Brahmi"))
         assertEquals("क", transliterate("𑀓", "Brahmi", "Devanagari"))
-        assertEquals("ab", wellFormed("ab"))
-        assertEquals("a\uFFFDb\uFFFD", wellFormed("a\uDC00b\uD800"))
-        assertEquals("a𑀓", wellFormed("a𑀓"))
     }
 
     @Test

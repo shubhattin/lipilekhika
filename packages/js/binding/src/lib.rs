@@ -79,9 +79,18 @@ fn with_js_str<R>(env: Env, val: JsString<'_>, f: impl FnOnce(&str) -> R) -> Res
         )
     };
     if status != sys::Status::napi_ok {
-        return Err(Error::from_status(Status::from(status)));
+        return Err(Error::new(
+            Status::from(status),
+            if status == sys::Status::napi_string_expected {
+                "text must be a string"
+            } else {
+                "failed to read JS string"
+            },
+        ));
     }
-    if written + 2 < STACK_UTF16_LEN {
+    // `napi_get_value_string_utf16` copies at most `bufsize - 1` UTF-16 code units plus a NUL
+    // terminator, so `written < STACK_UTF16_LEN - 1` guarantees the whole string fit untruncated.
+    if written < STACK_UTF16_LEN - 1 {
         // SAFETY: `napi_get_value_string_utf16` initialized `written` UTF-16 code units.
         let units =
             unsafe { std::slice::from_raw_parts(u16_stack.as_ptr().cast::<u16>(), written) };
@@ -98,7 +107,10 @@ fn with_js_str<R>(env: Env, val: JsString<'_>, f: impl FnOnce(&str) -> R) -> Res
         sys::napi_get_value_string_utf16(raw_env, raw_val, std::ptr::null_mut(), 0, &mut full_len)
     };
     if status != sys::Status::napi_ok {
-        return Err(Error::from_status(Status::from(status)));
+        return Err(Error::new(
+            Status::from(status),
+            "failed to query JS string length",
+        ));
     }
     let mut u16_heap = Vec::<u16>::with_capacity(full_len + 1);
     let mut copied: usize = 0;
@@ -112,7 +124,10 @@ fn with_js_str<R>(env: Env, val: JsString<'_>, f: impl FnOnce(&str) -> R) -> Res
         )
     };
     if status != sys::Status::napi_ok {
-        return Err(Error::from_status(Status::from(status)));
+        return Err(Error::new(
+            Status::from(status),
+            "failed to read JS string into heap buffer",
+        ));
     }
     // SAFETY: `napi_get_value_string_utf16` initialized `copied` UTF-16 units within capacity.
     unsafe { u16_heap.set_len(copied) };
@@ -264,6 +279,7 @@ fn truncate_last_chars_utf16(text: &mut String, count: usize) -> usize {
     utf16_len
 }
 
+// Kept for direct `.node` callers; `node.ts` uses `transliterate_by_id*`.
 #[napi]
 pub fn transliterate(
     text: String,
@@ -377,6 +393,7 @@ impl NativeTypingContext {
         self.output.clear();
     }
 
+    // Kept for direct `.node` callers; `node.ts` uses `take_key_codepoint`.
     #[napi(js_name = "take_key_input")]
     pub fn take_key_input(&mut self, key: String) -> Result<TypingDiffOutput> {
         let diff = self.inner.take_key_input(&key);

@@ -158,20 +158,8 @@ jobs:
           CARGO_TARGET_DIR="$PGO_TARGET" RUSTFLAGS="-Cprofile-generate=$PROF_DIR" \
             cargo build --release --manifest-path packages/js/binding/Cargo.toml
           cp "$PGO_TARGET/release/libnode_binding.so" "$RUNNER_TEMP/napi-pgo-gen.node"
-          LIPILEKHIKA_NATIVE_LIBRARY_PATH="$RUNNER_TEMP/napi-pgo-gen.node" node -e "
-            import('./packages/js/scripts/bench_common.mjs').then(async ({ load_lib, load_transliteration_cases, load_typing_cases, emulate_typing }) => {
-              const { node } = await load_lib();
-              await node.preloadNode();
-              const tr = load_transliteration_cases().filter((c) => !c.todo);
-              const ty = load_typing_cases().filter((c) => !c.todo);
-              const norm = tr.filter((c) => c.from === 'Normal');
-              for (let i = 0; i < 3; i++) {
-                for (const c of tr) await node.transliterate_node(c.input, c.from, c.to, c.options ?? undefined);
-              }
-              for (const c of norm) await emulate_typing(node.createTypingContext, c.input, c.to);
-              for (const c of ty) await emulate_typing(node.createTypingContext, c.text, c.script, c.options);
-            });
-          "
+          LIPILEKHIKA_NATIVE_LIBRARY_PATH="$RUNNER_TEMP/napi-pgo-gen.node" \
+            node packages/js/scripts/pgo_workload.mjs
           LLVM_PROFDATA="$(find "$(rustc --print sysroot)/lib/rustlib" -name llvm-profdata -type f | head -n 1)"
           "$LLVM_PROFDATA" merge -o .pgo/napi.profdata "$PROF_DIR"
           ls -lh .pgo/napi.profdata
@@ -281,6 +269,15 @@ jobs:
         run: |
           PGO_FILE="${GITHUB_WORKSPACE//\\//}/.pgo/napi.profdata"
           test -f "$PGO_FILE"
+          PROBE_RS="${RUNNER_TEMP//\\//}/pgo-probe.rs"
+          PROBE_RLIB="${RUNNER_TEMP//\\//}/pgo-probe.rlib"
+          printf 'pub fn f(x: i32) -> i32 { x + 1 }\n' > "$PROBE_RS"
+          PROBE_OUT="$(rustc --crate-type lib -O -Cprofile-use="$PGO_FILE" -o "$PROBE_RLIB" "$PROBE_RS" 2>&1)"
+          rm -f "$PROBE_RS" "$PROBE_RLIB"
+          if [[ -n "$PROBE_OUT" ]]; then
+            echo "error: PGO profile could not be read cleanly by rustc: $PROBE_OUT" >&2
+            exit 1
+          fi
           EXTRA_RUSTFLAGS="-Cprofile-use=${PGO_FILE}"
           if [[ "${{ matrix.target }}" == *-musl ]]; then
             # Setting RUSTFLAGS overrides `.cargo/config.toml` target rustflags, so keep -crt-static
