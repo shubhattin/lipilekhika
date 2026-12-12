@@ -1,6 +1,61 @@
 use lipilekhika::CustomOptions;
 use lipilekhika::scripts::Script;
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicU32, Ordering};
 use wasm_bindgen::prelude::*;
+
+thread_local! {
+    static SCRATCH_IN: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static SCRATCH_OUT: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+static SCRATCH_OUT_PTR: AtomicU32 = AtomicU32::new(0);
+
+/// Returns the fixed address in linear memory holding the pointer to the latest scratch output.
+#[wasm_bindgen]
+pub fn wasm_out_ptr_addr() -> *const u32 {
+    SCRATCH_OUT_PTR.as_ptr().cast()
+}
+
+/// Ensures the reusable scratch input buffer has at least `min_cap` bytes and returns its pointer.
+#[wasm_bindgen]
+pub fn wasm_in_buf(min_cap: usize) -> *mut u8 {
+    SCRATCH_IN.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < min_cap {
+            buf.resize(min_cap, 0);
+        }
+        buf.as_mut_ptr()
+    })
+}
+
+/// Transliterates `SCRATCH_IN[..in_len]` without options into `SCRATCH_OUT`, storing the output
+/// pointer in `SCRATCH_OUT_PTR` and returning the output UTF-8 byte length (or `u32::MAX` on error).
+#[wasm_bindgen]
+pub fn wasm_transliterate_buf(in_len: usize, from_id: u8, to_id: u8) -> u32 {
+    let Some(from) = Script::from_id(from_id) else {
+        return u32::MAX;
+    };
+    let Some(to) = Script::from_id(to_id) else {
+        return u32::MAX;
+    };
+    SCRATCH_IN.with(|in_cell| {
+        let in_buf = in_cell.borrow();
+        let Some(bytes) = in_buf.get(..in_len) else {
+            return u32::MAX;
+        };
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            return u32::MAX;
+        };
+        let out = lipilekhika::transliterate(text, from, to, None);
+        SCRATCH_OUT.with(|out_cell| {
+            let mut out_buf = out_cell.borrow_mut();
+            *out_buf = out.into_owned();
+            SCRATCH_OUT_PTR.store(out_buf.as_ptr() as u32, Ordering::Relaxed);
+            u32::try_from(out_buf.len()).unwrap_or(u32::MAX)
+        })
+    })
+}
 
 fn parse_trans_options(
     trans_options: Option<js_sys::Object>,

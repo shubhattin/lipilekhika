@@ -26,6 +26,20 @@ internal object NativeLib {
         optionValues: BooleanArray?,
     ): String
 
+    @JvmStatic external fun transliterateByIdPlain(text: String, fromId: Int, toId: Int): String
+
+    @JvmStatic
+    external fun transliterateById(
+        text: String,
+        fromId: Int,
+        toId: Int,
+        optionKeys: Array<String>?,
+        optionValues: BooleanArray?,
+    ): String
+
+    /** `[scriptName, idString, ...]` for every canonical script */
+    @JvmStatic external fun getScriptIds(): Array<String>
+
     @JvmStatic external fun preloadScriptData(scriptName: String)
 
     /** `1` (true), `0` (false), `-1` (no schwa deletion property) */

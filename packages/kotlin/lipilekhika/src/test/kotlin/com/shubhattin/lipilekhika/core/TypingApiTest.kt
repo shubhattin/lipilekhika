@@ -211,8 +211,12 @@ class TypingApiTest {
     fun keysOutsideTheBmpAndLoneSurrogates() {
         createTypingContext("Devanagari").use { ctx ->
             // a key is read as UTF-16, a lone surrogate as U+FFFD (no crash)
-            ctx.takeKeyInput("\uD800")
-            ctx.takeKeyInput("𑀓")
+            assertEquals(TypingDiff(0, "\uFFFD", 0), ctx.takeKeyInput("\uD800"))
+            assertEquals(TypingDiff(0, "\uFFFD", 0), ctx.takeKeyInput("\uDC00"))
+            assertEquals(TypingDiff(0, "𑀓", 0), ctx.takeKeyInput("𑀓"))
+            // only the first character of a multi-char key is processed
+            assertEquals(TypingDiff(0, "क्", 1), ctx.takeKeyInput("ka"))
+            assertEquals(TypingDiff(1, "", 2), ctx.takeKeyInput("a"))
         }
     }
 }

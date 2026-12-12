@@ -107,8 +107,7 @@ impl From<TypingContextOptions> for lipilekhika::typing::TypingContextOptions {
 }
 
 /// Result of processing a single key in a typing context.
-#[pyclass(module = "lipilekhika.typing")]
-#[derive(Clone)]
+#[pyclass(frozen, module = "lipilekhika.typing")]
 pub struct TypingDiff {
     /// Number of characters (code points, like `len()` of a Python `str`) that should be deleted
     /// from the end of the current input state. The JS package counts UTF-16 code units instead.
@@ -116,7 +115,7 @@ pub struct TypingDiff {
     pub to_delete_chars_count: usize,
     /// Text that should be inserted into the current input state.
     #[pyo3(get)]
-    pub diff_add_text: String,
+    pub diff_add_text: Py<PyString>,
     /// Remaining internal context length (0 means context was cleared).
     #[pyo3(get)]
     pub context_length: usize,
@@ -126,7 +125,7 @@ pub struct TypingDiff {
 impl TypingDiff {
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
         // the text as Python writes a `str`
-        let text = PyString::new(py, &self.diff_add_text).repr()?;
+        let text = self.diff_add_text.bind(py).repr()?;
         Ok(format!(
             "TypingDiff(to_delete_chars_count={}, diff_add_text={}, context_length={})",
             self.to_delete_chars_count, text, self.context_length
@@ -147,13 +146,30 @@ impl TypingContext {
     fn clear_context(&mut self) {
         self.inner.clear_context();
     }
-    fn take_key_input(&mut self, key: &Bound<'_, PyString>) -> PyResult<TypingDiff> {
-        // a lone surrogate is read as U+FFFD, like in the JS package
-        let key = crate::py_text(key)?;
-        let diff = self.inner.take_key_input(&*key);
+    fn take_key_input(
+        &mut self,
+        py: Python<'_>,
+        key: &Bound<'_, PyString>,
+    ) -> PyResult<TypingDiff> {
+        // Fast path for valid UTF-8 strings (99.99%+ of calls); lone surrogates fall back to
+        // `py_text` which maps them to U+FFFD like the JS package.
+        let diff = if let Ok(s) = key.to_str() {
+            match s.chars().next() {
+                Some(ch) => self.inner.take_key_input_char(ch),
+                None => self.inner.take_key_input(""),
+            }
+        } else {
+            let key = crate::py_text(key)?;
+            self.inner.take_key_input(&*key)
+        };
+        let diff_add_text = if diff.diff_add_text.is_empty() {
+            PyString::intern(py, "").unbind()
+        } else {
+            PyString::new(py, &diff.diff_add_text).unbind()
+        };
         Ok(TypingDiff {
             to_delete_chars_count: diff.to_delete_chars_count,
-            diff_add_text: diff.diff_add_text,
+            diff_add_text,
             context_length: diff.context_length,
         })
     }

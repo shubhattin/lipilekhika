@@ -294,6 +294,16 @@ One timed pass without warm-up (JIT warm-up is included for JS), printing the sa
 
 - **Iterated** transliterates each case on its own (with its options); **bulk** joins the cases of each script pair into one input (without options).
 
+### PGO benchmarks
+
+[`scripts/bench-pgo.sh`](scripts/bench-pgo.sh) (Linux only) compares standard release builds (`lto = true`, `codegen-units = 1`) against LLVM Profile-Guided Optimization (`-Cprofile-generate` / `llvm-profdata` / `-Cprofile-use`) in alternating rounds, pinned to a single CPU core (`PIN_CPU=0` by default). Requires `llvm-profdata` (system LLVM matching `rustc`, or `rustup component add llvm-tools`) and generated `test_data`:
+
+```sh
+./scripts/bench-pgo.sh                # rust, napi, and python
+./scripts/bench-pgo.sh rust           # one or more targets: rust, napi, python
+ROUNDS=3 PIN_CPU=0 ./scripts/bench-pgo.sh napi python
+```
+
 ### Notes
 
 - The JS benchmarks run the **built package** (`dist/esm`) under plain Node / Bun, the code a user of the package runs: each `bun run bench*` command first builds it (`bun run build:lib`), then runs the script in [`packages/js/scripts`](packages/js/scripts) (run the script directly to skip the build). They do not run the source with vite-node: it turns every import between files into a getter call, so the time depends on how the code is split into files (a refactor that only moved functions between files measured 30% slower, the built package was not slower).
@@ -332,7 +342,7 @@ npm, PyPI and crates.io are published with trusted publishing (OIDC), so there a
    gh workflow run release_rust.yml -f tag=rust-lib@v1.2.3 -f dry_run=true
    ```
 
-   The Rust, Python, PC app and mobile app workflows build the branch they are started from (`main` by default), so the tag does not have to exist yet. The JS workflow builds the commit of the tag, so for a JS dry run push the tag first (`git tag js-lib@v1.2.3 && git push origin js-lib@v1.2.3`), or dry-run after step 3. Pushing the tag starts the real release, so check the run it starts.
+   All release workflows build the branch they are started from (`main` by default) during a dry run, so the tag does not have to exist yet. A real manual JS release (`dry_run: false`) builds the commit of the given tag. Pushing the tag starts the real release, so check the run it starts.
 
 3. **Create the GitHub release** with the changelog section as its notes. This creates and pushes the tag, which starts the release workflow:
 

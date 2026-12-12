@@ -6,7 +6,7 @@
 // The build writes the module here as base64 decoded to bytes (see `vite.config.ts`): no
 // `import.meta.url` (CommonJS has none) and no `fetch` of a `data:` URL (missing in some
 // environments, eg. jsdom, and blocked by a Content Security Policy `connect-src` without `data:`).
-import init, { initSync } from './pkg/lipilekhika_wasm.js';
+import init, { initSync, type InitOutput } from './pkg/lipilekhika_wasm.js';
 import { createWasmBackend } from './core';
 
 /** base64 to bytes (`Uint8Array.fromBase64` where available, else `atob`) */
@@ -26,13 +26,13 @@ const wasmSource = (): URL | Uint8Array<ArrayBuffer> =>
   new URL('./pkg/lipilekhika_wasm_bg.wasm', import.meta.url);
 
 /** Loads the embedded module into the glue (also the fallback of `bind_browser.ts`). */
-export async function loadEmbeddedWasm(): Promise<void> {
+export async function loadEmbeddedWasm(): Promise<InitOutput> {
   // @ts-expect-error Bun is a runtime global when executed under Bun
   const isBun = typeof Bun !== 'undefined';
   if (isBun || import.meta.env.PROD) {
     // (Bun keeps running while this is pending: see `createWasmBackend`)
     try {
-      await init({ module_or_path: wasmSource() });
+      return await init({ module_or_path: wasmSource() });
     } catch (cause) {
       throw new Error(
         'Failed to load the embedded Lipi Lekhika WASM module. On runtimes that do not allow ' +
@@ -43,11 +43,13 @@ export async function loadEmbeddedWasm(): Promise<void> {
   } else {
     // fallback to run with `vite-node` "locally"
     const fs = await import('node:fs');
-    initSync({ module: fs.readFileSync(wasmSource() as URL) });
+    return initSync({ module: fs.readFileSync(wasmSource() as URL) });
   }
 }
 
 const backend = createWasmBackend(loadEmbeddedWasm);
 
 export const transliterate = backend.transliterate;
+export const transliterateSync = backend.transliterateSync;
+export const isReady = backend.isReady;
 export const preloadWasm = backend.preloadWasm;

@@ -50,14 +50,22 @@ const ENTRIES = {
     check('transliterate', await m.transliterate(TEXT, 'Normal', 'Devanagari'));
     check('transliterate (array)', (await m.transliterate([TEXT], 'Normal', 'Devanagari'))[0]);
     check('transliterate_wasm', await m.transliterate_wasm(TEXT, 'Normal', 'Devanagari'));
+    checkEq('transliterate_wasm (brahmi)', await m.transliterate_wasm('गङ्गा', 'Devanagari', 'Brahmi'), '𑀕𑀗𑁆𑀕𑀸');
+    checkEq('transliterate_wasm (surrogate)', await m.transliterate_wasm('ka\\ud800kha', 'Normal', 'Devanagari'), 'क\\ufffdख');
+    checkEq('transliterate_wasm (options)', await m.transliterate_wasm('गङ्गा', 'Devanagari', 'Gujarati', { 'brahmic_to_brahmic:replace_pancham_varga_varna_with_anusvAra': true }), 'ગંગા');
     if (!m.SCRIPT_LIST.includes('Devanagari')) throw new Error('SCRIPT_LIST');`,
   'lipilekhika/node': `
     check('transliterate_node', await m.transliterate_node(TEXT, 'Normal', 'Devanagari'));
+    checkEq('transliterate_node (ascii out)', await m.transliterate_node(EXPECTED, 'Devanagari', 'Normal'), TEXT);
+    checkEq('transliterate_node (brahmi)', await m.transliterate_node('गङ्गा', 'Devanagari', 'Brahmi'), '𑀕𑀗𑁆𑀕𑀸');
+    checkEq('transliterate_node (array)', (await m.transliterate_node([TEXT, 'ka\\ud800kha'], 'Normal', 'Devanagari')).join('|'), EXPECTED + '|क\\ufffdख');
+    checkEq('transliterate_node (options)', await m.transliterate_node('गङ्गा', 'Devanagari', 'Gujarati', { 'brahmic_to_brahmic:replace_pancham_varga_varna_with_anusvAra': true }), 'ગંગા');
     check('typing (N-API)', await type(m.createTypingContext));`,
   'lipilekhika/typing': `
     check('typing', await type(m.createTypingContext));`,
   'lipilekhika/wasm': `
-    check('transliterate_wasm', await m.transliterate_wasm(TEXT, 'Normal', 'Devanagari'));`,
+    check('transliterate_wasm', await m.transliterate_wasm(TEXT, 'Normal', 'Devanagari'));
+    checkEq('transliterate_wasm (array)', (await m.transliterate_wasm([TEXT, 'गङ्गा'], 'Devanagari', 'Gujarati')).join('|'), TEXT + '|ગઙ્ગા');`,
   'lipilekhika/wasm/slim': `
     await m.initWasm(readFileSync(requireFromHere.resolve('lipilekhika/lipilekhika.wasm')));
     check('transliterate_wasm', await m.transliterate_wasm(TEXT, 'Normal', 'Devanagari'));`
@@ -78,11 +86,12 @@ const requireFromHere = require;`
 process.exitCode = 1;
 const TEXT = ${JSON.stringify(TEXT)};
 const EXPECTED = ${JSON.stringify(EXPECTED)};
-const check = (label, actual) => {
-  if (actual !== EXPECTED) {
-    throw new Error(label + ': expected ' + JSON.stringify(EXPECTED) + ', got ' + JSON.stringify(actual));
+const checkEq = (label, actual, expected) => {
+  if (actual !== expected) {
+    throw new Error(label + ': expected ' + JSON.stringify(expected) + ', got ' + JSON.stringify(actual));
   }
 };
+const check = (label, actual) => checkEq(label, actual, EXPECTED);
 const type = async (createTypingContext) => {
   const ctx = createTypingContext('Devanagari');
   await ctx.ready;

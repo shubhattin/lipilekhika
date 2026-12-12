@@ -155,6 +155,30 @@ class TestReviewEdges:
         assert transliterate("क\ud800", "Hindi", "Sanskrit") == "क\ud800"
         assert transliterate("ka", "Normal", "Normal") == "ka"
 
+    def test_empty_and_falsy_options_and_gil_threshold_boundary(self):
+        from types import MappingProxyType
+
+        assert transliterate("namaste", "Normal", "Devanagari", {}) == "नमस्ते"
+        assert transliterate("namaste", "Normal", "Devanagari", None) == "नमस्ते"
+        for falsy in (False, [], "", MappingProxyType({})):
+            assert transliterate("namaste", "Normal", "Devanagari", falsy) == "नमस्ते"  # ty:ignore[invalid-argument-type]
+        with pytest.raises(TypeError):
+            transliterate("namaste", "Normal", "Devanagari", [1])  # ty:ignore[invalid-argument-type]
+        # Exercise both sides of the 2048-byte GIL detach threshold
+        short_in = "namaste " * 10
+        long_in = "namaste " * 400
+        assert transliterate(short_in, "Normal", "Devanagari") == "नमस्ते " * 10
+        assert transliterate(long_in, "Normal", "Devanagari") == "नमस्ते " * 400
+
+    def test_typing_diff_is_frozen_and_handles_empty_add_text(self):
+        ctx = create_typing_context("Devanagari")
+        ctx.take_key_input("k")
+        diff = ctx.take_key_input("a")
+        assert diff.to_delete_chars_count == 1
+        assert diff.diff_add_text == ""
+        with pytest.raises(AttributeError):
+            diff.diff_add_text = "x"  # ty:ignore[invalid-assignment]
+
     @pytest.mark.parametrize("ms", [2**64, -(2**63) - 1])
     def test_out_of_range_auto_clear_time_is_a_value_error(self, ms):
         # was OverflowError, like a negative time it is a ValueError

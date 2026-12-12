@@ -23,8 +23,15 @@ export type WasmSource =
  * only the way the `.wasm` module is loaded differs.
  */
 export function createWasmApi(loadBackend: () => Promise<WasmBackend> | WasmBackend) {
+  let resolvedBackend: WasmBackend | null = null;
   let backendPromise: Promise<WasmBackend> | null = null;
-  const getBackend = () => (backendPromise ??= Promise.resolve().then(loadBackend));
+  const getBackend = () =>
+    (backendPromise ??= Promise.resolve()
+      .then(loadBackend)
+      .then((backend) => {
+        resolvedBackend = backend;
+        return backend;
+      }));
 
   async function transliterate_wasm<T extends TransliterateInput>(
     text: T,
@@ -47,7 +54,10 @@ export function createWasmApi(loadBackend: () => Promise<WasmBackend> | WasmBack
       return (typeof text === 'string' ? text : [...text]) as TransliterateOutput<T>;
     }
 
-    const backend = await getBackend();
+    if (resolvedBackend !== null && resolvedBackend.isReady()) {
+      return resolvedBackend.transliterateSync(text, normalized_from, normalized_to, trans_options);
+    }
+    const backend = resolvedBackend ?? (await getBackend());
     return backend.transliterate(text, normalized_from, normalized_to, trans_options);
   }
 

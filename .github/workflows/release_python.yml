@@ -33,16 +33,19 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         name: Setup Bun
 
-      - name: Generate Script Data
+      - name: Generate Script Data and Test Data
         run: |
           bun install --frozen-lockfile --filter './' --filter '@lipilekhika/script-data'
           bun run make-script-data
+          bun run gen:test-data
 
       - name: Install uv
         uses: astral-sh/setup-uv@v10.3.3 # no major (v10) tag is published
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools
 
       # Resolve & validate tag
       - name: Resolve release tag
@@ -89,6 +92,33 @@ jobs:
           uv sync
           uv run pytest
 
+      - name: Generate Python PGO profile
+        shell: bash
+        run: |
+          set -euo pipefail
+          PROF_DIR="$RUNNER_TEMP/py-pgo-prof"
+          PGO_TARGET="$RUNNER_TEMP/py-pgo-target"
+          rm -rf "$PROF_DIR" "$PGO_TARGET"
+          mkdir -p "$PROF_DIR" .pgo
+          PY_BIN="$PWD/packages/python/.venv/bin/python"
+          PY_SO="$(cd packages/python && uv run python -c 'import lipilekhika._lipilekhika as m; print(m.__file__)')"
+          cp "$PY_SO" "$RUNNER_TEMP/py-orig.so"
+          PYO3_PYTHON="$PY_BIN" CARGO_TARGET_DIR="$PGO_TARGET" RUSTFLAGS="-Cprofile-generate=$PROF_DIR" \
+            cargo build --release --manifest-path packages/python/binding/Cargo.toml
+          cp "$PGO_TARGET/release/lib_lipilekhika.so" "$PY_SO"
+          (cd packages/python && uv run pytest benchmarks/bench_lipilekhika.py --benchmark-disable -q)
+          cp "$RUNNER_TEMP/py-orig.so" "$PY_SO"
+          LLVM_PROFDATA="$(find "$(rustc --print sysroot)/lib/rustlib" -name llvm-profdata -type f | head -n 1)"
+          "$LLVM_PROFDATA" merge -o .pgo/python.profdata "$PROF_DIR"
+          ls -lh .pgo/python.profdata
+
+      - name: Upload Python PGO profile
+        uses: actions/upload-artifact@v7
+        with:
+          name: python-pgo-profile
+          path: .pgo/python.profdata
+          if-no-files-found: error
+
   # Job 2: Build Linux wheels (x86_64 and aarch64)
   build-linux:
     needs: test
@@ -113,6 +143,12 @@ jobs:
           cd packages/python
           sed -i '/^lipilekhika\/types.py/ s/^/#/' .gitignore
 
+      - name: Download Python PGO profile
+        uses: actions/download-artifact@v8
+        with:
+          name: python-pgo-profile
+          path: .pgo
+
       - name: Build wheels
         uses: PyO3/maturin-action@v1
         with:
@@ -120,6 +156,21 @@ jobs:
           args: --release --out dist --interpreter ${{ env.PYTHON_VERSIONS }}
           manylinux: auto
           working-directory: packages/python
+          before-script-linux: |
+            # Apply PGO if the manylinux container's rustc/LLVM version reads the profile cleanly;
+            # otherwise warn and fall back to standard release LTO rather than failing the release.
+            # rustc exits 0 with a warning on unreadable profiles, so we check combined output too.
+            PGO_FILE="$(cd ../.. && pwd)/.pgo/python.profdata"
+            printf 'pub fn f(x: i32) -> i32 { x + 1 }\n' > /tmp/pgo-probe.rs
+            PROBE_OUT="$(rustc --crate-type lib -O -Cprofile-use="$PGO_FILE" -o /tmp/pgo-probe.rlib /tmp/pgo-probe.rs 2>&1 || echo PROBE_FAILED)"
+            rm -f /tmp/pgo-probe.rs /tmp/pgo-probe.rlib
+            if [ -f "$PGO_FILE" ] && [ -z "$PROBE_OUT" ]; then
+              mkdir -p .cargo
+              printf '[build]\nrustflags = ["-Cprofile-use=%s"]\n' "$PGO_FILE" > .cargo/config.toml
+              echo "PGO enabled for manylinux build ($(rustc --version)) using $PGO_FILE"
+            else
+              echo "::warning::Skipping PGO in manylinux container (PGO_FILE=$PGO_FILE, $(rustc --version)): $PROBE_OUT"
+            fi
 
       - name: Upload wheels
         uses: actions/upload-artifact@v7
@@ -146,10 +197,37 @@ jobs:
           bun install --frozen-lockfile --filter './' --filter '@lipilekhika/script-data'
           bun run make-script-data
 
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target == 'x86_64' && 'x86_64-apple-darwin' || 'aarch64-apple-darwin' }}
+
       - name: Prepare Python package
         run: |
           cd packages/python
           sed -i '' '/^lipilekhika\/types.py/ s/^/#/' .gitignore
+
+      - name: Download Python PGO profile
+        uses: actions/download-artifact@v8
+        with:
+          name: python-pgo-profile
+          path: .pgo
+
+      - name: Enable PGO RUSTFLAGS
+        shell: bash
+        run: |
+          PGO_FILE="${GITHUB_WORKSPACE//\\//}/.pgo/python.profdata"
+          test -f "$PGO_FILE"
+          PROBE_RS="${RUNNER_TEMP//\\//}/pgo-probe.rs"
+          PROBE_RLIB="${RUNNER_TEMP//\\//}/pgo-probe.rlib"
+          printf 'pub fn f(x: i32) -> i32 { x + 1 }\n' > "$PROBE_RS"
+          PROBE_OUT="$(rustc --crate-type lib -O -Cprofile-use="$PGO_FILE" -o "$PROBE_RLIB" "$PROBE_RS" 2>&1)"
+          rm -f "$PROBE_RS" "$PROBE_RLIB"
+          if [[ -n "$PROBE_OUT" ]]; then
+            echo "error: PGO profile could not be read cleanly by rustc: $PROBE_OUT" >&2
+            exit 1
+          fi
+          echo "RUSTFLAGS=${RUSTFLAGS:+${RUSTFLAGS} }-Cprofile-use=${PGO_FILE}" >> "$GITHUB_ENV"
 
       - name: Build wheels
         uses: PyO3/maturin-action@v1
@@ -187,11 +265,38 @@ jobs:
           bun install --frozen-lockfile --filter './' --filter '@lipilekhika/script-data'
           bun run make-script-data
 
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target == 'x86_64' && 'x86_64-pc-windows-msvc' || 'aarch64-pc-windows-msvc' }}
+
       - name: Prepare Python package
         shell: bash
         run: |
           cd packages/python
           sed -i '/^lipilekhika\/types.py/ s/^/#/' .gitignore
+
+      - name: Download Python PGO profile
+        uses: actions/download-artifact@v8
+        with:
+          name: python-pgo-profile
+          path: .pgo
+
+      - name: Enable PGO RUSTFLAGS
+        shell: bash
+        run: |
+          PGO_FILE="${GITHUB_WORKSPACE//\\//}/.pgo/python.profdata"
+          test -f "$PGO_FILE"
+          PROBE_RS="${RUNNER_TEMP//\\//}/pgo-probe.rs"
+          PROBE_RLIB="${RUNNER_TEMP//\\//}/pgo-probe.rlib"
+          printf 'pub fn f(x: i32) -> i32 { x + 1 }\n' > "$PROBE_RS"
+          PROBE_OUT="$(rustc --crate-type lib -O -Cprofile-use="$PGO_FILE" -o "$PROBE_RLIB" "$PROBE_RS" 2>&1)"
+          rm -f "$PROBE_RS" "$PROBE_RLIB"
+          if [[ -n "$PROBE_OUT" ]]; then
+            echo "error: PGO profile could not be read cleanly by rustc: $PROBE_OUT" >&2
+            exit 1
+          fi
+          echo "RUSTFLAGS=${RUSTFLAGS:+${RUSTFLAGS} }-Cprofile-use=${PGO_FILE}" >> "$GITHUB_ENV"
 
       - name: Build wheels
         uses: PyO3/maturin-action@v1
@@ -256,10 +361,37 @@ jobs:
           bun install --frozen-lockfile --filter './' --filter '@lipilekhika/script-data'
           bun run make-script-data
 
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
       - name: Prepare Python package
         run: |
           cd packages/python
           sed -i '/^lipilekhika\/types.py/ s/^/#/' .gitignore
+
+      - name: Download Python PGO profile
+        uses: actions/download-artifact@v8
+        with:
+          name: python-pgo-profile
+          path: .pgo
+
+      - name: Enable PGO RUSTFLAGS
+        shell: bash
+        run: |
+          PGO_FILE="${GITHUB_WORKSPACE//\\//}/.pgo/python.profdata"
+          test -f "$PGO_FILE"
+          PROBE_RS="${RUNNER_TEMP//\\//}/pgo-probe.rs"
+          PROBE_RLIB="${RUNNER_TEMP//\\//}/pgo-probe.rlib"
+          printf 'pub fn f(x: i32) -> i32 { x + 1 }\n' > "$PROBE_RS"
+          PROBE_OUT="$(rustc --crate-type lib -O -Cprofile-use="$PGO_FILE" -o "$PROBE_RLIB" "$PROBE_RS" 2>&1)"
+          rm -f "$PROBE_RS" "$PROBE_RLIB"
+          if [[ -n "$PROBE_OUT" ]]; then
+            echo "error: PGO profile could not be read cleanly by rustc: $PROBE_OUT" >&2
+            exit 1
+          fi
+          echo "RUSTFLAGS=${RUSTFLAGS:+${RUSTFLAGS} }-Cprofile-use=${PGO_FILE}" >> "$GITHUB_ENV"
 
       - name: Build wheels
         uses: PyO3/maturin-action@v1
@@ -274,11 +406,57 @@ jobs:
           name: wheels-android-arm64
           path: packages/python/dist
 
-  # Job 7: Publish to PyPI
+  # Job 7: Install and smoke-test the built wheel on every OS/arch with a GitHub runner
+  verify-wheels:
+    name: Verify wheels (${{ matrix.name }})
+    needs: [build-linux, build-macos, build-windows]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64
+            runner: ubuntu-latest
+            artifact: wheels-linux-x86_64
+          - name: linux-arm64
+            runner: ubuntu-24.04-arm
+            artifact: wheels-linux-aarch64
+          - name: macos-x64
+            runner: macos-15-intel
+            artifact: wheels-macos-x86_64
+          - name: macos-arm64
+            runner: macos-latest
+            artifact: wheels-macos-aarch64
+          - name: windows-x64
+            runner: windows-latest
+            artifact: wheels-windows-x86_64
+          - name: windows-arm64
+            runner: windows-11-arm
+            artifact: wheels-windows-aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout repo (for smoke check script)
+        uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.3.3
+
+      - name: Download built wheels
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ matrix.artifact }}
+          path: wheels
+
+      - name: Smoke-test installed wheel
+        shell: bash
+        run: |
+          uv run --python 3.12 --no-project --no-index --find-links wheels --with lipilekhika \
+            packages/python/scripts/smoke_check.py
+
+  # Job 8: Publish to PyPI
   publish:
     name: Publish to PyPI
     runs-on: ubuntu-latest
-    needs: [build-linux, build-macos, build-windows, build-sdist, build-android]
+    needs: [build-linux, build-macos, build-windows, build-sdist, build-android, verify-wheels]
     environment:
       name: release
       url: https://pypi.org/project/lipilekhika/

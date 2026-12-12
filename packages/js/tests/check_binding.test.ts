@@ -311,4 +311,47 @@ describe('wasm binding smoke check', () => {
       expect(result).toEqual(outputs);
     });
   });
+
+  describe('fast-path boundary cases (stack/scratch overflow, empty, surrogates)', () => {
+    it('handles empty strings, empty options, and single/empty arrays identically across backends', async () => {
+      for (const fn of [transliterate, transliterate_wasm, transliterate_node]) {
+        expect(await fn('', 'Normal', 'Devanagari')).toBe('');
+        expect(await fn('namaste', 'Normal', 'Devanagari', {})).toBe('नमस्ते');
+        expect(await fn([], 'Normal', 'Devanagari')).toEqual([]);
+        expect(await fn(['ka'], 'Normal', 'Devanagari')).toEqual(['क']);
+        expect(await fn(['ka', 'kha'], 'Normal', 'Devanagari', {})).toEqual(['क', 'ख']);
+      }
+    });
+
+    it('handles strings exceeding stack (>512 UTF-16) and WASM scratch (>64 KiB) buffers', async () => {
+      // >512 UTF-16 units with mixed ASCII, Indic, Brahmi (supplementary), and lone surrogates
+      const medium = `${'namaste '.repeat(80)}\ud800${'𑀓𑀸'.repeat(40)}\udc00`;
+      const expectedMedium = await transliterate(medium, 'Normal', 'Devanagari');
+      expect(await transliterate_node(medium, 'Normal', 'Devanagari')).toBe(expectedMedium);
+      expect(await transliterate_wasm(medium, 'Normal', 'Devanagari')).toBe(expectedMedium);
+
+      // >64 KiB UTF-8 to exercise the WASM scratch-buffer fallback path
+      const huge = 'नमस्ते '.repeat(4000);
+      const expectedHuge = await transliterate(huge, 'Devanagari', 'Telugu');
+      expect(await transliterate_wasm(huge, 'Devanagari', 'Telugu')).toBe(expectedHuge);
+      expect(await transliterate_node(huge, 'Devanagari', 'Telugu')).toBe(expectedHuge);
+
+      // Pure ASCII output >512 bytes (exercises N-API latin1 path + heap UTF-16 input)
+      const longDev = 'नमस्ते '.repeat(120);
+      const expectedAscii = await transliterate(longDev, 'Devanagari', 'Normal');
+      expect(await transliterate_node(longDev, 'Devanagari', 'Normal')).toBe(expectedAscii);
+      expect(await transliterate_wasm(longDev, 'Devanagari', 'Normal')).toBe(expectedAscii);
+    });
+
+    it('N-API typing matches TS on supplementary, multi-char, and lone-surrogate keys', async () => {
+      const ctx = createTypingContext('Devanagari');
+      const ctxTs = createTypingContextTs('Devanagari');
+      await Promise.all([ctx.ready, ctxTs.ready]);
+      for (const key of ['k', 'kh', '\ud800', 'k', '\udc00', '𑀓', 'k', 'a', '']) {
+        expect(ctx.takeKeyInput(key), `key ${JSON.stringify(key)}`).toEqual(
+          ctxTs.takeKeyInput(key)
+        );
+      }
+    });
+  });
 });

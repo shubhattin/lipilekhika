@@ -44,7 +44,7 @@ def transliterate(
         ValueError: If a script name or an option name is invalid
         TypeError: If an argument or an option value has the wrong type
     """
-    return _transliterate(text, from_script, to_script, options or {})
+    return _transliterate(text, from_script, to_script, options or None)
 
 
 def preload_script_data(script_name: ScriptLangType) -> None:

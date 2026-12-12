@@ -6,6 +6,7 @@
 
 - New `get_script_input_texts(script)`: every text a script reads, with the other spellings of its letters (ITRANS `R^i` for `RRi`)
 - Faster transliteration (~1.8×, 37.4 → 20.9 ms) and typing (~1.3×, 250 → 188 ms) via the optimized Rust core ([#247](https://github.com/shubhattin/lipilekhika/pull/247))
+- Lower PyO3 FFI overhead (fast `None`/empty options path, 2 KB GIL-detach threshold, single-char typing fast path, interned empty `TypingDiff` text) plus LLVM PGO release wheels: transliteration `20.7 → 19.1 ms`, typing `187 → 168 ms` ([#249](https://github.com/shubhattin/lipilekhika/pull/249))
 
 ## python-lib@1.1.0
 

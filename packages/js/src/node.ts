@@ -1,3 +1,4 @@
+import { script_list_obj } from './utils/lang_list';
 import { getNormalizedScriptName } from './utils/lang_list/script_normalization';
 import {
   getNativeLoadFailure,
@@ -15,10 +16,14 @@ import { checkBooleanOption, resolveTypingContextOptions } from './utils/typing_
 
 type NativeTypingContext = InstanceType<NativeModule['NativeTypingContext']>;
 
+const RESOLVED_VOID: Promise<void> = Promise.resolve();
+let loadedNativeMod: NativeModule | null = null;
 let nativeModulePromise: Promise<NativeModule> | null = null;
 const loadNativeModule = () => {
   if (!nativeModulePromise) {
-    nativeModulePromise = Promise.resolve(loadNativeBinding());
+    const mod = loadNativeBinding();
+    loadedNativeMod = mod;
+    nativeModulePromise = Promise.resolve(mod);
   }
   return nativeModulePromise;
 };
@@ -155,24 +160,41 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
   let should_clear_on_ready = false;
   /** Why the native binding could not be loaded (eg. no binary for this platform) */
   let load_error: unknown = null;
+  const counts = new Uint32Array(2);
 
-  const ready: Promise<void> = (async () => {
-    const nativeMod = await loadNativeModule();
-    native_ctx = new nativeMod.NativeTypingContext(normalized_typing_lang, {
-      auto_context_clear_time_ms: resolved_options.auto_context_clear_time_ms,
-      use_native_numerals,
-      include_inherent_vowel
-    });
-
-    if (should_clear_on_ready) {
-      native_ctx.clear_context();
+  let ready: Promise<void>;
+  if (loadedNativeMod) {
+    try {
+      native_ctx = new loadedNativeMod.NativeTypingContext(normalized_typing_lang, {
+        auto_context_clear_time_ms: resolved_options.auto_context_clear_time_ms,
+        use_native_numerals,
+        include_inherent_vowel
+      });
+      ready = RESOLVED_VOID;
+    } catch (error: unknown) {
+      load_error = error;
+      ready = Promise.reject(error);
+      ready.catch(() => {});
     }
-  })();
-  // `ready` rejects with the load error, but a context whose `ready` is never awaited must not end
-  // the process with an unhandled rejection: the error is thrown by `takeKeyInput` instead
-  ready.catch((error: unknown) => {
-    load_error = error;
-  });
+  } else {
+    ready = (async () => {
+      const nativeMod = await loadNativeModule();
+      native_ctx = new nativeMod.NativeTypingContext(normalized_typing_lang, {
+        auto_context_clear_time_ms: resolved_options.auto_context_clear_time_ms,
+        use_native_numerals,
+        include_inherent_vowel
+      });
+
+      if (should_clear_on_ready) {
+        native_ctx.clear_context();
+      }
+    })();
+    // `ready` rejects with the load error, but a context whose `ready` is never awaited must not end
+    // the process with an unhandled rejection: the error is thrown by `takeKeyInput` instead
+    ready.catch((error: unknown) => {
+      load_error = error;
+    });
+  }
 
   const getNativeContext = () => {
     if (!native_ctx) {
@@ -192,11 +214,27 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
       }
     },
     takeKeyInput: (key: string): TypingDiff => {
-      const diff = getNativeContext().take_key_input(key);
+      const ctx = native_ctx ?? getNativeContext();
+      const len = key.length;
+      let cp: number;
+      if (len === 0) {
+        cp = 0xffffffff;
+      } else {
+        const c0 = key.charCodeAt(0);
+        if ((c0 & 0xf800) !== 0xd800) {
+          cp = c0;
+        } else if (c0 <= 0xdbff && len >= 2) {
+          const c1 = key.charCodeAt(1);
+          cp = (c1 & 0xfc00) === 0xdc00 ? ((c0 - 0xd800) << 10) + (c1 - 0xdc00) + 0x10000 : 0xfffd;
+        } else {
+          cp = 0xfffd;
+        }
+      }
+      const add = ctx.take_key_codepoint(cp, counts);
       return {
-        to_delete_chars_count: diff.to_delete_chars_count,
-        diff_add_text: diff.diff_add_text,
-        context_length: diff.context_length
+        to_delete_chars_count: counts[0],
+        diff_add_text: add ?? '',
+        context_length: counts[1]
       };
     },
     /** @throws TypeError if the value is not a boolean */
@@ -252,7 +290,7 @@ export async function transliterate_node<T extends TransliterateInput>(
     return (typeof text === 'string' ? text : [...text]) as TransliterateOutput<T>;
   }
 
-  const nativeMod = await loadNativeOrFallback();
+  const nativeMod = loadedNativeMod ?? (await loadNativeOrFallback());
   if (!nativeMod) {
     // loaded only when used: the pure JS engine and its script data are not part of what
     // `lipilekhika/node` loads (or a bundler / file tracer pulls in) otherwise
@@ -260,19 +298,30 @@ export async function transliterate_node<T extends TransliterateInput>(
     return jsTransliterate(text, normalized_from, normalized_to, trans_options);
   }
 
+  const fromId = script_list_obj[normalized_from];
+  const toId = script_list_obj[normalized_to];
+
   if (typeof text === 'string') {
-    return (await nativeMod.transliterate(
-      text,
-      normalized_from,
-      normalized_to,
-      trans_options
-    )) as TransliterateOutput<T>;
+    if (trans_options === undefined) {
+      return nativeMod.transliterateByIdPlain(text, fromId, toId) as TransliterateOutput<T>;
+    }
+    return nativeMod.transliterateById(text, fromId, toId, trans_options) as TransliterateOutput<T>;
   }
 
-  const outputs = await Promise.all(
-    text.map((piece) =>
-      nativeMod.transliterate(piece, normalized_from, normalized_to, trans_options)
-    )
-  );
-  return outputs as TransliterateOutput<T>;
+  if (text.length === 0) {
+    return [] as unknown as TransliterateOutput<T>;
+  }
+  if (text.length === 1) {
+    const out =
+      trans_options === undefined
+        ? nativeMod.transliterateByIdPlain(text[0], fromId, toId)
+        : nativeMod.transliterateById(text[0], fromId, toId, trans_options);
+    return [out] as TransliterateOutput<T>;
+  }
+  return nativeMod.transliterateManyById(
+    text,
+    fromId,
+    toId,
+    trans_options
+  ) as TransliterateOutput<T>;
 }

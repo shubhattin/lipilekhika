@@ -39,6 +39,8 @@ constructor(typingScript: String, options: TypingContextOptions? = null) : AutoC
             )
         )
     private val cleanable = NativeCleaner.register(this, handle)
+    /** Reused buffer for `[toDeleteCharsCount, contextLength]` under the `@Synchronized` lock */
+    private val counts = IntArray(2)
 
     /** The pointer, for a call (made while the lock of `this` is held) */
     private fun pointer(): Long {
@@ -56,9 +58,20 @@ constructor(typingScript: String, options: TypingContextOptions? = null) : AutoC
     /** Takes one key and returns the change it makes to the text */
     @Synchronized
     fun takeKeyInput(key: String): TypingDiff {
-        val counts = IntArray(2)
-        val added = nativeTakeKeyInput(pointer(), key, counts)
-        return TypingDiff(counts[0], added, counts[1])
+        val cp =
+            if (key.isEmpty()) {
+                -1
+            } else {
+                val c0 = key[0]
+                when {
+                    !c0.isSurrogate() -> c0.code
+                    c0.isHighSurrogate() && key.length >= 2 && key[1].isLowSurrogate() ->
+                        Character.toCodePoint(c0, key[1])
+                    else -> 0xFFFD
+                }
+            }
+        val added = nativeTakeKeyCodePoint(pointer(), cp, counts)
+        return TypingDiff(counts[0], added ?: "", counts[1])
     }
 
     @Synchronized
@@ -80,8 +93,15 @@ constructor(typingScript: String, options: TypingContextOptions? = null) : AutoC
     // Rust functions are `Java_com_shubhattin_lipilekhika_core_TypingContext_<method>`.
     private external fun nativeClearContext(handle: Long)
 
-    /** [counts] gets `[toDeleteCharsCount, contextLength]`, the added text is returned */
-    private external fun nativeTakeKeyInput(handle: Long, key: String, counts: IntArray): String
+    /**
+     * [counts] gets `[toDeleteCharsCount, contextLength]`, the added text is returned (`null` when
+     * empty). [codePoint] is `-1` for an empty key.
+     */
+    private external fun nativeTakeKeyCodePoint(
+        handle: Long,
+        codePoint: Int,
+        counts: IntArray,
+    ): String?
 
     private external fun nativeUpdateUseNativeNumerals(handle: Long, value: Boolean)
 

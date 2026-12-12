@@ -26,6 +26,8 @@ pub(crate) fn py_text<'a>(text: &'a Bound<'_, PyString>) -> PyResult<Cow<'a, str
     Ok(Cow::Owned(well_formed.extract::<String>()?))
 }
 
+const GIL_DETACH_THRESHOLD_BYTES: usize = 2048;
+
 #[pyfunction]
 #[pyo3(signature = (text, from_script, to_script, trans_options=None))]
 fn transliterate<'py>(
@@ -35,8 +37,8 @@ fn transliterate<'py>(
     to_script: &str,
     trans_options: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Bound<'py, PyString>> {
-    let options = trans_options
-        .map(|dict| -> PyResult<lipilekhika::CustomOptions> {
+    let options = match trans_options {
+        Some(dict) if !dict.is_empty() => {
             let mut options = lipilekhika::CustomOptions::default();
             for (k, v) in dict.iter() {
                 let key = k.extract::<String>()?;
@@ -47,9 +49,10 @@ fn transliterate<'py>(
                     ))
                 })?;
             }
-            Ok(options)
-        })
-        .transpose()?;
+            Some(options)
+        }
+        _ => None,
+    };
 
     let from = py_parse_script(from_script, "from_script")?;
     let to = py_parse_script(to_script, "to_script")?;
@@ -62,10 +65,16 @@ fn transliterate<'py>(
 
     let text = py_text(text)?;
     let text: &str = &text;
-    // other Python threads run meanwhile (a long text takes a while)
-    let output =
-        py.detach(|| lipilekhika::transliterate(text, from, to, options.as_ref()).into_owned());
-    Ok(PyString::new(py, &output))
+    // Release the GIL only for longer texts where concurrent Python threads benefit; short inputs
+    // complete faster than a GIL detach/reacquire round-trip.
+    if text.len() >= GIL_DETACH_THRESHOLD_BYTES {
+        let output =
+            py.detach(|| lipilekhika::transliterate(text, from, to, options.as_ref()).into_owned());
+        Ok(PyString::new(py, &output))
+    } else {
+        let output = lipilekhika::transliterate(text, from, to, options.as_ref());
+        Ok(PyString::new(py, output.as_ref()))
+    }
 }
 
 #[pyfunction]
