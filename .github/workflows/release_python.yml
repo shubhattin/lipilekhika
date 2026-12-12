@@ -33,16 +33,19 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         name: Setup Bun
 
-      - name: Generate Script Data
+      - name: Generate Script Data and Test Data
         run: |
           bun install --frozen-lockfile --filter './' --filter '@lipilekhika/script-data'
           bun run make-script-data
+          bun run gen:test-data
 
       - name: Install uv
         uses: astral-sh/setup-uv@v10.3.3 # no major (v10) tag is published
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools
 
       # Resolve & validate tag
       - name: Resolve release tag
@@ -89,6 +92,33 @@ jobs:
           uv sync
           uv run pytest
 
+      - name: Generate Python PGO profile
+        shell: bash
+        run: |
+          set -euo pipefail
+          PROF_DIR="$RUNNER_TEMP/py-pgo-prof"
+          PGO_TARGET="$RUNNER_TEMP/py-pgo-target"
+          rm -rf "$PROF_DIR" "$PGO_TARGET"
+          mkdir -p "$PROF_DIR" .pgo
+          PY_BIN="$PWD/packages/python/.venv/bin/python"
+          PY_SO="$(cd packages/python && uv run python -c 'import lipilekhika._lipilekhika as m; print(m.__file__)')"
+          cp "$PY_SO" "$RUNNER_TEMP/py-orig.so"
+          PYO3_PYTHON="$PY_BIN" CARGO_TARGET_DIR="$PGO_TARGET" RUSTFLAGS="-Cprofile-generate=$PROF_DIR" \
+            cargo build --release --manifest-path packages/python/binding/Cargo.toml
+          cp "$PGO_TARGET/release/lib_lipilekhika.so" "$PY_SO"
+          (cd packages/python && uv run pytest benchmarks/bench_lipilekhika.py --benchmark-disable -q)
+          cp "$RUNNER_TEMP/py-orig.so" "$PY_SO"
+          LLVM_PROFDATA="$(find "$(rustc --print sysroot)/lib/rustlib" -name llvm-profdata -type f | head -n 1)"
+          "$LLVM_PROFDATA" merge -o .pgo/python.profdata "$PROF_DIR"
+          ls -lh .pgo/python.profdata
+
+      - name: Upload Python PGO profile
+        uses: actions/upload-artifact@v7
+        with:
+          name: python-pgo-profile
+          path: .pgo/python.profdata
+          if-no-files-found: error
+
   # Job 2: Build Linux wheels (x86_64 and aarch64)
   build-linux:
     needs: test
@@ -113,6 +143,12 @@ jobs:
           cd packages/python
           sed -i '/^lipilekhika\/types.py/ s/^/#/' .gitignore
 
+      - name: Download Python PGO profile
+        uses: actions/download-artifact@v8
+        with:
+          name: python-pgo-profile
+          path: .pgo
+
       - name: Build wheels
         uses: PyO3/maturin-action@v1
         with:
@@ -120,6 +156,16 @@ jobs:
           args: --release --out dist --interpreter ${{ env.PYTHON_VERSIONS }}
           manylinux: auto
           working-directory: packages/python
+          before-script-linux: |
+            # Apply PGO if the manylinux container's rustc/LLVM version reads the profile cleanly;
+            # otherwise warn and fall back to standard release LTO rather than failing the release.
+            if rustc --crate-type lib -Cprofile-use=/io/.pgo/python.profdata -o /tmp/pgo-probe.rlib - <<< '' 2>/dev/null; then
+              mkdir -p /io/packages/python/.cargo
+              printf '[build]\nrustflags = ["-Cprofile-use=/io/.pgo/python.profdata"]\n' > /io/packages/python/.cargo/config.toml
+              echo "PGO enabled for manylinux build ($(rustc --version))"
+            else
+              echo "::warning::Skipping PGO in manylinux container (LLVM profdata mismatch with $(rustc --version))"
+            fi
 
       - name: Upload wheels
         uses: actions/upload-artifact@v7
@@ -146,10 +192,28 @@ jobs:
           bun install --frozen-lockfile --filter './' --filter '@lipilekhika/script-data'
           bun run make-script-data
 
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target == 'x86_64' && 'x86_64-apple-darwin' || 'aarch64-apple-darwin' }}
+
       - name: Prepare Python package
         run: |
           cd packages/python
           sed -i '' '/^lipilekhika\/types.py/ s/^/#/' .gitignore
+
+      - name: Download Python PGO profile
+        uses: actions/download-artifact@v8
+        with:
+          name: python-pgo-profile
+          path: .pgo
+
+      - name: Enable PGO RUSTFLAGS
+        shell: bash
+        run: |
+          PGO_FILE="${GITHUB_WORKSPACE//\\//}/.pgo/python.profdata"
+          test -f "$PGO_FILE"
+          echo "RUSTFLAGS=${RUSTFLAGS:+${RUSTFLAGS} }-Cprofile-use=${PGO_FILE}" >> "$GITHUB_ENV"
 
       - name: Build wheels
         uses: PyO3/maturin-action@v1
@@ -187,11 +251,29 @@ jobs:
           bun install --frozen-lockfile --filter './' --filter '@lipilekhika/script-data'
           bun run make-script-data
 
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target == 'x86_64' && 'x86_64-pc-windows-msvc' || 'aarch64-pc-windows-msvc' }}
+
       - name: Prepare Python package
         shell: bash
         run: |
           cd packages/python
           sed -i '/^lipilekhika\/types.py/ s/^/#/' .gitignore
+
+      - name: Download Python PGO profile
+        uses: actions/download-artifact@v8
+        with:
+          name: python-pgo-profile
+          path: .pgo
+
+      - name: Enable PGO RUSTFLAGS
+        shell: bash
+        run: |
+          PGO_FILE="${GITHUB_WORKSPACE//\\//}/.pgo/python.profdata"
+          test -f "$PGO_FILE"
+          echo "RUSTFLAGS=${RUSTFLAGS:+${RUSTFLAGS} }-Cprofile-use=${PGO_FILE}" >> "$GITHUB_ENV"
 
       - name: Build wheels
         uses: PyO3/maturin-action@v1
@@ -256,10 +338,28 @@ jobs:
           bun install --frozen-lockfile --filter './' --filter '@lipilekhika/script-data'
           bun run make-script-data
 
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
       - name: Prepare Python package
         run: |
           cd packages/python
           sed -i '/^lipilekhika\/types.py/ s/^/#/' .gitignore
+
+      - name: Download Python PGO profile
+        uses: actions/download-artifact@v8
+        with:
+          name: python-pgo-profile
+          path: .pgo
+
+      - name: Enable PGO RUSTFLAGS
+        shell: bash
+        run: |
+          PGO_FILE="${GITHUB_WORKSPACE//\\//}/.pgo/python.profdata"
+          test -f "$PGO_FILE"
+          echo "RUSTFLAGS=${RUSTFLAGS:+${RUSTFLAGS} }-Cprofile-use=${PGO_FILE}" >> "$GITHUB_ENV"
 
       - name: Build wheels
         uses: PyO3/maturin-action@v1

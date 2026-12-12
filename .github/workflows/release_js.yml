@@ -25,9 +25,9 @@ permissions:
 
 env:
   NODE_VERSION: '24'
-  # the commit that is released: the tag (a `workflow_dispatch` run checks out the given tag, not
-  # the branch it was started from)
-  RELEASE_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+  # Real releases build the commit of the tag; dry runs build the branch started from so a release
+  # can be tested before pushing a tag (like the Rust/Python/app workflows).
+  RELEASE_REF: ${{ github.event_name == 'workflow_dispatch' && !inputs.dry_run && inputs.tag || github.ref }}
 
 jobs:
   test:
@@ -85,6 +85,8 @@ jobs:
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools
 
       - name: Cache cargo registry + build
         uses: actions/cache@v6
@@ -141,6 +143,45 @@ jobs:
         run: |
           bun run test:runtime:dist
           bun run test:package
+
+      # Profile-Guided Optimization for native N-API binaries (skipped for WASM, where PGO adds
+      # size without improving TurboFan runtime speed). One IR-level profile is reused across all
+      # native targets in `build-native`.
+      - name: Generate N-API PGO profile
+        shell: bash
+        run: |
+          set -euo pipefail
+          PROF_DIR="$RUNNER_TEMP/napi-pgo-prof"
+          PGO_TARGET="$RUNNER_TEMP/napi-pgo-target"
+          rm -rf "$PROF_DIR" "$PGO_TARGET"
+          mkdir -p "$PROF_DIR" .pgo
+          CARGO_TARGET_DIR="$PGO_TARGET" RUSTFLAGS="-Cprofile-generate=$PROF_DIR" \
+            cargo build --release --manifest-path packages/js/binding/Cargo.toml
+          cp "$PGO_TARGET/release/libnode_binding.so" "$RUNNER_TEMP/napi-pgo-gen.node"
+          LIPILEKHIKA_NATIVE_LIBRARY_PATH="$RUNNER_TEMP/napi-pgo-gen.node" node -e "
+            import('./packages/js/scripts/bench_common.mjs').then(async ({ load_lib, load_transliteration_cases, load_typing_cases, emulate_typing }) => {
+              const { node } = await load_lib();
+              await node.preloadNode();
+              const tr = load_transliteration_cases().filter((c) => !c.todo);
+              const ty = load_typing_cases().filter((c) => !c.todo);
+              const norm = tr.filter((c) => c.from === 'Normal');
+              for (let i = 0; i < 3; i++) {
+                for (const c of tr) await node.transliterate_node(c.input, c.from, c.to, c.options ?? undefined);
+              }
+              for (const c of norm) await emulate_typing(node.createTypingContext, c.input, c.to);
+              for (const c of ty) await emulate_typing(node.createTypingContext, c.text, c.script, c.options);
+            });
+          "
+          LLVM_PROFDATA="$(find "$(rustc --print sysroot)/lib/rustlib" -name llvm-profdata -type f | head -n 1)"
+          "$LLVM_PROFDATA" merge -o .pgo/napi.profdata "$PROF_DIR"
+          ls -lh .pgo/napi.profdata
+
+      - name: Upload N-API PGO profile
+        uses: actions/upload-artifact@v7
+        with:
+          name: napi-pgo-profile
+          path: .pgo/napi.profdata
+          if-no-files-found: error
 
   build-native:
     needs: test
@@ -229,9 +270,23 @@ jobs:
         run: |
           bun install --frozen-lockfile
 
+      - name: Download N-API PGO profile
+        uses: actions/download-artifact@v8
+        with:
+          name: napi-pgo-profile
+          path: .pgo
+
       - name: Build native binding for target
         shell: bash
         run: |
+          PGO_FILE="${GITHUB_WORKSPACE//\\//}/.pgo/napi.profdata"
+          test -f "$PGO_FILE"
+          EXTRA_RUSTFLAGS="-Cprofile-use=${PGO_FILE}"
+          if [[ "${{ matrix.target }}" == *-musl ]]; then
+            # Setting RUSTFLAGS overrides `.cargo/config.toml` target rustflags, so keep -crt-static
+            EXTRA_RUSTFLAGS="-C target-feature=-crt-static ${EXTRA_RUSTFLAGS}"
+          fi
+          export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }${EXTRA_RUSTFLAGS}"
           cd packages/js/binding
           rm -rf pkg
           TARGET="${{ matrix.target }}" CROSS_COMPILE="${{ matrix.use_cross && 'true' || 'false' }}" ./gen_node_bind.sh

@@ -342,7 +342,7 @@ npm, PyPI and crates.io are published with trusted publishing (OIDC), so there a
    gh workflow run release_rust.yml -f tag=rust-lib@v1.2.3 -f dry_run=true
    ```
 
-   The Rust, Python, PC app and mobile app workflows build the branch they are started from (`main` by default), so the tag does not have to exist yet. The JS workflow builds the commit of the tag, so for a JS dry run push the tag first (`git tag js-lib@v1.2.3 && git push origin js-lib@v1.2.3`), or dry-run after step 3. Pushing the tag starts the real release, so check the run it starts.
+   All release workflows build the branch they are started from (`main` by default) during a dry run, so the tag does not have to exist yet. A real manual JS release (`dry_run: false`) builds the commit of the given tag. Pushing the tag starts the real release, so check the run it starts.
 
 3. **Create the GitHub release** with the changelog section as its notes. This creates and pushes the tag, which starts the release workflow:
 
