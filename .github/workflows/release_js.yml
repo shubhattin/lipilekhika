@@ -623,7 +623,7 @@ jobs:
   publish:
     name: Publish to npm
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     needs: [package, verify-package, bundler-check, browser-check, workerd-check]
     environment:
       name: release
@@ -687,3 +687,21 @@ jobs:
       # a dry run goes through `npm publish --dry-run`: the same checks and file list, nothing is published
       - name: Publish to npm${{ inputs.dry_run && ' (dry run)' || '' }}
         run: npm publish ./npm-package/package --tag "${{ steps.npm_dist_tag.outputs.DIST_TAG }}" ${{ inputs.dry_run && '--dry-run' || '' }}
+
+      # Best effort: refresh jsDelivr's cache of the unversioned / `@latest` URLs (README, docs) so they
+      # serve the new version now rather than when the cache expires. The release is already published,
+      # so a failed purge only warns (run `node packages/js/scripts/purge_jsdelivr.mjs` again by hand).
+      - name: Check out the jsDelivr purge script
+        if: ${{ !inputs.dry_run && steps.npm_dist_tag.outputs.DIST_TAG == 'latest' }}
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RELEASE_REF }}
+          path: repo
+          sparse-checkout: packages/js/scripts/purge_jsdelivr.mjs
+          sparse-checkout-cone-mode: false
+
+      - name: Purge jsDelivr cache
+        if: ${{ !inputs.dry_run && steps.npm_dist_tag.outputs.DIST_TAG == 'latest' }}
+        continue-on-error: true
+        timeout-minutes: 8
+        run: node repo/packages/js/scripts/purge_jsdelivr.mjs --version "${{ steps.pkg_version_publish.outputs.VERSION }}"

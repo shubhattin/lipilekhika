@@ -367,6 +367,7 @@ npm, PyPI and crates.io are published with trusted publishing (OIDC), so there a
    ```
 
    - npm: `npm view lipilekhika dist-tags` (npm can take a few minutes after the run to list the new version)
+   - jsDelivr: after publishing to `latest`, the JS workflow purges jsDelivr's cache of the unversioned and `@latest` URLs (`https://cdn.jsdelivr.net/npm/lipilekhika`, `dist/esm/index.mjs`, ...) so they serve the new version right away. This is best effort: if the "Purge jsDelivr cache" step warns, run `node packages/js/scripts/purge_jsdelivr.mjs` (or paste the URLs from `--list` into the [purge tool](https://www.jsdelivr.com/tools/purge)). Without a purge these URLs still update on their own, within about a day.
    - PyPI: `https://pypi.org/project/lipilekhika/1.2.3/`
    - crates.io: `https://crates.io/crates/lipilekhika/1.2.3`
    - PC / mobile app: the files on the GitHub release (`gh release view pc-app@v1.2.3`)
