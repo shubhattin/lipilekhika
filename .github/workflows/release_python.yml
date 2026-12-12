@@ -159,12 +159,13 @@ jobs:
           before-script-linux: |
             # Apply PGO if the manylinux container's rustc/LLVM version reads the profile cleanly;
             # otherwise warn and fall back to standard release LTO rather than failing the release.
-            if rustc --crate-type lib -Cprofile-use=/io/.pgo/python.profdata -o /tmp/pgo-probe.rlib - <<< '' 2>/dev/null; then
-              mkdir -p /io/packages/python/.cargo
-              printf '[build]\nrustflags = ["-Cprofile-use=/io/.pgo/python.profdata"]\n' > /io/packages/python/.cargo/config.toml
-              echo "PGO enabled for manylinux build ($(rustc --version))"
+            PGO_FILE="$(cd ../.. && pwd)/.pgo/python.profdata"
+            if [ -f "$PGO_FILE" ] && rustc --crate-type lib -Cprofile-use="$PGO_FILE" -o /tmp/pgo-probe.rlib /dev/null; then
+              mkdir -p .cargo
+              printf '[build]\nrustflags = ["-Cprofile-use=%s"]\n' "$PGO_FILE" > .cargo/config.toml
+              echo "PGO enabled for manylinux build ($(rustc --version)) using $PGO_FILE"
             else
-              echo "::warning::Skipping PGO in manylinux container (LLVM profdata mismatch with $(rustc --version))"
+              echo "::warning::Skipping PGO in manylinux container (PGO_FILE=$PGO_FILE, $(rustc --version))"
             fi
 
       - name: Upload wheels
