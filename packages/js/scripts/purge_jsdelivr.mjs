@@ -1,6 +1,8 @@
 // Purges jsDelivr's cache of the unversioned and `@latest` lipilekhika URLs after a release, so
 // `https://cdn.jsdelivr.net/npm/lipilekhika` (and the other files the docs link without a version)
-// serve the new version right away instead of after jsDelivr's cache expires (up to a day or so).
+// serve the new version right away instead of after jsDelivr's cache expires (up to 7 days for
+// version aliases like `latest`, per jsDelivr's README). The purge API needs no key, but jsDelivr
+// rate-limits it and says access is given on request (d@jsdelivr.com), so it may stop working.
 // Versioned URLs (`lipilekhika@1.2.0/...`) never need this: they are immutable.
 //
 // Runs in `release_js.yml` after `npm publish` to the `latest` tag, best effort: the release is
