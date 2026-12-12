@@ -6,52 +6,107 @@ use std::collections::HashMap;
 use std::mem::MaybeUninit;
 use std::str::FromStr;
 
-const STACK_STR_BUF_LEN: usize = 1024;
+const STACK_UTF16_LEN: usize = 512;
+const STACK_UTF8_LEN: usize = STACK_UTF16_LEN * 3;
 const EMPTY_KEY_SENTINEL: u32 = u32::MAX;
 
-/// Reads a JS string into a stack buffer in a single N-API call when it fits, falling back to a
-/// heap buffer for longer strings.
-///
-/// `napi_get_value_string_utf8` only writes complete UTF-8 scalar values (at most 4 bytes) plus a
-/// trailing NUL byte, so `written + 4 < STACK_STR_BUF_LEN` guarantees the entire string fit.
+/// Encodes UTF-16 `units` into `out` (`out.len() >= units.len() * 3`), replacing lone surrogates
+/// with U+FFFD. Returns the number of valid UTF-8 bytes written.
+#[inline]
+fn utf16_to_utf8_uninit(units: &[u16], out: &mut [MaybeUninit<u8>]) -> usize {
+    assert!(out.len() >= units.len() * 3);
+    let mut o = 0usize;
+    let mut i = 0usize;
+    let len = units.len();
+    let dst = out.as_mut_ptr().cast::<u8>();
+    // SAFETY: `o` advances by at most 3 bytes per UTF-16 unit (4 bytes per 2-unit surrogate pair),
+    // so `dst.add(o)` always stays within `out.len() >= len * 3`.
+    unsafe {
+        while i < len {
+            let u = *units.get_unchecked(i);
+            if u < 0x80 {
+                *dst.add(o) = u as u8;
+                o += 1;
+                i += 1;
+            } else if u < 0x800 {
+                *dst.add(o) = (0xC0 | (u >> 6)) as u8;
+                *dst.add(o + 1) = (0x80 | (u & 0x3F)) as u8;
+                o += 2;
+                i += 1;
+            } else if (u & 0xF800) != 0xD800 {
+                *dst.add(o) = (0xE0 | (u >> 12)) as u8;
+                *dst.add(o + 1) = (0x80 | ((u >> 6) & 0x3F)) as u8;
+                *dst.add(o + 2) = (0x80 | (u & 0x3F)) as u8;
+                o += 3;
+                i += 1;
+            } else if u <= 0xDBFF && i + 1 < len && (*units.get_unchecked(i + 1) & 0xFC00) == 0xDC00
+            {
+                let cp = 0x10000
+                    + ((((u as u32) - 0xD800) << 10)
+                        | ((*units.get_unchecked(i + 1) as u32) - 0xDC00));
+                *dst.add(o) = (0xF0 | (cp >> 18)) as u8;
+                *dst.add(o + 1) = (0x80 | ((cp >> 12) & 0x3F)) as u8;
+                *dst.add(o + 2) = (0x80 | ((cp >> 6) & 0x3F)) as u8;
+                *dst.add(o + 3) = (0x80 | (cp & 0x3F)) as u8;
+                o += 4;
+                i += 2;
+            } else {
+                *dst.add(o) = 0xEF;
+                *dst.add(o + 1) = 0xBF;
+                *dst.add(o + 2) = 0xBD;
+                o += 3;
+                i += 1;
+            }
+        }
+    }
+    o
+}
+
+/// Reads a JS string via `napi_get_value_string_utf16` into stack buffers and decodes UTF-16 ->
+/// UTF-8 in Rust, avoiding V8's slower scalar `napi_get_value_string_utf8` path.
 fn with_js_str<R>(env: Env, val: JsString<'_>, f: impl FnOnce(&str) -> R) -> Result<R> {
     let raw_env = env.raw();
     let raw_val = val.raw();
-    let mut stack_buf = [MaybeUninit::<u8>::uninit(); STACK_STR_BUF_LEN];
+    let mut u16_stack = [MaybeUninit::<u16>::uninit(); STACK_UTF16_LEN];
     let mut written: usize = 0;
     let status = unsafe {
-        sys::napi_get_value_string_utf8(
+        sys::napi_get_value_string_utf16(
             raw_env,
             raw_val,
-            stack_buf.as_mut_ptr().cast(),
-            STACK_STR_BUF_LEN,
+            u16_stack.as_mut_ptr().cast(),
+            STACK_UTF16_LEN,
             &mut written,
         )
     };
     if status != sys::Status::napi_ok {
         return Err(Error::from_status(Status::from(status)));
     }
-    if written + 4 < STACK_STR_BUF_LEN {
-        // Safety: `napi_get_value_string_utf8` initialized `written` valid UTF-8 bytes.
-        let bytes = unsafe { std::slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), written) };
+    if written + 2 < STACK_UTF16_LEN {
+        // SAFETY: `napi_get_value_string_utf16` initialized `written` UTF-16 code units.
+        let units =
+            unsafe { std::slice::from_raw_parts(u16_stack.as_ptr().cast::<u16>(), written) };
+        let mut u8_stack = [MaybeUninit::<u8>::uninit(); STACK_UTF8_LEN];
+        let u8_len = utf16_to_utf8_uninit(units, &mut u8_stack);
+        // SAFETY: `utf16_to_utf8_uninit` initialized `u8_len` valid UTF-8 bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(u8_stack.as_ptr().cast::<u8>(), u8_len) };
         let s = unsafe { std::str::from_utf8_unchecked(bytes) };
         return Ok(f(s));
     }
 
     let mut full_len: usize = 0;
     let status = unsafe {
-        sys::napi_get_value_string_utf8(raw_env, raw_val, std::ptr::null_mut(), 0, &mut full_len)
+        sys::napi_get_value_string_utf16(raw_env, raw_val, std::ptr::null_mut(), 0, &mut full_len)
     };
     if status != sys::Status::napi_ok {
         return Err(Error::from_status(Status::from(status)));
     }
-    let mut heap_buf = Vec::<u8>::with_capacity(full_len + 1);
+    let mut u16_heap = Vec::<u16>::with_capacity(full_len + 1);
     let mut copied: usize = 0;
     let status = unsafe {
-        sys::napi_get_value_string_utf8(
+        sys::napi_get_value_string_utf16(
             raw_env,
             raw_val,
-            heap_buf.as_mut_ptr().cast(),
+            u16_heap.as_mut_ptr(),
             full_len + 1,
             &mut copied,
         )
@@ -59,10 +114,76 @@ fn with_js_str<R>(env: Env, val: JsString<'_>, f: impl FnOnce(&str) -> R) -> Res
     if status != sys::Status::napi_ok {
         return Err(Error::from_status(Status::from(status)));
     }
-    // Safety: `napi_get_value_string_utf8` initialized `copied` valid UTF-8 bytes within capacity.
-    unsafe { heap_buf.set_len(copied) };
-    let s = unsafe { std::str::from_utf8_unchecked(&heap_buf) };
+    // SAFETY: `napi_get_value_string_utf16` initialized `copied` UTF-16 units within capacity.
+    unsafe { u16_heap.set_len(copied) };
+    let mut u8_heap = Vec::<u8>::with_capacity(copied * 3);
+    let u8_len = utf16_to_utf8_uninit(&u16_heap, u8_heap.spare_capacity_mut());
+    // SAFETY: `utf16_to_utf8_uninit` initialized `u8_len` valid UTF-8 bytes within capacity.
+    unsafe { u8_heap.set_len(u8_len) };
+    let s = unsafe { std::str::from_utf8_unchecked(&u8_heap) };
     Ok(f(s))
+}
+
+/// Creates a JS string using `napi_create_string_latin1` for ASCII and `napi_create_string_utf16`
+/// (stack-buffered) for non-ASCII, avoiding V8's slower UTF-8 decoding path.
+#[inline]
+fn create_js_string_fast<'e>(env: &'e Env, s: &str) -> Result<JsString<'e>> {
+    use napi::bindgen_prelude::FromNapiValue;
+    let raw_env = env.raw();
+    let mut raw_out = std::ptr::null_mut();
+    if s.is_ascii() {
+        let status = unsafe {
+            sys::napi_create_string_latin1(
+                raw_env,
+                s.as_ptr().cast(),
+                s.len() as isize,
+                &mut raw_out,
+            )
+        };
+        if status != sys::Status::napi_ok {
+            return Err(Error::from_status(Status::from(status)));
+        }
+        return unsafe { JsString::from_napi_value(raw_env, raw_out) };
+    }
+    let mut stack = [MaybeUninit::<u16>::uninit(); STACK_UTF16_LEN];
+    let mut len = 0usize;
+    let mut iter = s.encode_utf16();
+    for unit in iter.by_ref() {
+        if len == STACK_UTF16_LEN {
+            let mut heap = Vec::with_capacity(STACK_UTF16_LEN + s.len() / 2);
+            heap.extend_from_slice(unsafe {
+                std::slice::from_raw_parts(stack.as_ptr().cast::<u16>(), STACK_UTF16_LEN)
+            });
+            heap.push(unit);
+            heap.extend(iter);
+            let status = unsafe {
+                sys::napi_create_string_utf16(
+                    raw_env,
+                    heap.as_ptr(),
+                    heap.len() as isize,
+                    &mut raw_out,
+                )
+            };
+            if status != sys::Status::napi_ok {
+                return Err(Error::from_status(Status::from(status)));
+            }
+            return unsafe { JsString::from_napi_value(raw_env, raw_out) };
+        }
+        stack[len].write(unit);
+        len += 1;
+    }
+    let status = unsafe {
+        sys::napi_create_string_utf16(
+            raw_env,
+            stack.as_ptr().cast::<u16>(),
+            len as isize,
+            &mut raw_out,
+        )
+    };
+    if status != sys::Status::napi_ok {
+        return Err(Error::from_status(Status::from(status)));
+    }
+    unsafe { JsString::from_napi_value(raw_env, raw_out) }
 }
 
 fn script_from_id(id: u8, role: &str) -> Result<Script> {
@@ -174,7 +295,7 @@ pub fn transliterate_by_id_plain<'e>(
     let to_script = script_from_id(to_id, "to")?;
     with_js_str(*env, text, |s| {
         let out = lipilekhika::transliterate(s, from_script, to_script, None);
-        env.create_string(out.as_ref())
+        create_js_string_fast(env, out.as_ref())
     })?
 }
 
@@ -191,7 +312,7 @@ pub fn transliterate_by_id<'e>(
     let trans_options = parse_trans_options(trans_options)?;
     with_js_str(*env, text, |s| {
         let out = lipilekhika::transliterate(s, from_script, to_script, trans_options.as_ref());
-        env.create_string(out.as_ref())
+        create_js_string_fast(env, out.as_ref())
     })?
 }
 
@@ -214,7 +335,7 @@ pub fn transliterate_many_by_id<'e>(
             .ok_or_else(|| Error::from_reason("expected string element in array"))?;
         let js_out = with_js_str(*env, item, |s| {
             let out = lipilekhika::transliterate(s, from_script, to_script, trans_options.as_ref());
-            env.create_string(out.as_ref())
+            create_js_string_fast(env, out.as_ref())
         })??;
         out_arr.set(i, js_out)?;
     }
@@ -316,7 +437,7 @@ impl NativeTypingContext {
         if diff.diff_add_text.is_empty() {
             Ok(None)
         } else {
-            Ok(Some(env.create_string(&diff.diff_add_text)?))
+            Ok(Some(create_js_string_fast(env, &diff.diff_add_text)?))
         }
     }
 

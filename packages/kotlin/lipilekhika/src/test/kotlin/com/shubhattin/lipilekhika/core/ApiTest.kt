@@ -57,6 +57,27 @@ class ApiTest {
         val text = "kRSNa ॐ 123"
         assertEquals(text, transliterate(text, "Hindi", "Sanskrit"))
         assertEquals(text, transliterate(text, "Devanagari", "dev"))
+        assertEquals("k\uD800a", transliterate("k\uD800a", "Hindi", "Sanskrit"))
+        assertFailsWith<UnknownOptionException> {
+            transliterate("a", "Hindi", "Sanskrit", mapOf("not_an_option" to true))
+        }
+    }
+
+    @Test
+    fun longStringsAndEmptyOptionsMatch() {
+        assertEquals("", transliterate("", "Normal", "Devanagari"))
+        assertEquals("नमस्ते", transliterate("namaste", "Normal", "Devanagari", emptyMap()))
+        assertEquals("नमस्ते", transliterate("namaste", "NORMAL", "DEVANAGARI"))
+        assertEquals("नमस्ते", transliterate("नमस्ते", "Devanagari", "Devanagari", emptyMap()))
+
+        // > 512 UTF-16 units to exercise heap fallback in JNI read/write helpers
+        val longInput = "namaste ".repeat(120) + "\uD800" + "𑀓" + "\uDC00"
+        val longOut = transliterate(longInput, "Normal", "Devanagari")
+        assertEquals("नमस्ते ".repeat(120) + "\uFFFD𑀓\uFFFD", longOut)
+        assertEquals(
+            "namaste ".repeat(120),
+            transliterate("नमस्ते ".repeat(120), "Devanagari", "Normal").lowercase(),
+        )
     }
 
     @Test

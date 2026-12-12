@@ -8,6 +8,8 @@
  */
 package com.shubhattin.lipilekhika.core
 
+import java.util.Locale
+
 /**
  * The error of an invalid argument, one of [InvalidScriptException], [UnknownOptionException] and
  * [InvalidArgumentException].
@@ -46,8 +48,23 @@ fun transliterate(
     fromScript: String,
     toScript: String,
     options: Map<String, Boolean>? = null,
-): String =
-    if (options.isNullOrEmpty()) {
+): String {
+    val fromId = resolveScriptId(fromScript)
+    val toId = resolveScriptId(toScript)
+    if (fromId != null && toId != null) {
+        if (options.isNullOrEmpty()) {
+            if (fromId == toId) return text
+            return NativeLib.transliterateByIdPlain(text, fromId, toId)
+        }
+        return NativeLib.transliterateById(
+            text,
+            fromId,
+            toId,
+            options.keys.toTypedArray(),
+            options.values.toBooleanArray(),
+        )
+    }
+    return if (options.isNullOrEmpty()) {
         NativeLib.transliterate(text, fromScript, toScript, null, null)
     } else {
         NativeLib.transliterate(
@@ -58,6 +75,7 @@ fun transliterate(
             options.values.toBooleanArray(),
         )
     }
+}
 
 /**
  * Loads the data of a script ahead of its first use (it is loaded on first use otherwise).
@@ -123,6 +141,35 @@ private fun pairsToMap(flat: Array<String>): Map<String, String> =
     LinkedHashMap<String, String>(flat.size).apply {
         for (i in flat.indices step 2) put(flat[i], flat[i + 1])
     }
+
+private val cachedScriptIdMap: Map<String, Int> by lazy {
+    val canonicalIds = HashMap<String, Int>()
+    val flat = NativeLib.getScriptIds()
+    for (i in flat.indices step 2) {
+        canonicalIds[flat[i]] = flat[i + 1].toInt()
+    }
+    val map = HashMap<String, Int>()
+    val data = cachedScriptListData
+    for (script in data.scripts) {
+        val id = canonicalIds[script] ?: continue
+        map[script] = id
+        map[script.lowercase(Locale.ROOT)] = id
+    }
+    for ((lang, script) in data.langScriptMap) {
+        val id = canonicalIds[script] ?: continue
+        map.putIfAbsent(lang, id)
+        map.putIfAbsent(lang.lowercase(Locale.ROOT), id)
+    }
+    for ((alt, script) in data.scriptAlternatesMap) {
+        val id = canonicalIds[script] ?: continue
+        map.putIfAbsent(alt, id)
+        map.putIfAbsent(alt.lowercase(Locale.ROOT), id)
+    }
+    map
+}
+
+private fun resolveScriptId(name: String): Int? =
+    cachedScriptIdMap[name] ?: cachedScriptIdMap[name.lowercase(Locale.ROOT)]
 
 /** The lists of scripts, languages and aliases */
 fun getScriptListData(): ScriptListData = cachedScriptListData

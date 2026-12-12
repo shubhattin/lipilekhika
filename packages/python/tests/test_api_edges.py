@@ -153,6 +153,24 @@ class TestReviewEdges:
         # like the JS package, which returns the input of a same-script pair unchanged
         assert transliterate("ka\ud800", "Normal", "Normal") == "ka\ud800"
         assert transliterate("क\ud800", "Hindi", "Sanskrit") == "क\ud800"
+
+    def test_empty_options_and_gil_threshold_boundary(self):
+        assert transliterate("namaste", "Normal", "Devanagari", {}) == "नमस्ते"
+        assert transliterate("namaste", "Normal", "Devanagari", None) == "नमस्ते"
+        # Exercise both sides of the 2048-byte GIL detach threshold
+        short_in = "namaste " * 10
+        long_in = "namaste " * 400
+        assert transliterate(short_in, "Normal", "Devanagari") == "नमस्ते " * 10
+        assert transliterate(long_in, "Normal", "Devanagari") == "नमस्ते " * 400
+
+    def test_typing_diff_is_frozen_and_handles_empty_add_text(self):
+        ctx = create_typing_context("Devanagari")
+        ctx.take_key_input("k")
+        diff = ctx.take_key_input("a")
+        assert diff.to_delete_chars_count == 1
+        assert diff.diff_add_text == ""
+        with pytest.raises(AttributeError):
+            diff.diff_add_text = "x"  # ty:ignore[invalid-assignment]
         assert transliterate("ka", "Normal", "Normal") == "ka"
 
     @pytest.mark.parametrize("ms", [2**64, -(2**63) - 1])
