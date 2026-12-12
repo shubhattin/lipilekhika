@@ -11,8 +11,8 @@
 - 🔄 **Bidirectional Transliteration** - Supports all the modern Indian scripts, along with the standard romanization schemes such as IAST, ITRANS, SLP1 and Harvard-Kyoto ([script guide](https://lipilekhika.in/reference/script_guide/))
 - ⚡ **Real-time Typing** - Type in any Indian language using English keyboard with a intuitive map
 - 🎯 **Highly Customizable** - Custom Transliteration and Typing Options
-- 🚀 **Blazing Fast** - Optimized for performance in Rust, Go, and JavaScript
-- 📚 **Multiple Language Bindings** - Available as packages for JavaScript, Rust, Python, and Go
+- 🚀 **Blazing Fast** - Optimized for performance in Rust, Zig, Go, and JavaScript
+- 📚 **Multiple Language Bindings** - Available as packages for JavaScript, Rust, Python, and Go (Zig in development)
 - 🌐 **Multi-platform** - Use on multiple devices. Web, Windows, macOS, Linux, Android
 
 ## Apps
@@ -36,6 +36,12 @@ Get them all from **[lipilekhika.in/download](https://lipilekhika.in/download/)*
 - **WebAssembly** : Rust-powered [WebAssembly module](https://lipilekhika.in/getting-started/wasm)
 
 - **Go** - [`github.com/shubhattin/lipilekhika/packages/go/lipilekhika`](https://pkg.go.dev/github.com/shubhattin/lipilekhika/packages/go/lipilekhika) · [Package README](./packages/go/lipilekhika/README.md) · [Docs](https://lipilekhika.in/getting-started/go)
+
+- **Zig** ⚡ _(in development)_ - installed with `zig fetch` straight from the [GitHub releases](https://github.com/shubhattin/lipilekhika/releases) (no registry needed) · [Package README](./packages/zig/README.md)
+
+  ```sh
+  zig fetch --save=lipilekhika https://github.com/shubhattin/lipilekhika/releases/download/zig-lib%40v<version>/lipilekhika-zig-v<version>.tar.gz
+  ```
 
 ## 🚀 Quick Start
 
@@ -62,8 +68,10 @@ Benchmarks on the shared [`test_data`](./test_data) corpus. **Speed** is how man
 | Implementation          | Time (ms) |      Speed |
 | ----------------------- | --------: | ---------: |
 | **Rust**, multi-thread  |       2.8 | **14.37×** |
+| Zig, multi-thread       |       3.1 |     13.02× |
 | Go, multi-thread        |       6.3 |      6.41× |
 | **Rust**                |      11.2 |  **3.61×** |
+| Zig                     |      11.5 |      3.51× |
 | N-API ¹², Node.js       |      17.6 |      2.29× |
 | Python ¹²               |      18.4 |      2.19× |
 | Kotlin ¹, JVM/JNI       |      18.6 |      2.17× |
@@ -78,6 +86,7 @@ Benchmarks on the shared [`test_data`](./test_data) corpus. **Speed** is how man
 
 | Implementation          | Time (ms) |      Speed |
 | ----------------------- | --------: | ---------: |
+| Zig                     |      24.6 |     13.78× |
 | **Rust**                |      25.6 | **13.22×** |
 | Kotlin ¹, JVM/JNI       |     118.8 |      2.85× |
 | Go                      |     133.2 |      2.54× |
@@ -87,7 +96,7 @@ Benchmarks on the shared [`test_data`](./test_data) corpus. **Speed** is how man
 | JavaScript, Bun         |     332.1 |      1.02× |
 | **JavaScript**, Node.js |     338.9 |      1.00× |
 
-¹ via the Rust core. ² shipped release binaries built with LLVM PGO (Rust `crates.io` is shown without PGO since downstream Cargo builds compile without PGO by default; see [docs/PERFORMANCE.md](./docs/PERFORMANCE.md) for Non-PGO vs PGO numbers). Dart (FFI) also wraps the Rust core (not measured here).
+Zig: `ReleaseFast`, its [own benchmark suite](./packages/zig/bench/suite.zig) (in development, see [the Zig README](./packages/zig/README.md)). ¹ via the Rust core. ² shipped release binaries built with LLVM PGO (Rust `crates.io` is shown without PGO since downstream Cargo builds compile without PGO by default; see [docs/PERFORMANCE.md](./docs/PERFORMANCE.md) for Non-PGO vs PGO numbers). Dart (FFI) also wraps the Rust core (not measured here).
 
 Averages of the statistical suites: Rust [criterion](./packages/rust/src/benches/benchmark.rs), JS / WASM / N-API [mitata](./packages/js/scripts/bench_suite.mjs) (built package), Go [`testing.B`](./packages/go/lipilekhika/benchmark_test.go), Python [pytest-benchmark](./packages/python/benchmarks/bench_lipilekhika.py), Kotlin [JUnit](./packages/kotlin/lipilekhika/src/test/kotlin/com/shubhattin/lipilekhika/core/Benchmark.kt). See [Contributing](./CONTRIBUTING.md#benchmarks) for how to run them, and [docs/PERFORMANCE.md](./docs/PERFORMANCE.md) for full details.
 

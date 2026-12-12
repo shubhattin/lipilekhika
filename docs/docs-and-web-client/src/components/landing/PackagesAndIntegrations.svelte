@@ -2,6 +2,7 @@
   import { Icon, type IconType } from 'svelte-icons-pack';
   import { BookOpen, ExternalLink, ArrowRight } from 'lucide-svelte';
   import { BsGithub } from 'svelte-icons-pack/bs';
+  import { SiZig } from 'svelte-icons-pack/si';
   import CopyButton from '$components/CopyButton.svelte';
   import {
     RustIcon,
@@ -21,8 +22,10 @@
     icon_class: string;
     description: string;
     install: string;
+    /** a docs page, or an external page (opened in a new tab) for a package without one */
     guide: string;
     registry: { label: string; url: string };
+    badge?: string;
   };
 
   const PACKAGES: Package[] = [
@@ -65,8 +68,25 @@
         label: 'pkg.go.dev',
         url: 'https://pkg.go.dev/github.com/shubhattin/lipilekhika/packages/go/lipilekhika'
       }
+    },
+    {
+      name: 'Zig',
+      icon: SiZig,
+      icon_class: 'size-8 text-[#f7a41d]',
+      description:
+        'Zero-allocation embedded script data, explicit allocators and a small WebAssembly build. Installed with zig fetch from GitHub releases.',
+      install:
+        'zig fetch --save=lipilekhika https://github.com/shubhattin/lipilekhika/releases/download/zig-lib%40v0.1.0/lipilekhika-zig-v0.1.0.tar.gz',
+      guide: 'https://github.com/shubhattin/lipilekhika/tree/main/packages/zig#readme',
+      registry: {
+        label: 'GitHub',
+        url: 'https://github.com/shubhattin/lipilekhika/tree/main/packages/zig'
+      },
+      badge: 'In development'
     }
   ];
+
+  const is_external = (url: string) => url.startsWith('http');
 
   const INTEGRATIONS = [
     { name: 'React', icon: ReactIcon, href: '/getting-started/browser_typing_tool/#react' },
@@ -101,7 +121,8 @@
       <div>
         <h2 class="text-2xl font-bold tracking-tight sm:text-3xl">Build with Lipi Lekhika</h2>
         <p class="mx-auto mt-3 max-w-2xl text-sm text-muted-foreground sm:text-base">
-          The same engine that powers this site, as a library for JavaScript, Rust, Python and Go.
+          The same engine that powers this site, as a library for JavaScript, Rust, Python, Go and
+          Zig.
         </p>
       </div>
       <div class="flex flex-wrap justify-center gap-2.5">
@@ -128,13 +149,15 @@
       <!-- Packages -->
       <div class="grid gap-3 sm:grid-cols-2 lg:col-span-3">
         {#each PACKAGES as pkg (pkg.name)}
-          <div class={'flex min-w-0 flex-col gap-3 p-4 ' + card_class}>
+          <div class={'flex min-w-0 flex-col gap-3 p-4 sm:last:odd:col-span-2 ' + card_class}>
             <div class="flex items-center gap-3">
               <span class="inline-flex size-9 shrink-0 items-center justify-center">
                 <Icon src={pkg.icon} className={pkg.icon_class} />
               </span>
               <a
                 href={pkg.guide}
+                target={is_external(pkg.guide) ? '_blank' : undefined}
+                rel={is_external(pkg.guide) ? 'noopener noreferrer' : undefined}
                 class="group inline-flex items-center gap-1 font-medium hover:text-primary"
               >
                 {pkg.name}
@@ -142,6 +165,12 @@
                   class="size-3.5 opacity-0 transition-all group-hover:translate-x-0.5 group-hover:opacity-100"
                 />
               </a>
+              {#if pkg.badge}
+                <span
+                  class="rounded-full border border-amber-300/70 bg-amber-50 px-2 py-0.5 text-[0.65rem] font-medium text-amber-800 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-300"
+                  >{pkg.badge}</span
+                >
+              {/if}
               <a
                 href={pkg.registry.url}
                 target="_blank"
