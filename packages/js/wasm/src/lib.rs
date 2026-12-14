@@ -64,12 +64,17 @@ pub fn wasm_transliterate_buf(in_len: usize, from_id: u8, to_id: u8, options_mas
 }
 
 /// Transliterate a single string directly (used when input exceeds the scratch buffer).
+///
+/// Caller contract (`core.ts`): `from_id` and `to_id` are pre-validated script IDs; invalid IDs
+/// return an empty string to avoid pulling `JsError` formatting into the WASM binary.
 #[wasm_bindgen]
 pub fn transliterate_str(text: &str, from_id: u8, to_id: u8, options_mask: u32) -> String {
     let Some(from) = Script::from_id(from_id) else {
+        debug_assert!(false, "invalid from_id: {from_id}");
         return String::new();
     };
     let Some(to) = Script::from_id(to_id) else {
+        debug_assert!(false, "invalid to_id: {to_id}");
         return String::new();
     };
     let options = options_from_mask(options_mask);
@@ -77,6 +82,9 @@ pub fn transliterate_str(text: &str, from_id: u8, to_id: u8, options_mask: u32) 
 }
 
 /// Bulk transliterate. `offsets` is `[start0, end0, start1, end1, ...]`.
+///
+/// Caller contract (`core.ts`): `from_id`/`to_id` are valid script IDs and every `(start, end)`
+/// pair is a valid UTF-8 slice of `joined_text`.
 #[wasm_bindgen]
 pub fn transliterate_many(
     joined_text: &str,
@@ -88,9 +96,11 @@ pub fn transliterate_many(
     let count = offsets.len() / 2;
     let mut out = Vec::with_capacity(count);
     let Some(from) = Script::from_id(from_id) else {
+        debug_assert!(false, "invalid from_id: {from_id}");
         return out;
     };
     let Some(to) = Script::from_id(to_id) else {
+        debug_assert!(false, "invalid to_id: {to_id}");
         return out;
     };
     let options = options_from_mask(options_mask);
@@ -98,6 +108,7 @@ pub fn transliterate_many(
         let start = offsets[i * 2] as usize;
         let end = offsets[i * 2 + 1] as usize;
         let Some(piece) = joined_text.get(start..end) else {
+            debug_assert!(false, "invalid piece slice {start}..{end}");
             return Vec::new();
         };
         if from_id == to_id {

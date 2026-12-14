@@ -56,6 +56,14 @@ pub fn render_custom_options_rs(
         }
     });
 
+    if fields.len() > 32 {
+        return Err(format!(
+            "CustomOptions has {} entries, exceeding the 32-bit bitmask width",
+            fields.len()
+        )
+        .into());
+    }
+
     let from_bitmask_fields = fields.iter().enumerate().map(|(i, (field_ident, _))| {
         let bit = proc_macro2::Literal::u32_unsuffixed(1u32 << i);
         quote! {

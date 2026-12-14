@@ -177,4 +177,38 @@ func TestLoadLipiDataBinRejectsCorruptedInput(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("zero-length ref at end of string pool does not panic", func(t *testing.T) {
+		strsCount := binary.LittleEndian.Uint32(raw[16+secStrs*8+4 : 16+secStrs*8+8])
+		p := &blobPools{strs: "abc"}
+		if s, ok, err := p.optStr(refVal(3 << 8)); err != nil || !ok || s != "" {
+			t.Fatalf("expected empty string without panic at off==len(strs), got (%q, %v, %v)", s, ok, err)
+		}
+		if _, _, err := p.optStr(refVal(4 << 8)); err == nil {
+			t.Fatal("expected error for off > len(strs)")
+		}
+		_ = strsCount
+	})
+
+	t.Run("bad single krama index", func(t *testing.T) {
+		b := clone()
+		compactOff := binary.LittleEndian.Uint32(b[16+secCompactMaps*8 : 16+secCompactMaps*8+4])
+		scriptsOff := binary.LittleEndian.Uint32(b[16+secScripts*8 : 16+secScripts*8+4])
+		mapOff := binary.LittleEndian.Uint32(b[scriptsOff+28 : scriptsOff+32])
+		at := compactOff + mapOff*12
+		b[at+7] = 127 // SingleKrama > kramaCount (117)
+		if _, err := loadLipiDataBin(string(b)); err == nil {
+			t.Fatal("expected error for out-of-bounds SingleKrama")
+		}
+	})
+
+	t.Run("bad dead consonant sign index", func(t *testing.T) {
+		b := clone()
+		scriptsOff := binary.LittleEndian.Uint32(b[16+secScripts*8 : 16+secScripts*8+4])
+		b[scriptsOff+7] = 127 // DeadConsonantSignIndex out of range (or negative < -1 via 0xFE)
+		b[scriptsOff+7] = 0xFE
+		if _, err := loadLipiDataBin(string(b)); err == nil {
+			t.Fatal("expected error for invalid DeadConsonantSignIndex")
+		}
+	})
 }

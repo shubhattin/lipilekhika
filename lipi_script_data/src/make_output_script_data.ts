@@ -121,6 +121,11 @@ function compactFallbackKind(
   if (fallback_list_ref == null) return null;
   const item = list[fallback_list_ref];
   if (!item) throw new Error(`Invalid fallback_list_ref: ${fallback_list_ref}`);
+  if (item.type === 'svara') {
+    throw new Error(
+      `Compact schema does not support svara fallback_list_ref (${fallback_list_ref}); add linked matra encoding`
+    );
+  }
   return LIST_KIND_BY_TYPE[item.type];
 }
 
@@ -176,6 +181,11 @@ function compactWorkingScriptData(working: WorkingScriptData): {
       if (list_ref == null) return [text, back_ref];
       const item = working.list[list_ref];
       if (!item) return [text, back_ref];
+      if (item.type === 'svara') {
+        throw new Error(
+          `Compact schema does not support svara custom_script_chars entry (${JSON.stringify(text)}); add linked matra encoding`
+        );
+      }
       return [text, back_ref, LIST_KIND_BY_TYPE[item.type]];
     }
   );
@@ -1167,7 +1177,6 @@ async function copy_script_data_json() {
   const LIST: {
     target: string;
     minify: boolean;
-    single_script_data_file?: boolean;
     cmd?: string;
     cwd?: string;
     id?: string;
@@ -1184,25 +1193,14 @@ async function copy_script_data_json() {
     }
   ];
 
-  for (const { target, minify, single_script_data_file, cmd, cwd, id } of LIST) {
+  for (const { target, minify, cmd, cwd, id } of LIST) {
     if (fs.existsSync(path.resolve(target))) {
       for (const entry of fs.readdirSync(path.resolve(target))) {
         fs.rmSync(path.resolve(target, entry), { recursive: true, force: true });
       }
     }
     fs.mkdirSync(target, { recursive: true });
-    if (!single_script_data_file) {
-      fs.cpSync(OUT_FOLDER, target + '/script_data', { recursive: true });
-    } else {
-      const ALL_DATA: Record<string, OutputScriptData> = {};
-      for (const script of SCRIPT_LIST) {
-        ALL_DATA[script] = JSON.parse(
-          fs.readFileSync(path.resolve(OUT_FOLDER, `${script}.json`), 'utf-8')
-        );
-      }
-      fs.writeFileSync(target + '/script_data.json', JSON.stringify(ALL_DATA, null, 2));
-      fs.writeFileSync(target + '/typing_maps.json', JSON.stringify(load_typing_maps(), null, 2));
-    }
+    fs.cpSync(OUT_FOLDER, target + '/script_data', { recursive: true });
     fs.copyFileSync(CUSTOM_OPTIONS_OUT_FOLDER, target + '/custom_options.json');
     const script_list_data = {
       scripts: script_list_obj,
@@ -1314,11 +1312,18 @@ func generatedScriptListData() ScriptListData {
     'go/lipilekhika/internal/scriptdata/script_list_gen.go'
   );
   const rel = path.relative(PACKAGES_DIR, target);
-  let formatted = content;
+  let formatted: string;
   try {
     formatted = execSync('gofmt', { input: content, encoding: 'utf-8' });
-  } catch {
-    // gofmt not available in all environments
+  } catch (e) {
+    console.warn(
+      chalk.yellow(
+        `⚠  ${rel} was NOT updated because \`gofmt\` failed or is not installed.\n` +
+          '   Install Go, then rerun `bun run make-script-data`.'
+      ),
+      e instanceof Error ? e.message : e
+    );
+    return;
   }
   if (fs.existsSync(target) && fs.readFileSync(target, 'utf-8') === formatted) {
     console.log(`unchanged  ${rel}`);

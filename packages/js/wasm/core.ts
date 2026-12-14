@@ -14,8 +14,12 @@ import { script_list_obj } from '../src/utils/lang_list';
 import { to_well_formed } from '../src/utils/validate_input';
 
 /** Bitmask index for each custom option key, matching Rust's `CustomOptions::KEYS` order. */
+const OPTION_KEYS = Object.keys(custom_options_json);
+if (OPTION_KEYS.length > 31) {
+  throw new Error(`Too many custom options for 31-bit JS bitmask: ${OPTION_KEYS.length}`);
+}
 const OPTION_BIT_BY_KEY: Record<string, number> = Object.fromEntries(
-  Object.keys(custom_options_json).map((key, index) => [key, 1 << index])
+  OPTION_KEYS.map((key, index) => [key, 1 << index])
 );
 
 function encodeTransOptions(trans_options?: TransliterationOptions | null): number {

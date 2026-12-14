@@ -4,6 +4,7 @@ import {
   getAllOptions,
   getSchwaStatusForScript,
   preloadAllScriptData,
+  preloadScriptData,
   transliterate
 } from './index';
 import { getScriptTypingDataMap } from './typing';
@@ -87,9 +88,16 @@ describe('Typing data map', () => {
   });
 });
 
-describe('preloadAllScriptData', () => {
-  it('loads all script data and shared typing maps upfront', async () => {
-    await preloadAllScriptData();
+describe('preloadScriptData & preloadAllScriptData', () => {
+  it('preloadScriptData warms both script data and its shared typing map', async () => {
+    const dev = await preloadScriptData('Devanagari');
+    expect(dev.typing_loaded).toBe(true);
+    expect(dev.typing_text_to_krama_map.length).toBeGreaterThan(0);
+  });
+
+  it('preloadAllScriptData loads all script data and shared typing maps upfront', async () => {
+    // Concurrent callers share in-flight promises cleanly
+    await Promise.all([preloadAllScriptData(), preloadAllScriptData()]);
     for (const script of SCRIPT_LIST) {
       const data = getScriptDataSync(script);
       expect(data, script).toBeDefined();

@@ -45,6 +45,11 @@ export const preloadScriptData = async (name: ScriptLangType) => {
     throw new Error(`Invalid script name: ${String(name)}`);
   }
   const scriptData = await getScriptData(normalizedName);
+  await ensureTypingMapLoaded(scriptData);
+  const normalData = getScriptDataSync('Normal');
+  if (normalData && scriptData.typing_runtime !== null) {
+    ensureTypingLookups(scriptData, normalData);
+  }
   return scriptData;
 };
 

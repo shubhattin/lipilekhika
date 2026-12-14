@@ -126,12 +126,26 @@ type blobPools struct {
 	ovTargets     []uint8
 }
 
+func validStrSlice(strs string, off, length int) bool {
+	if off < 0 || length < 0 || off > len(strs) || length > len(strs)-off {
+		return false
+	}
+	end := off + length
+	if off < len(strs) && !utf8.RuneStart(strs[off]) {
+		return false
+	}
+	if end < len(strs) && !utf8.RuneStart(strs[end]) {
+		return false
+	}
+	return true
+}
+
 func (p *blobPools) optStr(r refVal) (string, bool, error) {
 	off, length, ok := r.get()
 	if !ok {
 		return "", false, nil
 	}
-	if off+length > len(p.strs) || !utf8.RuneStart(p.strs[off]) || (off+length < len(p.strs) && !utf8.RuneStart(p.strs[off+length])) {
+	if !validStrSlice(p.strs, off, length) {
 		return "", false, fmt.Errorf("lipi_data.bin: string ref out of bounds (%d..%d)", off, off+length)
 	}
 	return p.strs[off : off+length], true, nil
@@ -302,16 +316,15 @@ func u16At(s string, at int) uint16 {
 }
 
 func secBounds(raw string, idx int, elemSize int) (off int, count int, err error) {
-	off = int(u32At(raw, 16+idx*8))
-	count = int(u32At(raw, 20+idx*8))
-	byteLen := count * elemSize
-	if off < 0 || count < 0 || byteLen < 0 || off+byteLen > len(raw) {
-		return 0, 0, fmt.Errorf("lipi_data.bin: section %d out of bounds", idx)
-	}
-	if off%8 != 0 {
+	offU := uint64(u32At(raw, 16+idx*8))
+	countU := uint64(u32At(raw, 20+idx*8))
+	if offU%8 != 0 {
 		return 0, 0, fmt.Errorf("lipi_data.bin: section %d not 8-byte aligned", idx)
 	}
-	return off, count, nil
+	if offU > uint64(len(raw)) || countU > (uint64(len(raw))-offU)/uint64(elemSize) {
+		return 0, 0, fmt.Errorf("lipi_data.bin: section %d out of bounds", idx)
+	}
+	return int(offU), int(countU), nil
 }
 
 func tableRange(off, length uint32, limit int) (int, int, error) {
@@ -471,7 +484,7 @@ func loadLipiDataBin(raw string) (*loadedLipiData, error) {
 		if kind > uint32(ListKindSvara) {
 			return nil, fmt.Errorf("lipi_data.bin: invalid krama kind %d", kind)
 		}
-		if tOff+tLen > len(strs) || tOff+8 > len(strs) || !utf8.RuneStart(strs[tOff]) || (tOff+tLen < len(strs) && !utf8.RuneStart(strs[tOff+tLen])) {
+		if !validStrSlice(strs, tOff, tLen) || tOff > len(strs)-8 {
 			return nil, fmt.Errorf("lipi_data.bin: krama text out of bounds")
 		}
 		matraIdx := int16((packed>>22)&0x7F) - 1
@@ -545,7 +558,7 @@ func loadLipiDataBin(raw string) (*loadedLipiData, error) {
 	for i := range cmN {
 		off := int(mapTextOff[i])
 		l := int(mapTextLen[i])
-		if off+l > len(strs) || !utf8.RuneStart(strs[off]) || (off+l < len(strs) && !utf8.RuneStart(strs[off+l])) {
+		if !validStrSlice(strs, off, l) {
 			return nil, fmt.Errorf("lipi_data.bin: map key out of bounds")
 		}
 		mk := mapKrama[i]
@@ -764,6 +777,38 @@ func loadLipiDataBin(raw string) (*loadedLipiData, error) {
 		if err := checkTransitions(compactMaps[ts:te], typingOv); err != nil {
 			return nil, err
 		}
+		if deadSign < -1 || deadSign >= me-ms {
+			return nil, fmt.Errorf("lipi_data.bin: dead consonant sign index %d out of bounds", deadSign)
+		}
+		kramaCount := ke - ks
+		customCount := ce - cs
+		for _, km := range kramaMeta[ks:ke] {
+			if km.MatraKramaIdx < -1 || int(km.MatraKramaIdx) >= kramaCount {
+				return nil, fmt.Errorf("lipi_data.bin: matra krama index %d out of bounds", km.MatraKramaIdx)
+			}
+		}
+		for _, e := range compactMaps[ms:me] {
+			if e.SingleKrama < -1 || int(e.SingleKrama) >= kramaCount {
+				return nil, fmt.Errorf("lipi_data.bin: map single krama %d out of bounds", e.SingleKrama)
+			}
+			if e.FallbackKramaIdx < -1 || int(e.FallbackKramaIdx) >= kramaCount {
+				return nil, fmt.Errorf("lipi_data.bin: map fallback krama %d out of bounds", e.FallbackKramaIdx)
+			}
+			if e.CustomBackRef < -1 || int(e.CustomBackRef) >= customCount {
+				return nil, fmt.Errorf("lipi_data.bin: map custom back ref %d out of bounds", e.CustomBackRef)
+			}
+		}
+		for _, e := range compactMaps[ts:te] {
+			if e.SingleKrama < -1 || int(e.SingleKrama) >= kramaCount {
+				return nil, fmt.Errorf("lipi_data.bin: typing single krama %d out of bounds", e.SingleKrama)
+			}
+			if e.FallbackKramaIdx < -1 || int(e.FallbackKramaIdx) >= normalKramas {
+				return nil, fmt.Errorf("lipi_data.bin: typing fallback krama %d out of bounds", e.FallbackKramaIdx)
+			}
+			if e.CustomBackRef < -1 || int(e.CustomBackRef) >= customCount {
+				return nil, fmt.Errorf("lipi_data.bin: typing custom back ref %d out of bounds", e.CustomBackRef)
+			}
+		}
 
 		kramaHash, err := checkHash(u32At(raw, at+68), u32At(raw, at+72), ke-ks)
 		if err != nil {
@@ -839,6 +884,16 @@ func loadLipiDataBin(raw string) (*loadedLipiData, error) {
 			Halant:                   halant,
 			Nuqta:                    nuqta,
 			SchwaCharacter:           schwaChar,
+		}
+	}
+
+	expectedList := generatedScriptListData()
+	if len(scripts) != len(expectedList.Scripts) {
+		return nil, fmt.Errorf("lipi_data.bin: script count %d does not match script list (%d)", len(scripts), len(expectedList.Scripts))
+	}
+	for _, expectedName := range expectedList.Scripts {
+		if _, ok := scripts[expectedName]; !ok {
+			return nil, fmt.Errorf("lipi_data.bin: missing script %q", expectedName)
 		}
 	}
 

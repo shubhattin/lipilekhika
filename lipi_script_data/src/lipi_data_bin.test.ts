@@ -451,4 +451,25 @@ describe('lipi_data.bin', () => {
       expect(u32(s + 100 + 4) === NO_BLOCK_U32 || u32(s + 100 + 4) > 0).toBe(true);
     });
   });
+
+  it('every next character forms an existing key in maps and typing maps', () => {
+    for (const data of scripts) {
+      const keys = new Set(data.text_to_krama_map.map((e) => e[0]));
+      for (const [text, , next] of data.text_to_krama_map) {
+        if (!next) continue;
+        for (const ch of next) {
+          expect(keys.has(text + ch), `${data.script_name}: missing ${text + ch}`).toBe(true);
+        }
+      }
+    }
+    for (const [refName, entries] of Object.entries(typingMaps)) {
+      const keys = new Set(entries.map((e) => e[0]));
+      for (const [text, , next] of entries) {
+        if (!next) continue;
+        for (const ch of next) {
+          expect(keys.has(text + ch), `typing_map ${refName}: missing ${text + ch}`).toBe(true);
+        }
+      }
+    }
+  });
 });

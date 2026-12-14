@@ -425,6 +425,10 @@ impl ResultStringBuilder {
         let new_len = new_piece.len();
         let diff = new_len as isize - old_len as isize;
 
+        debug_assert!(
+            self.buf.is_char_boundary(range.start) && self.buf.is_char_boundary(range.end),
+            "piece_range must fall on UTF-8 char boundaries"
+        );
         // SAFETY: `range` comes from `piece_range` (valid UTF-8 char boundaries in `self.buf`)
         // and `new_piece.as_bytes()` is valid UTF-8.
         unsafe {
