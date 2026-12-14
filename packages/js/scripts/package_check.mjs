@@ -65,6 +65,7 @@ const ENTRIES = {
     checkEq('transliterate_wasm (brahmi)', await m.transliterate_wasm('गङ्गा', 'Devanagari', 'Brahmi'), '𑀕𑀗𑁆𑀕𑀸');
     checkEq('transliterate_wasm (surrogate)', await m.transliterate_wasm('ka\\ud800kha', 'Normal', 'Devanagari'), 'क\\ufffdख');
     checkEq('transliterate_wasm (options)', await m.transliterate_wasm('गङ्गा', 'Devanagari', 'Gujarati', { 'brahmic_to_brahmic:replace_pancham_varga_varna_with_anusvAra': true }), 'ગંગા');
+    await m.preloadAllScriptData();
     if (!m.SCRIPT_LIST.includes('Devanagari')) throw new Error('SCRIPT_LIST');`,
   'lipilekhika/node': `
     checkEq('isNativeAvailable', await m.isNativeAvailable(), true);

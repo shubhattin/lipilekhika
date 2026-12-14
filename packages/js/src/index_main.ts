@@ -4,7 +4,12 @@ import {
   type CustomOptionType,
   type CustomOptionList
 } from './transliteration/transliterate';
-import { getScriptData } from './utils/get_script_data';
+import {
+  ensureTypingLookups,
+  ensureTypingMapLoaded,
+  getScriptData,
+  getScriptDataSync
+} from './utils/get_script_data';
 import { getNormalizedScriptName } from './utils/lang_list/script_normalization';
 import custom_options_json from './custom_options.json';
 import { validate_trans_options } from './utils/validate_trans_options';
@@ -41,6 +46,24 @@ export const preloadScriptData = async (name: ScriptLangType) => {
   }
   const scriptData = await getScriptData(normalizedName);
   return scriptData;
+};
+
+/**
+ * Preloads the script data and shared typing maps for all supported scripts.
+ * Useful in browsers or servers to eliminate lazy-loading latency upfront.
+ * @public
+ */
+export const preloadAllScriptData = async (): Promise<void> => {
+  const scripts = await Promise.all(SCRIPT_LIST.map((name) => getScriptData(name)));
+  await Promise.all(scripts.map((data) => ensureTypingMapLoaded(data)));
+  const normalData = getScriptDataSync('Normal');
+  if (normalData) {
+    for (const data of scripts) {
+      if (data.typing_runtime !== null) {
+        ensureTypingLookups(data, normalData);
+      }
+    }
+  }
 };
 
 /**

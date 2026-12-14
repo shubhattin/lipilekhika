@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { getAllOptions, getSchwaStatusForScript, transliterate } from './index';
+import {
+  SCRIPT_LIST,
+  getAllOptions,
+  getSchwaStatusForScript,
+  preloadAllScriptData,
+  transliterate
+} from './index';
 import { getScriptTypingDataMap } from './typing';
+import { getScriptDataSync } from './utils/get_script_data';
 
 describe('Custom options are validated like in the Rust based bindings', () => {
   it('rejects an unknown option key', async () => {
@@ -77,5 +84,21 @@ describe('Typing data map', () => {
         expect(item[0], JSON.stringify(item)).not.toBe('');
       expect(keysOf(script_specific_krama_map, 'q')).toEqual(['qq']);
     }
+  });
+});
+
+describe('preloadAllScriptData', () => {
+  it('loads all script data and shared typing maps upfront', async () => {
+    await preloadAllScriptData();
+    for (const script of SCRIPT_LIST) {
+      const data = getScriptDataSync(script);
+      expect(data, script).toBeDefined();
+      expect(data!.typing_loaded, script).toBe(true);
+      if (data!.typing_runtime !== null) {
+        expect(data!.typing_combined_char_table, script).not.toBeNull();
+      }
+    }
+    // Idempotent on repeat calls
+    await preloadAllScriptData();
   });
 });
