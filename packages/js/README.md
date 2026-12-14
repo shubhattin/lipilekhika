@@ -101,6 +101,10 @@ console.log(result); // ગંગા (instead of ગઙ્ગા)
 <details>
 <summary><strong><code>preloadAllScriptData()</code></strong> — Preload all script data and typing maps upfront</summary>
 
+<!-- TODO before release: remove this note -->
+
+_Available from the next release (after 1.1.0)._
+
 **Returns:** `Promise<void>`
 
 **Note:** Loads all supported scripts and shared typing maps in parallel, eliminating lazy-loading latency for subsequent transliteration and typing calls.
