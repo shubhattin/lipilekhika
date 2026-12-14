@@ -25,6 +25,11 @@ func main() {
 		panic(err)
 	}
 
+	typingMaps, err := readTypingMaps(filepath.Join(sourceDir, "typing_maps.json"))
+	if err != nil {
+		panic(err)
+	}
+
 	scriptList, err := readScriptList(filepath.Join(sourceDir, "script_list.json"))
 	if err != nil {
 		panic(err)
@@ -39,7 +44,7 @@ func main() {
 		panic(fmt.Errorf("create output dir %s: %w", outDir, err))
 	}
 
-	if err := writeGob(filepath.Join(outDir, "script_data.gob"), scriptdata.NewScriptDataBlob(scriptData)); err != nil {
+	if err := writeGob(filepath.Join(outDir, "script_data.gob"), scriptdata.NewScriptDataBlob(scriptData, typingMaps)); err != nil {
 		panic(err)
 	}
 	if err := writeGob(filepath.Join(outDir, "script_list.gob"), scriptdata.NewScriptListBlob(scriptList)); err != nil {
@@ -76,6 +81,18 @@ func readScriptData(path string) (map[string]scriptdata.ScriptData, error) {
 		return nil, fmt.Errorf("read %s: %w", path, err)
 	}
 	out := map[string]scriptdata.ScriptData{}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("parse %s: %w", path, err)
+	}
+	return out, nil
+}
+
+func readTypingMaps(path string) (map[string][]scriptdata.TextMapEntry, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", path, err)
+	}
+	out := map[string][]scriptdata.TextMapEntry{}
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, fmt.Errorf("parse %s: %w", path, err)
 	}

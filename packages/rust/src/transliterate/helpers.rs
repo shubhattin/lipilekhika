@@ -78,18 +78,6 @@ impl ScriptData {
                 .is_some_and(|m| m.is_halant())
         }
     }
-
-    #[inline(always)]
-    pub fn list_meta_of(&self, list_ref: i16) -> ListMeta {
-        if list_ref < 0 {
-            ListMeta::EMPTY
-        } else {
-            self.list_meta
-                .get(list_ref as usize)
-                .copied()
-                .unwrap_or(ListMeta::EMPTY)
-        }
-    }
 }
 
 #[cold]

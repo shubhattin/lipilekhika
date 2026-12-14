@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-func TestJSONDecodePreservesKramaListRef(t *testing.T) {
+func TestJSONDecodePreservesKramaKind(t *testing.T) {
 	path := filepath.Join("..", "..", "data", "script_data.json")
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -26,12 +26,12 @@ func TestJSONDecodePreservesKramaListRef(t *testing.T) {
 	if len(dev.KramaTextArr) <= 1 {
 		t.Fatalf("unexpected krama_text_arr size: %d", len(dev.KramaTextArr))
 	}
-	if dev.KramaTextArr[1].ListArrRef == nil {
-		t.Fatalf("krama_text_arr[1].list_ref is nil, expected non-nil")
+	if dev.KramaTextArr[1].Kind != ListKindSvara {
+		t.Fatalf("krama_text_arr[1].Kind = %d, expected ListKindSvara", dev.KramaTextArr[1].Kind)
 	}
 }
 
-func TestGobBlobPreservesKramaListRef(t *testing.T) {
+func TestGobBlobPreservesKramaKind(t *testing.T) {
 	path := filepath.Join("..", "..", "data", "gob", "script_data.gob")
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -49,8 +49,8 @@ func TestGobBlobPreservesKramaListRef(t *testing.T) {
 	if len(dev.KramaTextArr) <= 1 {
 		t.Fatalf("unexpected krama_text_arr size: %d", len(dev.KramaTextArr))
 	}
-	if dev.KramaTextArr[1].ListArrRef == nil {
-		t.Fatalf("gob krama_text_arr[1].list_ref is nil, expected non-nil")
+	if dev.KramaTextArr[1].Kind != ListKindSvara {
+		t.Fatalf("gob krama_text_arr[1].Kind = %d, expected ListKindSvara", dev.KramaTextArr[1].Kind)
 	}
 }
 
@@ -72,15 +72,15 @@ func TestGobBlobPreservesTypingEntryOrderForCustomBackRefs(t *testing.T) {
 	if len(tamil.CustomScriptCharsArr) <= 3 {
 		t.Fatalf("unexpected tamil custom chars length: %d", len(tamil.CustomScriptCharsArr))
 	}
-	ref := tamil.CustomScriptCharsArr[3].SecondRef
+	ref := tamil.CustomScriptCharsArr[3].BackRef
 	if ref == nil {
-		t.Fatalf("tamil custom char second_ref is nil")
+		t.Fatalf("tamil custom char back_ref is nil")
 	}
 	idx := int(*ref)
 	if idx < 0 || idx >= len(tamil.TypingTextMapEntries) {
-		t.Fatalf("tamil second_ref out of range: %d", idx)
+		t.Fatalf("tamil back_ref out of range: %d", idx)
 	}
 	if got := tamil.TypingTextMapEntries[idx].Text; got != ".10" {
-		t.Fatalf("typing entry mismatch at second_ref index %d: got %q want %q", idx, got, ".10")
+		t.Fatalf("typing entry mismatch at back_ref index %d: got %q want %q", idx, got, ".10")
 	}
 }

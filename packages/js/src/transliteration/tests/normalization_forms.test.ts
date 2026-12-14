@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { transliterate } from '../../index';
-import { getScriptData } from '../../utils/get_script_data';
+import { LIST_KIND_VYANJANA, getScriptData } from '../../utils/get_script_data';
 import { SCRIPT_LIST } from '../../utils/lang_list';
 
 /**
@@ -26,17 +26,17 @@ describe('Canonically equivalent (NFD / NFC) forms are read the same', () => {
     it(`${script} -> ${target}`, async () => {
       const data = await getScriptData(script);
       const texts = new Set<string>();
-      for (const [text, value] of data.text_to_krama_map)
-        if (value.krama && value.krama.length > 0 && !value.krama.includes(-1)) texts.add(text);
-      for (const [text] of data.krama_text_arr) if (text) texts.add(text);
+      const trie = data.compact_map;
+      for (let i = 0; i < trie.texts.length; i++) {
+        const krama = trie.kramas[i];
+        if (krama && krama.length > 0 && !krama.includes(-1)) texts.add(trie.texts[i]);
+      }
+      for (const text of data.krama_texts) if (text) texts.add(text);
       for (const text of EXCEPTIONS[script] ?? []) texts.delete(text);
       // a vowel sign is checked after a consonant
-      const consonant =
-        data.script_type === 'brahmic'
-          ? (data.krama_text_arr.find(
-              ([, list_ref]) => list_ref !== null && data.list[list_ref]?.type === 'vyanjana'
-            )?.[0] ?? '')
-          : '';
+      const consonant_idx =
+        data.script_type === 'brahmic' ? data.krama_kinds.indexOf(LIST_KIND_VYANJANA) : -1;
+      const consonant = consonant_idx !== -1 ? data.krama_texts[consonant_idx] : '';
       const mismatches: string[] = [];
       for (const text of texts) {
         for (const form of ['NFD', 'NFC'] as const) {

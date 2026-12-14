@@ -4,7 +4,8 @@
  * superscript (க்² is ख्, கி⁴ is घि). So going from it the superscript is read with the consonant
  * before these, and going to it these are written before the superscript already in the result.
  */
-import type { TransliterateCtx, TextToKramaItem } from './context';
+import { LIST_KIND_MATRA, LIST_KIND_VYANJANA } from '../utils/get_script_data';
+import type { TransliterateCtx } from './context';
 import {
   cpWidth,
   emitPiecesWithReorder,
@@ -13,8 +14,8 @@ import {
   isTaExtSuperscriptTailCp,
   isVedicSvaraTail,
   isVedicSvaraTailCp,
+  kramaKindOf,
   kramaTextOrEmpty,
-  listItemOfKrama,
   textToKramaMapIndex
 } from './helpers';
 
@@ -37,7 +38,7 @@ import {
 export function ta_ext_match_with_superscript(
   ctx: TransliterateCtx,
   halant: string,
-  next: string[],
+  next: string,
   char_to_search: string,
   end_index: number
 ): number {
@@ -127,16 +128,15 @@ export function ta_ext_split_before_halant_matra(
   }
   while (isVedicSvaraTailCp(cursor.cpAt(tail_end))) tail_end += 1;
   const tail_sup_cp = cursor.cpAt(tail_end);
-  const tail_krama = isTaExtSuperscriptTailCp(tail_sup_cp)
-    ? from_script_data.text_to_krama_map[
-        textToKramaMapIndex(from_script_data, tail + String.fromCharCode(tail_sup_cp))
-      ]?.[1].krama
-    : null;
+  const tail_idx = isTaExtSuperscriptTailCp(tail_sup_cp)
+    ? textToKramaMapIndex(from_script_data, tail + String.fromCharCode(tail_sup_cp))
+    : -1;
+  const tail_krama = tail_idx !== -1 ? from_script_data.compact_map.kramas[tail_idx] : null;
   const head_index = textToKramaMapIndex(from_script_data, char_to_search.slice(0, -halant_back));
   if (
     head_index !== -1 &&
     tail_krama?.length === 1 &&
-    listItemOfKrama(from_script_data, tail_krama[0])?.type === 'mAtrA'
+    kramaKindOf(from_script_data, tail_krama[0]) === LIST_KIND_MATRA
   )
     return head_index;
   return -1;
@@ -150,14 +150,14 @@ export function ta_ext_split_before_halant_matra(
 export function ta_ext_unconsumed_superscript_units(
   ctx: TransliterateCtx,
   matched_text: string,
-  map: TextToKramaItem[1]
+  krama: readonly number[] | null
 ): number {
   // condtional subtarct 1 when a superscript number is present in the current match
   // (only relevant while skipping a Tamil-Extended superscript)
   return ctx.matched_superscript_detached ||
     (ctx.ta_ext_skip_index !== -1 &&
       matched_text.length > 1 &&
-      listItemOfKrama(ctx.from_script_data, map.krama?.[0] ?? -1)?.type === 'vyanjana' &&
+      kramaKindOf(ctx.from_script_data, krama?.[0] ?? -1) === LIST_KIND_VYANJANA &&
       isTaExtSuperscriptTail(matched_text.at(-1) ?? undefined))
     ? 1
     : 0;
@@ -179,7 +179,7 @@ export function emit_krama_after_ta_ext_superscript(
   );
   if (
     to_script_data.script_type === 'brahmic' &&
-    (listItemOfKrama(to_script_data, krama.at(-1) ?? -1)?.type === 'mAtrA' ||
+    (kramaKindOf(to_script_data, krama.at(-1) ?? -1) === LIST_KIND_MATRA ||
       result_pieces_to_add.join('') === to_script_data.halant)
   ) {
     emitPiecesWithReorder(result, result_pieces_to_add, to_script_data.halant!, true);
@@ -201,7 +201,7 @@ export function emit_piece_after_ta_ext_superscript(ctx: TransliterateCtx, krama
   // In tamil Extended check if the current one is a halant or a svara(mAtrA)
   if (
     to_script_data.script_type === 'brahmic' &&
-    (listItemOfKrama(to_script_data, krama_index)?.type === 'mAtrA' ||
+    (kramaKindOf(to_script_data, krama_index) === LIST_KIND_MATRA ||
       to_add_text === to_script_data.halant)
   ) {
     emitPiecesWithReorder(result, [to_add_text], to_script_data.halant!, true);

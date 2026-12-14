@@ -29,7 +29,7 @@ import {
   type Section
 } from './lipi_data_bin';
 import { SCRIPT_LIST } from './lang_list';
-import type { OutputScriptData } from './output_script_data_schema';
+import type { KramaTextEntry, OutputScriptData, TypingMapData } from './output_script_data_schema';
 import type { CustomOptions } from './_custom_options_type';
 
 const OUTPUT_DIR = path.resolve(import.meta.dir, '../output');
@@ -37,10 +37,20 @@ const RUST_COPY = path.resolve(import.meta.dir, '../../packages/rust/src/generat
 const scripts: OutputScriptData[] = SCRIPT_LIST.map((name) =>
   JSON.parse(fs.readFileSync(path.join(OUTPUT_DIR, 'script_data', `${name}.json`), 'utf-8'))
 );
+const typingMaps: Record<string, TypingMapData> = Object.fromEntries(
+  fs
+    .readdirSync(path.join(OUTPUT_DIR, 'typing_maps'))
+    .filter((f) => f.endsWith('.json'))
+    .sort()
+    .map((f) => [
+      f.slice(0, -'.json'.length),
+      JSON.parse(fs.readFileSync(path.join(OUTPUT_DIR, 'typing_maps', f), 'utf-8'))
+    ])
+);
 const customOptions: CustomOptions = JSON.parse(
   fs.readFileSync(path.join(OUTPUT_DIR, 'custom_options.json'), 'utf-8')
 );
-const bin = encodeLipiData(scripts, customOptions);
+const bin = encodeLipiData(scripts, typingMaps, customOptions);
 const view = new DataView(bin.buffer, bin.byteOffset, bin.byteLength);
 const decoder = new TextDecoder('utf-8', { fatal: true });
 const encoder = new TextEncoder();
@@ -160,10 +170,15 @@ const firstIndex = (texts: readonly string[]) => {
   return m;
 };
 
+const kramaText = (e: KramaTextEntry) => (typeof e === 'string' ? e : e[0]);
+const kramaKind = (e: KramaTextEntry) => (typeof e === 'string' ? 0 : e[1]);
+const kramaMatra = (e: KramaTextEntry) => (typeof e === 'string' ? -1 : (e[2] ?? -1));
+const expandKrama = (v: number | number[] | null | undefined) =>
+  v == null ? null : typeof v === 'number' ? [v] : v;
+
 const normal = scripts.find((s) => s.script_name === 'Normal')!;
-const normalKramaIndex = firstIndex(normal.krama_text_arr.map(([t]) => t));
+const normalKramaIndex = firstIndex(normal.krama_text_arr.map(kramaText));
 const ALWAYS_SKIP = [' ', '\n', '\r', '\t', ',', '!', '@', '?', '%'];
-const LIST_KIND = { anya: 1, vyanjana: 2, mAtrA: 3, svara: 4 } as Record<string, number>;
 
 describe('lipi_data.bin', () => {
   it('has the header and the sections in order', () => {
@@ -186,7 +201,7 @@ describe('lipi_data.bin', () => {
   });
 
   it('is the same for the same data', () => {
-    expect(encodeLipiData(scripts, customOptions)).toEqual(bin);
+    expect(encodeLipiData(scripts, typingMaps, customOptions)).toEqual(bin);
   });
 
   it('is the file committed for Rust', () => {
@@ -217,32 +232,24 @@ describe('lipi_data.bin', () => {
         data.script_name === 'Tamil' ? 'ம்' : null
       );
 
-      // list and krama metadata
-      const lists = table(s + 68);
-      expect(lists.len).toBe(data.list.length);
-      const matraOf = (item: OutputScriptData['list'][number]) =>
-        'mAtrA_krama_ref' in item ? (item.mAtrA_krama_ref[0] ?? -1) : -1;
-      data.list.forEach((item, k) => {
-        const r = rec('list_meta', lists.off + k);
-        expect(u8At(r)).toBe(LIST_KIND[item.type]);
-        expect(i8At(r + 1)).toBe(matraOf(item));
-      });
+      // krama metadata
       const kramas = table(s + 20);
       expect(kramas.len).toBe(data.krama_text_arr.length);
-      data.krama_text_arr.forEach(([t, listRef], k) => {
+      data.krama_text_arr.forEach((entry, k) => {
+        const t = kramaText(entry);
         const r = rec('krama_meta', kramas.off + k);
         const packed = u32(r);
         expect(text(packed & 0x3fff, (packed >>> 14) & 0x1f)).toBe(t);
-        const item = listRef == null ? undefined : data.list[listRef];
-        expect((packed >>> 19) & 0x7).toBe(item ? LIST_KIND[item.type] : 0);
-        expect(((packed >>> 22) & 0x7f) - 1).toBe(item ? matraOf(item) : -1);
+        expect((packed >>> 19) & 0x7).toBe(kramaKind(entry));
+        expect(((packed >>> 22) & 0x7f) - 1).toBe(kramaMatra(entry));
         expect((packed & (KRAMA_FLAG_HALANT | KRAMA_FLAG_NUQTA)) >>> 0).toBe(
           ((t === halant ? KRAMA_FLAG_HALANT : 0) | (t === nuqta ? KRAMA_FLAG_NUQTA : 0)) >>> 0
         );
       });
 
       // the maps: columns, compact entries and their trie transitions
-      const kramaTexts = data.krama_text_arr.map(([t]) => t);
+      const kramaTexts = data.krama_text_arr.map(kramaText);
+      const typingEntries = data.typing_map_ref ? typingMaps[data.typing_map_ref] : [];
       const makeOverflowTarget = (ovAt: number) => {
         const ov = table(ovAt);
         return (idx: number, cp: number) => {
@@ -267,13 +274,18 @@ describe('lipi_data.bin', () => {
       };
       for (const [at, ovAt, entries, kramaIndex] of [
         [s + 28, s + 44, data.text_to_krama_map, firstIndex(kramaTexts)],
-        [s + 36, s + 52, data.typing_text_to_krama_map, normalKramaIndex]
+        [s + 36, s + 52, typingEntries, normalKramaIndex]
       ] as const) {
         const overflowTarget = makeOverflowTarget(ovAt);
         const maps = table(at);
         expect(maps.len).toBe(entries.length);
         const mapIndex = firstIndex(entries.map(([t]) => t));
-        entries.forEach(([t, map], k) => {
+        entries.forEach((entry, k) => {
+          const t = entry[0];
+          const k0 = expandKrama(entry[1]);
+          const nextStr = entry[2] ?? null;
+          const expectedFbKind = entry[3] ?? 0;
+          const customBackRef = entry.length > 4 ? (entry[4] ?? null) : null;
           const i = maps.off + k;
           expect(text(u16At(col('map_text_off', i)), u8At(col('map_text_len', i)))).toBe(t);
           const mk = u16At(col('map_krama', i));
@@ -283,27 +295,22 @@ describe('lipi_data.bin', () => {
               : mk < 0x8000
                 ? [mk - 1]
                 : i16List(ref(rec('refs', mk & 0x7fff)));
-          expect(krama).toEqual(map.krama ?? null);
+          expect(krama).toEqual(k0);
 
           const c = rec('compact_maps', i);
-          const k0 = map.krama;
           expect(i8At(c + 7)).toBe(k0?.length === 1 && k0[0] >= 0 ? k0[0] : -1);
-          const expectedFbKind =
-            map.fallback_list_ref == null ? 0 : LIST_KIND[data.list[map.fallback_list_ref].type];
           expect(u8At(c + 10)).toBe(expectedFbKind);
-          expect(i8At(c + 9)).toBe(
-            neg('custom_back_ref' in map ? (map.custom_back_ref as number | null) : null)
-          );
+          expect(i8At(c + 9)).toBe(neg(customBackRef));
           const kind = k0 == null ? 0 : k0.some((x) => x !== -1) ? 1 : k0.includes(-1) ? 2 : 0;
           const flags = u8At(c + 11);
           expect(flags & 3).toBe(kind);
           expect(i8At(c + 8)).toBe(kind === 0 ? (kramaIndex.get(t) ?? -1) : -1);
           expect(flags >> 4).toBe(cps(t).length);
-          expect((flags & COMPACT_FLAG_HAS_NEXT) !== 0).toBe((map.next?.length ?? 0) > 0);
+          expect((flags & COMPACT_FLAG_HAS_NEXT) !== 0).toBe((nextStr?.length ?? 0) > 0);
 
           const expectedBmp: [number, number][] = [];
           const expectedOv: [number, number][] = [];
-          for (const n of map.next ?? []) {
+          for (const n of nextStr ?? '') {
             const cp = singleCp(n);
             const target = mapIndex.get(t + n);
             if (cp !== null && target !== undefined) {
@@ -330,27 +337,27 @@ describe('lipi_data.bin', () => {
 
       const customs = table(s + 60);
       expect(customs.len).toBe(data.custom_script_chars_arr.length);
-      data.custom_script_chars_arr.forEach(([t, listRef, backRef], k) => {
+      data.custom_script_chars_arr.forEach((entry, k) => {
         const r = rec('customs', customs.off + k);
-        expect(str(r)).toBe(t);
-        expect(optI16(r + 4)).toBe(listRef);
-        expect(optI16(r + 6)).toBe(backRef);
+        expect(str(r)).toBe(entry[0]);
+        expect(u8At(r + 4)).toBe(entry[2] ?? 0);
+        expect(optI16(r + 6)).toBe(entry[1]);
       });
 
       // every text finds its first index: by hash (multi-codepoint texts, all custom texts) or
       // by char table (one codepoint)
       const mapTexts = data.text_to_krama_map.map(([t]) => t);
-      const typingTexts = data.typing_text_to_krama_map.map(([t]) => t);
+      const typingTexts = typingEntries.map(([t]) => t);
       const customTexts = data.custom_script_chars_arr.map(([t]) => t);
       const mapCharLookup = (at: number, cp: number) => {
         const v = charLookupU16(at, cp);
         return v !== null && v < DIRECT_KRAMA_FLAG ? v : null;
       };
       for (const [hashAt, lookupCp, list] of [
-        [s + 76, (cp: number) => charLookupU8(s + 108, cp), kramaTexts],
-        [s + 84, (cp: number) => mapCharLookup(s + 124, cp), mapTexts],
-        [s + 92, (cp: number) => mapCharLookup(s + 140, cp), typingTexts],
-        [s + 100, null, customTexts]
+        [s + 68, (cp: number) => charLookupU8(s + 100, cp), kramaTexts],
+        [s + 76, (cp: number) => mapCharLookup(s + 116, cp), mapTexts],
+        [s + 84, (cp: number) => mapCharLookup(s + 132, cp), typingTexts],
+        [s + 92, null, customTexts]
       ] as const) {
         const first = firstIndex(list);
         for (const t of list) {
@@ -364,8 +371,8 @@ describe('lipi_data.bin', () => {
 
       // the combined tables: skip chars, then map entries, then tagged krama entries, then `~`
       for (const [at, maps, kramas] of [
-        [s + 124, mapTexts, kramaTexts],
-        [s + 140, typingTexts, normal.krama_text_arr.map(([t]) => t)]
+        [s + 116, mapTexts, kramaTexts],
+        [s + 132, typingTexts, normal.krama_text_arr.map(kramaText)]
       ] as const) {
         const expected = new Map<number, number>();
         const add = (cp: number | null, v: number) =>
@@ -419,9 +426,9 @@ describe('lipi_data.bin', () => {
     scripts.forEach((_, si) => {
       const s = rec('scripts', si);
       for (const [at, secName] of [
-        [s + 108, 'extra_u8_chars'],
-        [s + 124, 'extra_u16_chars'],
-        [s + 140, 'extra_u16_chars']
+        [s + 100, 'extra_u8_chars'],
+        [s + 116, 'extra_u16_chars'],
+        [s + 132, 'extra_u16_chars']
       ] as const) {
         const r = ref(at + 12);
         if (!r) continue;
@@ -435,10 +442,10 @@ describe('lipi_data.bin', () => {
   it('never uses ASCII as primary block', () => {
     scripts.forEach((_, si) => {
       const s = rec('scripts', si);
-      for (const at of [s + 108, s + 124, s + 140]) {
+      for (const at of [s + 100, s + 116, s + 132]) {
         expect(u32(at + 4)).not.toBe(0);
       }
-      expect(u32(s + 108 + 4) === NO_BLOCK_U32 || u32(s + 108 + 4) > 0).toBe(true);
+      expect(u32(s + 100 + 4) === NO_BLOCK_U32 || u32(s + 100 + 4) > 0).toBe(true);
     });
   });
 });

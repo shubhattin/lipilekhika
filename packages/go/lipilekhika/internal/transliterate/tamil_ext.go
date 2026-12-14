@@ -124,7 +124,7 @@ func (ctx *transliterateCtx) taExtSplitBeforeHalantMatra(
 	if tailIndex := fromData.TextToKramaMapIndex(tail+string(tailSup), false); tailIndex >= 0 {
 		tailKrama := fromData.TextToKramaMapArr[tailIndex].Value.Krama
 		tailIsMatra = len(tailKrama) == 1 &&
-			kramaListItem(fromData, int(tailKrama[0])).Kind() == scriptdata.ListKindMatra
+			kramaKind(fromData, int(tailKrama[0])) == scriptdata.ListKindMatra
 	}
 	if !tailIsMatra {
 		return -1
@@ -147,7 +147,7 @@ func (ctx *transliterateCtx) taExtUnconsumedSuperscriptUnits(
 		return 1
 	}
 	if ctx.taExtSkipIndex != -1 && matchedCharCount > 1 && len(m.Krama) > 0 &&
-		kramaListItem(ctx.fromData, int(m.Krama[0])).Kind() == scriptdata.ListKindVyanjana {
+		kramaKind(ctx.fromData, int(m.Krama[0])) == scriptdata.ListKindVyanjana {
 		last, _ := utf8.DecodeLastRuneInString(matchedText)
 		if isTaExtSuperscriptTail(last, true) {
 			return 1
@@ -170,7 +170,7 @@ func (ctx *transliterateCtx) emitKramaAfterTaExtSuperscript(krama []int16) {
 	}
 	toHalant := toData.Halant
 	if (len(pieces) == 1 && pieces[0] == toHalant) ||
-		kramaListItem(toData, int(krama[len(krama)-1])).Kind() == scriptdata.ListKindMatra {
+		kramaKind(toData, int(krama[len(krama)-1])) == scriptdata.ListKindMatra {
 		result.emitPiecesWithReorder(pieces, toHalant, true)
 	} else if len(pieces) > 0 && lastRuneIsVedicSvara(pieces[len(pieces)-1]) {
 		last, _ := result.popLastChar()
@@ -187,7 +187,7 @@ func (ctx *transliterateCtx) emitPieceAfterTaExtSuperscript(kramaIndex int) {
 	result := &ctx.result
 	toData := ctx.toData
 	piece := kramaTextOrEmpty(toData, kramaIndex)
-	if piece == toData.Halant || kramaListItem(toData, kramaIndex).Kind() == scriptdata.ListKindMatra {
+	if piece == toData.Halant || kramaKind(toData, kramaIndex) == scriptdata.ListKindMatra {
 		result.emitPiecesWithReorder([]string{piece}, toData.Halant, true)
 	} else if lastRuneIsVedicSvara(piece) {
 		last, _ := result.popLastChar()

@@ -43,16 +43,9 @@ func loadScriptDataMap() (map[string]*ScriptData, error) {
 			scriptDataErr = fmt.Errorf("decode %s: %w", scriptDataBlobPath, err)
 			return
 		}
-		// lookups are already initialized by `ScriptData.GobDecode`
-		scriptDataMap = make(map[string]*ScriptData, len(blob.Entries))
-		for i := range blob.Entries {
-			scriptDataMap[blob.Entries[i].Name] = &blob.Entries[i].Data
-		}
-		if normal := scriptDataMap["Normal"]; normal != nil {
-			for _, data := range scriptDataMap {
-				data.InitTypingLookups(normal)
-			}
-		}
+		// lookups are already initialized by `ScriptData.GobDecode`;
+		// `BuildRuntimeMap` builds and attaches shared typing runtimes once per typing_map_ref.
+		scriptDataMap = blob.BuildRuntimeMap()
 	})
 	return scriptDataMap, scriptDataErr
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { getScriptData } from '../../utils/get_script_data';
+import { ensureTypingMapLoaded, getScriptData } from '../../utils/get_script_data';
 import type { script_list_type } from '../../utils/lang_list';
 import { transliterate_text_core, transliterate_text_core_generic } from '../transliterate';
 import { applyTypingInputAliases } from '../helpers';
@@ -37,6 +37,7 @@ describe('Streaming fast paths match generic path', () => {
   it('produces identical output and context_length across modes and options', async () => {
     for (const [from, to, inputs] of PAIRS) {
       const [fromData, toData] = await Promise.all([getScriptData(from), getScriptData(to)]);
+      if (from === 'Normal') await ensureTypingMapLoaded(toData);
       const typingModes = from === 'Normal' ? [false, true] : [false];
       for (const input of inputs) {
         for (const useNativeNumerals of [true, false]) {

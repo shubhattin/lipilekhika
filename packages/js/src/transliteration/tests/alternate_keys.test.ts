@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { transliterate } from '../../index';
-import { getScriptData } from '../../utils/get_script_data';
+import {
+  COMPACT_FLAG_HAS_NEXT,
+  ensureTypingMapLoaded,
+  getScriptData
+} from '../../utils/get_script_data';
 import { SCRIPT_LIST } from '../../utils/lang_list';
 import { kramaLabelIndex } from '@lipilekhika/script-data/krama_array_keys';
 import { emulateTyping } from '../test_commons';
@@ -40,8 +44,8 @@ describe('Alternate krama keys', () => {
       for (const [alt_key, plain_key, alt_text, plain_text] of ALTERNATE_KEYS) {
         it(`${alt_key} / ${plain_key}`, async () => {
           const data = await getScriptData(script);
-          const alt_form = data.krama_text_arr[kramaLabelIndex(alt_key)][0];
-          const plain_form = data.krama_text_arr[kramaLabelIndex(plain_key)][0];
+          const alt_form = data.krama_texts[kramaLabelIndex(alt_key)];
+          const plain_form = data.krama_texts[kramaLabelIndex(plain_key)];
           const has_distinct_form = alt_form !== plain_form;
 
           const alt_out = await transliterate(alt_text, FROM, script);
@@ -84,8 +88,8 @@ describe('Alternate mAtrA typing keys', () => {
       ] of ALTERNATE_MATRA_TYPING_KEYS) {
         it(`${alt_typing_key} / ${plain_typing_key}`, async () => {
           const data = await getScriptData(script);
-          const alt_form = data.krama_text_arr[kramaLabelIndex(alt_key)][0];
-          const plain_form = data.krama_text_arr[kramaLabelIndex(plain_key)][0];
+          const alt_form = data.krama_texts[kramaLabelIndex(alt_key)];
+          const plain_form = data.krama_texts[kramaLabelIndex(plain_key)];
           const alt_out = await emulateTyping(alt_typing_key, script);
           if (alt_form !== plain_form) {
             expect(alt_out, `${alt_typing_key} types ${alt_form} in ${script}`).toBe(alt_form);
@@ -140,17 +144,21 @@ describe('Typing data map lists every typable key', () => {
         getScriptTypingDataMap(script),
         getScriptData(script)
       ]);
+      await ensureTypingMapLoaded(data);
       const listed = new Set(
         [...map.common_krama_map, ...map.script_specific_krama_map].flatMap(([, , keys]) => keys)
       );
       const missing: string[] = [];
-      for (const [key, value] of data.typing_text_to_krama_map) {
+      const trie = data.compact_typing_map;
+      for (let i = 0; i < trie.texts.length; i++) {
+        const key = trie.texts[i];
         // a prefix of longer keys (`AU` of `AUM`) is not a key of its own
-        if (key === '' || value.next?.length) continue;
+        if (key === '' || (trie.flags[i] & COMPACT_FLAG_HAS_NEXT) !== 0) continue;
+        const cbr = trie.custom_back_ref[i];
         const text =
-          value.custom_back_ref !== undefined && value.custom_back_ref !== null
-            ? data.custom_script_chars_arr[value.custom_back_ref][0]
-            : (value.krama ?? []).map((i) => data.krama_text_arr[i]?.[0] ?? '').join('');
+          cbr >= 0
+            ? data.custom_script_chars_arr[cbr][0]
+            : (trie.kramas[i] ?? []).map((k) => data.krama_texts[k] ?? '').join('');
         // the context clearing `q`, and `.a1` in a script without the a1 mAtrA
         if (text === '') continue;
         if (!listed.has(key)) missing.push(`${key} (${text})`);

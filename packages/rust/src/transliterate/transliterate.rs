@@ -195,9 +195,9 @@ where
         if only_read_in_longer_text(from_script_data, self.cursor, text_index) {
             return false;
         }
-        let (custom_text, list_ref_opt, back_ref_opt) =
+        let (custom_text, kind_opt, back_ref_opt) =
             from_script_data.custom_script_chars_arr.at(custom_idx);
-        let list_meta = list_ref_opt.map_or(ListMeta::EMPTY, |i| from_script_data.list_meta_of(i));
+        let list_meta = kind_opt.map_or(ListMeta::EMPTY, ListMeta::of_kind);
         self.prev_context_cleanup((Some(custom_text), list_meta), false);
 
         let typing_map = from_script_data.typing_text_to_krama_map;
@@ -440,9 +440,7 @@ where
             let custom_item = to_script_data
                 .custom_script_chars_arr
                 .at(custom_back_ref as usize);
-            let list_meta = custom_item
-                .1
-                .map_or(ListMeta::EMPTY, |li| to_script_data.list_meta_of(li));
+            let list_meta = custom_item.1.map_or(ListMeta::EMPTY, ListMeta::of_kind);
             // cleanup first, so a pending halant goes before the custom character
             // (kqq -> क्q, k.qSha -> क्‍ष)
             // custom characters are never svara/mAtrA, so cleanup never emits them itself
@@ -1088,9 +1086,7 @@ pub(crate) fn transliterate_other_to_brahmic_fast<
             let custom_item = to_script_data
                 .custom_script_chars_arr
                 .at(entry.custom_back_ref as usize);
-            let list_meta = custom_item
-                .1
-                .map_or(ListMeta::EMPTY, |li| to_script_data.list_meta_of(li));
+            let list_meta = custom_item.1.map_or(ListMeta::EMPTY, ListMeta::of_kind);
             let is_halant = match_slice == halant;
             let is_nuqta = nuqta == Some(match_slice);
             cleanup_and_update::<TYPING_MODE>(
@@ -1488,9 +1484,7 @@ pub(crate) fn transliterate_other_to_other_fast<
             let custom_item = to_script_data
                 .custom_script_chars_arr
                 .at(entry.custom_back_ref as usize);
-            let list_meta = custom_item
-                .1
-                .map_or(ListMeta::EMPTY, |li| to_script_data.list_meta_of(li));
+            let list_meta = custom_item.1.map_or(ListMeta::EMPTY, ListMeta::of_kind);
             typing_update(&mut prev_context, match_slice, list_meta, entry.has_next());
             push_str_small(&mut out, custom_item.0);
             continue;

@@ -287,15 +287,15 @@ func transliterateOtherToBrahmicFast(
 	combined := &fromData.CombinedCharLookup
 	compactMap := fromData.CompactMap
 	textToKramaMap := fromData.TextToKramaMapArr
+	overflow := fromData.OverflowTransitions
 	if typingMode {
 		lookupData = toData
 		combined = &toData.TypingCombinedCharLookup
 		compactMap = toData.CompactTypingMap
 		textToKramaMap = toData.TypingTextToKramaMapArr
+		overflow = toData.TypingOverflowTransitions
 	}
-	overflow := lookupData.OverflowTransitions
 	toMeta := toData.KramaMeta
-	toListMeta := toData.ListMeta
 	halant := toData.Halant
 	hasNuqta := toData.Nuqta != nil
 	nuqta := ""
@@ -437,19 +437,11 @@ func transliterateOtherToBrahmicFast(
 
 		if typingMode && entry.CustomBackRef >= 0 && int(entry.CustomBackRef) < len(toData.CustomScriptCharsArr) {
 			customItem := &toData.CustomScriptCharsArr[entry.CustomBackRef]
-			itemKind := scriptdata.ListKindNone
-			itemMatraIdx := int16(-1)
-			if customItem.FirstRef != nil {
-				if ref := int(*customItem.FirstRef); ref >= 0 && ref < len(toListMeta) {
-					itemKind = toListMeta[ref].Kind
-					itemMatraIdx = toListMeta[ref].MatraKramaIdx
-				}
-			}
 			isHalant := matchSlice == halant
 			isNuqta := hasNuqta && matchSlice == nuqta
 			out, _ = cleanupOtherToBrahmic(
 				&prevCtx, out, toMeta, halant, includeInherentVowel, true,
-				matchSlice, itemKind, itemMatraIdx, isHalant, isNuqta, hasNext,
+				matchSlice, customItem.Kind, -1, isHalant, isNuqta, hasNext,
 			)
 			out = append(out, customItem.Text...)
 			continue
@@ -465,10 +457,9 @@ func transliterateOtherToBrahmicFast(
 			}
 			itemKind := km.Kind
 			itemMatraIdx := km.MatraKramaIdx
-			if entry.FallbackListRef >= 0 && int(entry.FallbackListRef) < len(toListMeta) {
-				lm := toListMeta[entry.FallbackListRef]
-				itemKind = lm.Kind
-				itemMatraIdx = lm.MatraKramaIdx
+			if entry.FallbackKind != scriptdata.ListKindNone {
+				itemKind = entry.FallbackKind
+				itemMatraIdx = -1
 			}
 			isHalant := (km.Flags & scriptdata.KramaFlagHalant) != 0
 			itemText := matchSlice
@@ -491,10 +482,8 @@ func transliterateOtherToBrahmicFast(
 			krama := textToKramaMap[matchIndex].Value.Krama
 			itemKind := scriptdata.ListKindNone
 			itemMatraIdx := int16(-1)
-			if entry.FallbackListRef >= 0 && int(entry.FallbackListRef) < len(toListMeta) {
-				lm := toListMeta[entry.FallbackListRef]
-				itemKind = lm.Kind
-				itemMatraIdx = lm.MatraKramaIdx
+			if entry.FallbackKind != scriptdata.ListKindNone {
+				itemKind = entry.FallbackKind
 			} else if len(krama) > 0 && krama[0] >= 0 && int(krama[0]) < len(toMeta) {
 				km := toMeta[krama[0]]
 				itemKind = km.Kind
@@ -601,7 +590,6 @@ func transliterateBrahmicToOtherFast(
 	fromCompact := fromData.CompactMap
 	fromOverflow := fromData.OverflowTransitions
 	fromMeta := fromData.KramaMeta
-	fromListMeta := fromData.ListMeta
 	toMeta := toData.KramaMeta
 	deadConsonantSignIndex := fromData.DeadConsonantSignIndex
 	halant := fromData.Halant
@@ -719,8 +707,8 @@ func transliterateBrahmicToOtherFast(
 				fm = fromMeta[k]
 			}
 			kind := fm.Kind
-			if entry.FallbackListRef >= 0 && int(entry.FallbackListRef) < len(fromListMeta) {
-				kind = fromListMeta[entry.FallbackListRef].Kind
+			if entry.FallbackKind != scriptdata.ListKindNone {
+				kind = entry.FallbackKind
 			}
 			isHalant := (fm.Flags&scriptdata.KramaFlagHalant) != 0 || matchedText == halant
 			isNuqta := (fm.Flags&scriptdata.KramaFlagNuqta) != 0 || (hasNuqta && matchedText == nuqta)
@@ -739,8 +727,8 @@ func transliterateBrahmicToOtherFast(
 		case scriptdata.KramaKindHasOutput:
 			krama := fromMap[matchIndex].Value.Krama
 			kind := scriptdata.ListKindNone
-			if entry.FallbackListRef >= 0 && int(entry.FallbackListRef) < len(fromListMeta) {
-				kind = fromListMeta[entry.FallbackListRef].Kind
+			if entry.FallbackKind != scriptdata.ListKindNone {
+				kind = entry.FallbackKind
 			} else if len(krama) > 0 && krama[0] >= 0 && int(krama[0]) < len(fromMeta) {
 				kind = fromMeta[krama[0]].Kind
 			}

@@ -1,13 +1,11 @@
-import type {
-  OutputBrahmicScriptData,
-  OutputScriptData
-} from '@lipilekhika/script-data/output_script_data_schema';
-import { LIST_KIND_MATRA, LIST_KIND_VYANJANA, type ScriptData } from '../utils/get_script_data';
+import type { ListKind } from '@lipilekhika/script-data/output_script_data_schema';
+import {
+  LIST_KIND_MATRA,
+  LIST_KIND_NONE,
+  LIST_KIND_VYANJANA,
+  type ScriptData
+} from '../utils/get_script_data';
 import type { script_list_type } from '../utils/lang_list';
-
-type ListItem = OutputBrahmicScriptData['list'][number];
-
-type _custom_script_chars_arr_type = OutputScriptData['custom_script_chars_arr'][number];
 
 /** @returns index of `text` in the `text_to_krama_map` (or `typing_text_to_krama_map`), `-1` if not found */
 export const textToKramaMapIndex = (
@@ -36,7 +34,7 @@ export const textToKramaMapCharIndex = (
 export const getCustomScriptCharsData = (
   script_data: ScriptData,
   text: string
-): [_custom_script_chars_arr_type[1], _custom_script_chars_arr_type[2]] | undefined => {
+): [number | null, ListKind | undefined] | undefined => {
   return script_data.map_custom_script_chars_arr.get(text);
 };
 
@@ -59,7 +57,7 @@ export const kramaIndexOfChar = (script_data: ScriptData, cp: number): number =>
 };
 
 export const kramaTextOrNull = (script: ScriptData, idx: number): string | null => {
-  const v = script.krama_text_arr[idx]?.[0];
+  const v = script.krama_texts[idx];
   return typeof v === 'string' ? v : null;
 };
 
@@ -155,9 +153,6 @@ export const string_builder = () => {
     peekAt
   };
 };
-
-/** Stand-in for list items synthesized at runtime; context consumers only inspect the `type`. */
-export const ANYA_LIST_ITEM: ListItem = { type: 'anya', krama_ref: [] };
 
 /**
  * Mostly used is -1 for prev context.
@@ -464,16 +459,21 @@ export const is_fully_read_krama = (
 ): krama is readonly number[] =>
   krama !== null && krama !== undefined && krama.length > 0 && !krama.includes(-1);
 
-/** The list item (type info) of the `krama_text_arr` entry `krama_index`, `undefined` if none */
-export const listItemOfKrama = (
-  script_data: ScriptData,
-  krama_index: number
-): ScriptData['list'][number] | undefined =>
-  script_data.list[script_data.krama_text_arr[krama_index]?.[1] ?? -1];
+/** The `ListKind` of `krama_text_arr[krama_index]`, `LIST_KIND_NONE` (0) if none */
+export const kramaKindOf = (script_data: ScriptData, krama_index: number): number =>
+  krama_index >= 0 && krama_index < script_data.krama_kinds.length
+    ? script_data.krama_kinds[krama_index]
+    : LIST_KIND_NONE;
+
+/** The linked mAtrA krama index of `krama_text_arr[krama_index]`, `-1` if none */
+export const kramaMatraIdxOf = (script_data: ScriptData, krama_index: number): number =>
+  krama_index >= 0 && krama_index < script_data.krama_matra_idx.length
+    ? script_data.krama_matra_idx[krama_index]
+    : -1;
 
 /** Whether the character is a mAtrA (vowel sign) of the script */
 export const isMatraCp = (script_data: ScriptData, cp: number): boolean =>
-  listItemOfKrama(script_data, kramaIndexOfChar(script_data, cp))?.type === 'mAtrA';
+  kramaKindOf(script_data, kramaIndexOfChar(script_data, cp)) === LIST_KIND_MATRA;
 
 /** Emit the target-script text of each krama index directly, without first collecting the pieces */
 export const emit_krama_pieces = (

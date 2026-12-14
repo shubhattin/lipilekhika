@@ -46,11 +46,8 @@ type KramaDataItem struct {
 	Type ListType
 }
 
-func listTypeOf(data *scriptdata.ScriptData, listRef *int16) ListType {
-	if listRef == nil || *listRef < 0 || int(*listRef) >= len(data.List) {
-		return ListTypeAnya
-	}
-	switch data.List[*listRef].Kind() {
+func listTypeOfKind(kind scriptdata.ListKind) ListType {
+	switch kind {
 	case scriptdata.ListKindVyanjana:
 		return ListTypeVyanjana
 	case scriptdata.ListKindMatra:
@@ -73,7 +70,7 @@ func GetScriptKramaData(script string) ([]KramaDataItem, error) {
 	}
 	out := make([]KramaDataItem, len(data.KramaTextArr))
 	for i, item := range data.KramaTextArr {
-		out[i] = KramaDataItem{Text: item.Text, Type: listTypeOf(data, item.ListArrRef)}
+		out[i] = KramaDataItem{Text: item.Text, Type: listTypeOfKind(item.Kind)}
 	}
 	return out, nil
 }
@@ -125,11 +122,11 @@ func GetScriptTypingDataMap(script string) (ScriptTypingDataMap, error) {
 
 	commonKramaMap := make([]TypingDataMapItem, len(data.KramaTextArr))
 	for i, item := range data.KramaTextArr {
-		commonKramaMap[i] = TypingDataMapItem{Text: item.Text, Type: listTypeOf(data, item.ListArrRef)}
+		commonKramaMap[i] = TypingDataMapItem{Text: item.Text, Type: listTypeOfKind(item.Kind)}
 	}
 	scriptSpecificKramaMap := make([]TypingDataMapItem, len(data.CustomScriptCharsArr))
 	for i, item := range data.CustomScriptCharsArr {
-		scriptSpecificKramaMap[i] = TypingDataMapItem{Text: item.Text, Type: listTypeOf(data, item.FirstRef)}
+		scriptSpecificKramaMap[i] = TypingDataMapItem{Text: item.Text, Type: listTypeOfKind(item.Kind)}
 	}
 
 	// A key without a krama in the typing map is read from the Normal krama (Step 2 of the
@@ -205,7 +202,7 @@ func GetScriptTypingDataMap(script string) (ScriptTypingDataMap, error) {
 		}
 		listType := ListTypeAnya
 		if last := int(item.Krama[len(item.Krama)-1]); last < len(data.KramaTextArr) {
-			listType = listTypeOf(data, data.KramaTextArr[last].ListArrRef)
+			listType = listTypeOfKind(data.KramaTextArr[last].Kind)
 		}
 		multiKramaKeys = append(multiKramaKeys, TypingDataMapItem{Text: text.String(), Type: listType, Mappings: []string{key}})
 	}

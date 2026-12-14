@@ -713,10 +713,7 @@ pub fn get_script_typing_data_map(typing_script: Script) -> ScriptTypingDataMap 
     let mut script_specific_krama_map: Vec<TypingDataMapItem> = script_data
         .custom_script_chars_arr
         .iter()
-        .map(|(text, list_index, _)| {
-            let kind = list_index.and_then(|idx| script_data.list_meta.get(idx as usize)?.kind);
-            (text.to_string(), ListType::from_kind(kind), Vec::new())
-        })
+        .map(|(text, kind, _)| (text.to_string(), ListType::from_kind(kind), Vec::new()))
         .collect();
 
     // A key without a krama in the typing map is read from the Normal krama (Step 2 of the

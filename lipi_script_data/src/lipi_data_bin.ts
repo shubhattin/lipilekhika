@@ -4,22 +4,22 @@
  * (in place: no decoding, no runtime table building, near-zero heap). Written by
  * `make-script-data`, committed into each package that embeds it.
  *
- * Everything is little-endian. The file starts with a 192-byte header:
+ * Everything is little-endian. The file starts with a 184-byte header:
  *
  * | offset | field |
  * | --- | --- |
  * | 0 | magic `LIPIDATA` (8 bytes) |
  * | 8 | format version (u32), `LIPI_DATA_VERSION` |
  * | 12 | total length in bytes (u32) |
- * | 16 | `[offset, count]` (2 x u32) of each of the 22 sections, in `SECTIONS` order |
+ * | 16 | `[offset, count]` (2 x u32) of each of the 21 sections, in `SECTIONS` order |
  *
  * Every section starts at a multiple of 8 bytes so libraries can cast slices directly in place.
  *
  * Key layout choices:
  * - `strs` ends with 8 trailing NUL bytes so hot krama emission can perform a single unaligned
  *   8-byte load for any krama text of length <= 8.
- * - `krama_meta` (4B), `list_meta` (2B), and `compact_maps` (12B) match the exact L1-cache-hot
- *   runtime structs (`KramaMeta`, `ListMeta`, `CompactMapEntry`).
+ * - `krama_meta` (4B) and `compact_maps` (12B) match the exact L1-cache-hot
+ *   runtime structs (`KramaMeta`, `CompactMapEntry`).
  * - Cold map fields (`map_text_off`, `map_text_len`, `map_krama`) are stored as Struct-of-Arrays
  *   (SoA) with single-element krama lists inlined into a `u16` (and multi-krama lists deduplicated
  *   into `refs` -> `i16s`). Identical map tables (notably `typing_maps` shared across Brahmic
@@ -31,13 +31,19 @@
  *   non-primary non-ASCII entries are stored as flat sorted `(cp, val)` pairs instead of
  *   128-slot blocks, and all 128-slot blocks and extra slices are deduplicated.
  */
-import type { OutputScriptData } from './output_script_data_schema';
+import type {
+  KramaTextEntry,
+  OutputScriptData,
+  TextToKramaMapEntry,
+  TypingMapData,
+  TypingTextToKramaMapEntry
+} from './output_script_data_schema';
 import type { CustomOptions } from './_custom_options_type';
 
 export const LIPI_DATA_MAGIC = 'LIPIDATA';
 /** Raise when the layout changes: the libraries refuse another version. */
-export const LIPI_DATA_VERSION = 3;
-export const HEADER_SIZE = 192; // 16 + 22 * 8
+export const LIPI_DATA_VERSION = 4;
+export const HEADER_SIZE = 184; // 16 + 21 * 8
 /** the `Ref` that is none */
 export const NONE_REF = 0xff;
 /** an `Option<i16>` that is none */
@@ -79,7 +85,6 @@ export const SECTIONS = [
   'extra_u8_vals',
   'refs',
   'krama_meta',
-  'list_meta',
   'compact_maps',
   'map_text_off',
   'map_text_len',
@@ -108,8 +113,6 @@ export const ELEMENT_SIZE: Record<Section, number> = {
   // packed u32: bits0..14 text_offset, bits14..19 text_len, bits19..22 kind (0..=4),
   // bits22..29 (matra_krama_idx + 1), bit29 halant, bit30 nuqta
   krama_meta: 4,
-  // kind u8, matra_krama_idx i8
-  list_meta: 2,
   // t0_char u16, t1_char u16, t0_target u8, t1_target u8, overflow_idx u8,
   // single_krama i8, fallback_krama_idx i8, custom_back_ref i8, fallback_list_kind u8,
   // flags u8 (bits0..2 krama_kind, bit2 has_next, bit3 has_trans, bits4..8 char_len)
@@ -123,15 +126,15 @@ export const ELEMENT_SIZE: Record<Section, number> = {
   ov_recs: 16,
   ov_chars: 4,
   ov_targets: 1,
-  // text Ref, list_ref i16, back_ref i16
+  // text Ref (0), kind u8 (4), _pad u8 (5), back_ref i16 (6)
   customs: 8,
   // name Ref (0), id u8 (4), kind u8 (5), schwa_property u8 (6), dead_consonant_sign i8 (7),
   // halant Ref (8), nuqta Ref (12), schwa_character Ref (16),
   // Tables (8B each): kramas (20), maps (28), typing_maps (36), maps_ov (44), typing_ov (52),
-  // customs (60), lists (68), krama_hash (76), map_hash (84), typing_hash (92), custom_hash (100),
-  // CharTables (16B each): krama_chars (108, u8), combined_chars (124, u16),
-  // typing_combined_chars (140, u16)
-  scripts: 156,
+  // customs (60), krama_hash (68), map_hash (76), typing_hash (84), custom_hash (92),
+  // CharTables (16B each): krama_chars (100, u8), combined_chars (116, u16),
+  // typing_combined_chars (132, u16)
+  scripts: 148,
   // key Ref, from_script_name Ref, from_script_type u32, to_script_name Ref, to_script_type u32,
   // check_in u32, rules Ref
   options: 28,
@@ -140,7 +143,19 @@ export const ELEMENT_SIZE: Record<Section, number> = {
   rules: 32
 };
 
-const LIST_KINDS = { anya: 1, vyanjana: 2, mAtrA: 3, svara: 4 } as const;
+function kramaEntryText(entry: KramaTextEntry): string {
+  return typeof entry === 'string' ? entry : entry[0];
+}
+function kramaEntryKind(entry: KramaTextEntry): number {
+  return typeof entry === 'string' ? 0 : entry[1];
+}
+function kramaEntryMatraIdx(entry: KramaTextEntry): number {
+  return typeof entry === 'string' ? -1 : (entry[2] ?? -1);
+}
+function expandKrama(v: number | number[] | null | undefined): number[] | null {
+  if (v == null) return null;
+  return typeof v === 'number' ? [v] : v;
+}
 
 function u8(v: number, what: string): number {
   if (!Number.isInteger(v) || v < 0 || v > 0xff) throw new Error(`${what} does not fit a u8: ${v}`);
@@ -216,7 +231,6 @@ class Writer {
   extraU8Index = new Map<string, number>();
   refs: number[] = [];
   multiKramaIndex = new Map<string, number>();
-  listMetaIndex = new Map<string, [number, number]>();
   mapTableIndex = new Map<string, [[number, number], [number, number]]>();
   ovLinearIndex = new Map<string, number>();
 
@@ -230,18 +244,10 @@ class Writer {
   ov_targets: number[] = [];
 
   records: Record<
-    | 'krama_meta'
-    | 'list_meta'
-    | 'compact_maps'
-    | 'ov_recs'
-    | 'customs'
-    | 'scripts'
-    | 'options'
-    | 'rules',
+    'krama_meta' | 'compact_maps' | 'ov_recs' | 'customs' | 'scripts' | 'options' | 'rules',
     DataView[]
   > = {
     krama_meta: [],
-    list_meta: [],
     compact_maps: [],
     ov_recs: [],
     customs: [],
@@ -565,28 +571,27 @@ function firstIndexMap(texts: readonly string[]): Map<string, number> {
 function deadConsonantSignIndex(data: OutputScriptData): number {
   if (data.script_type !== 'brahmic') return -1;
   const halant = data.halant;
-  const listItem = (kramaIndex: number | undefined) => {
-    if (kramaIndex === undefined || kramaIndex < 0) return undefined;
-    const li = data.krama_text_arr[kramaIndex]?.[1];
-    return li == null ? undefined : data.list[li];
+  const kindOf = (kramaIndex: number | undefined) => {
+    if (kramaIndex === undefined || kramaIndex < 0) return 0;
+    const entry = data.krama_text_arr[kramaIndex];
+    return entry === undefined ? 0 : kramaEntryKind(entry);
   };
-  return data.text_to_krama_map.findIndex(([text, map]) => {
-    const krama = map.krama;
+  return data.text_to_krama_map.findIndex(([text, rawKrama]) => {
+    const krama = expandKrama(rawKrama);
     if (!krama || krama.length !== 1) return false;
-    if (listItem(krama[0])?.type === 'vyanjana') return false;
+    if (kindOf(krama[0]) === 2) return false; // 2 = vyanjana
     if (!text.endsWith(halant)) return false;
     const consonant = text.slice(0, text.length - halant.length);
     if (singleCodepoint(consonant) === null) return false;
-    const ki = data.krama_text_arr.findIndex(([t]) => t === consonant);
-    return listItem(ki === -1 ? undefined : ki)?.type === 'vyanjana';
+    const ki = data.krama_text_arr.findIndex((entry) => kramaEntryText(entry) === consonant);
+    return kindOf(ki === -1 ? undefined : ki) === 2;
   });
 }
 
 function writeMaps(
   w: Writer,
-  entries: OutputScriptData['text_to_krama_map'] | OutputScriptData['typing_text_to_krama_map'],
-  kramaLookup: Map<string, number>,
-  listMetas: readonly { kind: number; matraIdx: number }[]
+  entries: readonly (TextToKramaMapEntry | TypingTextToKramaMapEntry)[],
+  kramaLookup: Map<string, number>
 ): [[number, number], [number, number]] {
   if (entries.length === 0)
     return [
@@ -617,14 +622,19 @@ function writeMaps(
   const pending: PendingRow[] = [];
   const keyParts: string[] = [];
 
-  for (const [text, map] of entries) {
+  for (const entry of entries) {
+    const text = entry[0];
+    const krama = expandKrama(entry[1]);
+    const nextStr = entry[2] ?? null;
+    const fallbackListKind = entry[3] ?? 0;
+    const customBackRef = (entry.length > 4 ? entry[4] : null) ?? -1;
+
     const [to, tl] = w.strParts(text);
-    const mk = w.encodeMapKrama(map.krama);
+    const mk = w.encodeMapKrama(krama);
 
     const charLen = [...text].length;
     if (charLen > 15) throw new Error(`map key too long for 4-bit char_len: ${text}`);
-    const hasNext = map.next != null && map.next.length > 0;
-    const krama = map.krama;
+    const hasNext = nextStr !== null && nextStr.length > 0;
     const singleKrama = krama != null && krama.length === 1 && krama[0] >= 0 ? krama[0] : -1;
     let kramaKind = 0; // 0=None, 1=HasOutput, 2=PrefixOnly
     if (krama != null) {
@@ -633,22 +643,11 @@ function writeMaps(
     }
     const fallbackKramaIdx = kramaKind === 0 ? (kramaLookup.get(text) ?? -1) : -1;
 
-    let fallbackListKind = 0;
-    if (map.fallback_list_ref != null) {
-      const lm = listMetas[map.fallback_list_ref];
-      if (!lm) throw new Error(`invalid fallback_list_ref: ${map.fallback_list_ref}`);
-      if (lm.matraIdx !== -1)
-        throw new Error(`fallback_list_ref points to a svara with matra: ${map.fallback_list_ref}`);
-      fallbackListKind = lm.kind;
-    }
-
-    const customBackRef = 'custom_back_ref' in map ? (map.custom_back_ref ?? -1) : -1;
-
     const bmpTrans: [number, number][] = [];
     const extraTrans: [number, number][] = [];
-    for (const nextS of map.next ?? []) {
-      const ch = singleCodepoint(nextS);
-      if (ch !== null) {
+    if (nextStr) {
+      for (const nextS of nextStr) {
+        const ch = nextS.codePointAt(0)!;
         const nextIdx = mapLookup.get(text + nextS);
         if (nextIdx !== undefined) {
           if (ch <= 0xffff && ch !== NO_CHAR_U16 && bmpTrans.length < 2) {
@@ -754,51 +753,33 @@ function combinedCharEntries(
   return entries;
 }
 
-/** script record (156 bytes):
+/** script record (148 bytes):
  * 0 name Ref, 4 id u8, 5 kind u8 (1 brahmic 2 other), 6 schwa_property u8, 7 dead_consonant_sign i8 (-1 none),
  * 8 halant Ref, 12 nuqta Ref, 16 schwa_character Ref,
  * 20 kramas Table, 28 maps Table, 36 typing_maps Table, 44 maps_ov Table, 52 typing_ov Table,
- * 60 customs Table, 68 lists Table,
- * 76 krama_hash Table, 84 map_hash Table, 92 typing_hash Table, 100 custom_hash Table (in u8s),
- * 108 krama_chars CharTableRec (u8), 124 combined_chars CharTableRec (u16),
- * 140 typing_combined_chars CharTableRec (u16) */
+ * 60 customs Table,
+ * 68 krama_hash Table, 76 map_hash Table, 84 typing_hash Table, 92 custom_hash Table (in u8s),
+ * 100 krama_chars CharTableRec (u8), 116 combined_chars CharTableRec (u16),
+ * 132 typing_combined_chars CharTableRec (u16) */
 function writeScript(
   w: Writer,
   data: OutputScriptData,
+  typingMap: TypingMapData,
   normalKramaTexts: readonly string[],
   normalKramaLookup: Map<string, number>
 ) {
-  const listMetas: { kind: number; matraIdx: number }[] = [];
-  for (const item of data.list) {
-    const kind = LIST_KINDS[item.type as keyof typeof LIST_KINDS];
-    const matraIdx =
-      'mAtrA_krama_ref' in item && item.mAtrA_krama_ref.length > 0 ? item.mAtrA_krama_ref[0] : -1;
-    listMetas.push({ kind, matraIdx });
-  }
-  const listKey = listMetas.map((m) => `${m.kind}:${m.matraIdx}`).join(',');
-  let listsTable = w.listMetaIndex.get(listKey);
-  if (listsTable === undefined) {
-    const listsOff = w.records.list_meta.length;
-    for (const m of listMetas) {
-      const lv = w.record('list_meta');
-      lv.setUint8(0, m.kind);
-      lv.setInt8(1, i8(m.matraIdx, 'list_meta matra_krama_idx'));
-    }
-    listsTable = [listsOff, listMetas.length];
-    w.listMetaIndex.set(listKey, listsTable);
-  }
-
   const halantStr = data.script_type === 'brahmic' ? data.halant : null;
   const nuqtaStr = data.script_type === 'brahmic' ? (data.nuqta ?? null) : null;
 
   const kramasOff = w.records.krama_meta.length;
-  for (const [text, listRef] of data.krama_text_arr) {
+  for (const entry of data.krama_text_arr) {
+    const text = kramaEntryText(entry);
+    const kind = kramaEntryKind(entry);
+    const matraIdx = kramaEntryMatraIdx(entry);
     const [to, tl] = w.strParts(text);
     if (to >= 1 << 14) throw new Error(`krama text_offset does not fit 14 bits: ${to}`);
     if (tl >= 1 << 5) throw new Error(`krama text_len does not fit 5 bits: ${tl}`);
-    const lm = listRef != null && listRef >= 0 ? listMetas[listRef] : undefined;
-    const kind = lm ? lm.kind : 0;
-    const matraEncoded = (lm ? lm.matraIdx : -1) + 1;
+    const matraEncoded = matraIdx + 1;
     if (matraEncoded < 0 || matraEncoded >= 1 << 7)
       throw new Error(`krama matra_krama_idx does not fit 7 bits: ${matraEncoded - 1}`);
     let packed = (to | (tl << 14) | (kind << 19) | (matraEncoded << 22)) >>> 0;
@@ -808,25 +789,24 @@ function writeScript(
     kv.setUint32(0, packed, true);
   }
 
-  const kramaTexts = data.krama_text_arr.map(([t]) => t);
+  const kramaTexts = data.krama_text_arr.map(kramaEntryText);
   const mapTexts = data.text_to_krama_map.map(([t]) => t);
-  const typingTexts = data.typing_text_to_krama_map.map(([t]) => t);
+  const typingTexts = typingMap.map(([t]) => t);
   const customTexts = data.custom_script_chars_arr.map(([t]) => t);
   const kramaLookup = firstIndexMap(kramaTexts);
 
-  const [maps, mapsOv] = writeMaps(w, data.text_to_krama_map, kramaLookup, listMetas);
-  const [typingMaps, typingOv] = writeMaps(
-    w,
-    data.typing_text_to_krama_map,
-    normalKramaLookup,
-    listMetas
-  );
+  const [maps, mapsOv] = writeMaps(w, data.text_to_krama_map, kramaLookup);
+  const [typingMaps, typingOv] = writeMaps(w, typingMap, normalKramaLookup);
 
   const customsOff = w.records.customs.length;
-  for (const [text, listRef, backRef] of data.custom_script_chars_arr) {
+  for (const entry of data.custom_script_chars_arr) {
+    const text = entry[0];
+    const backRef = entry[1];
+    const kind = entry[2] ?? 0;
     const cv = w.record('customs');
     setRef(cv, 0, w.str(text));
-    cv.setInt16(4, optI16(listRef), true);
+    cv.setUint8(4, u8(kind, 'custom_script_char kind'));
+    cv.setUint8(5, 0);
     cv.setInt16(6, optI16(backRef), true);
   }
 
@@ -846,16 +826,15 @@ function writeScript(
   setTable(v, 44, mapsOv);
   setTable(v, 52, typingOv);
   setTable(v, 60, [customsOff, data.custom_script_chars_arr.length]);
-  setTable(v, 68, listsTable);
 
-  setTable(v, 76, w.hashTable(kramaTexts, true));
-  setTable(v, 84, w.hashTable(mapTexts, true));
-  setTable(v, 92, w.hashTable(typingTexts, true));
-  setTable(v, 100, w.hashTable(customTexts, false));
+  setTable(v, 68, w.hashTable(kramaTexts, true));
+  setTable(v, 76, w.hashTable(mapTexts, true));
+  setTable(v, 84, w.hashTable(typingTexts, true));
+  setTable(v, 92, w.hashTable(customTexts, false));
 
-  setCharTable(v, 108, w.charTableU8Texts(kramaTexts));
-  setCharTable(v, 124, w.charTableU16(combinedCharEntries(mapTexts, kramaTexts)));
-  setCharTable(v, 140, w.charTableU16(combinedCharEntries(typingTexts, normalKramaTexts)));
+  setCharTable(v, 100, w.charTableU8Texts(kramaTexts));
+  setCharTable(v, 116, w.charTableU16(combinedCharEntries(mapTexts, kramaTexts)));
+  setCharTable(v, 132, w.charTableU16(combinedCharEntries(typingTexts, normalKramaTexts)));
 }
 
 type Rule = CustomOptions[string]['rules'][number] & { use_replace?: boolean };
@@ -902,15 +881,22 @@ function writeOption(w: Writer, key: string, option: CustomOptions[string]) {
  */
 export function encodeLipiData(
   scripts: readonly OutputScriptData[],
+  typingMaps: Readonly<Record<string, TypingMapData>>,
   customOptions: CustomOptions
 ): Uint8Array {
   const normalScript = scripts.find((s) => s.script_name === 'Normal');
   if (!normalScript) throw new Error('Normal script missing from script data');
-  const normalKramaTexts = normalScript.krama_text_arr.map(([t]) => t);
+  const normalKramaTexts = normalScript.krama_text_arr.map(kramaEntryText);
   const normalKramaLookup = firstIndexMap(normalKramaTexts);
 
   const w = new Writer();
-  for (const s of scripts) writeScript(w, s, normalKramaTexts, normalKramaLookup);
+  for (const s of scripts) {
+    const typingMap = s.typing_map_ref ? typingMaps[s.typing_map_ref] : [];
+    if (!typingMap) {
+      throw new Error(`Missing typing map "${s.typing_map_ref}" for script "${s.script_name}"`);
+    }
+    writeScript(w, s, typingMap, normalKramaTexts, normalKramaLookup);
+  }
   for (const [key, option] of Object.entries(customOptions)) writeOption(w, key, option);
 
   // Append 8 trailing NUL bytes to `strs` so hot krama emission can safely do a single
@@ -944,7 +930,6 @@ export function encodeLipiData(
     extra_u8_vals: Uint8Array.from(w.extra_u8_vals),
     refs: typed(w.refs, 4, (v, i, x) => setRef(v, i * 4, x)),
     krama_meta: viewsBytes(w.records.krama_meta, ELEMENT_SIZE.krama_meta),
-    list_meta: viewsBytes(w.records.list_meta, ELEMENT_SIZE.list_meta),
     compact_maps: viewsBytes(w.records.compact_maps, ELEMENT_SIZE.compact_maps),
     map_text_off: typed(w.map_text_off, 2, (v, i, x) => v.setUint16(i * 2, x, true)),
     map_text_len: Uint8Array.from(w.map_text_len),
@@ -969,7 +954,6 @@ export function encodeLipiData(
     extra_u8_vals: w.extra_u8_vals.length,
     refs: w.refs.length,
     krama_meta: w.records.krama_meta.length,
-    list_meta: w.records.list_meta.length,
     compact_maps: w.records.compact_maps.length,
     map_text_off: w.map_text_off.length,
     map_text_len: w.map_text_len.length,

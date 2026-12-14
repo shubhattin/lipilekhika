@@ -24,47 +24,94 @@ const (
 	CheckInOutput CheckIn = "output"
 )
 
-type TextToKramaMap struct {
-	Next            []string `json:"next,omitempty"`
-	Krama           []int16  `json:"krama,omitempty"`
-	FallbackListRef *int16   `json:"fallback_list_ref,omitempty"`
-	CustomBackRef   *int16   `json:"custom_back_ref,omitempty"`
+// ListKind is the character kind tag in Brahmic scripts.
+type ListKind uint8
 
-	// NextChars holds the single-rune entries of `Next`, for allocation-free membership checks.
+const (
+	// ListKindNone is the kind of an entry without a Brahmic list kind.
+	ListKindNone ListKind = iota
+	ListKindAnya
+	ListKindVyanjana
+	ListKindMatra
+	ListKindSvara
+)
+
+// ListMeta holds value-type character metadata (kind + svara linked matra krama index).
+type ListMeta struct {
+	Kind          ListKind
+	MatraKramaIdx int16
+}
+
+// ListMetaEmpty represents a missing list metadata value.
+var ListMetaEmpty = ListMeta{Kind: ListKindNone, MatraKramaIdx: -1}
+
+// ListMetaAnya represents a synthetic `anya` list metadata value.
+var ListMetaAnya = ListMeta{Kind: ListKindAnya, MatraKramaIdx: -1}
+
+// ListMetaOfKind constructs a ListMeta with the given kind and no linked matra.
+func ListMetaOfKind(kind ListKind) ListMeta {
+	return ListMeta{Kind: kind, MatraKramaIdx: -1}
+}
+
+type TextToKramaMap struct {
+	Next          string
+	Krama         []int16
+	FallbackKind  ListKind
+	CustomBackRef *int16
+
+	// NextChars holds the runes of `Next`, for allocation-free membership checks.
 	// Runtime only (set in the ordered entry arrays by `initLookups`, not serialized).
-	NextChars []rune `json:"-"`
+	NextChars []rune
 }
 
 type KramaTextItem struct {
-	Text       string
-	ListArrRef *int16
+	Text          string
+	Kind          ListKind
+	MatraKramaIdx int16
 }
 
 func (k *KramaTextItem) UnmarshalJSON(data []byte) error {
-	var tuple []json.RawMessage
-	if err := json.Unmarshal(data, &tuple); err != nil {
-		return err
-	}
-	if len(tuple) != 2 {
-		return fmt.Errorf("krama_text_arr tuple must have length 2")
-	}
-	if err := json.Unmarshal(tuple[0], &k.Text); err != nil {
-		return err
-	}
-	if string(tuple[1]) != "null" {
-		var ref int16
-		if err := json.Unmarshal(tuple[1], &ref); err != nil {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) > 0 && trimmed[0] == '"' {
+		var text string
+		if err := json.Unmarshal(trimmed, &text); err != nil {
 			return err
 		}
-		k.ListArrRef = &ref
+		*k = KramaTextItem{Text: text, Kind: ListKindNone, MatraKramaIdx: -1}
+		return nil
 	}
+	var tuple []json.RawMessage
+	if err := json.Unmarshal(trimmed, &tuple); err != nil {
+		return err
+	}
+	if len(tuple) < 2 || len(tuple) > 3 {
+		return fmt.Errorf("krama_text_arr tuple must have length 2 or 3, got %d", len(tuple))
+	}
+	var text string
+	if err := json.Unmarshal(tuple[0], &text); err != nil {
+		return err
+	}
+	var kind uint8
+	if err := json.Unmarshal(tuple[1], &kind); err != nil {
+		return err
+	}
+	if kind > uint8(ListKindSvara) {
+		return fmt.Errorf("invalid krama list kind: %d", kind)
+	}
+	matraIdx := int16(-1)
+	if len(tuple) == 3 {
+		if err := json.Unmarshal(tuple[2], &matraIdx); err != nil {
+			return err
+		}
+	}
+	*k = KramaTextItem{Text: text, Kind: ListKind(kind), MatraKramaIdx: matraIdx}
 	return nil
 }
 
 type CustomScriptCharItem struct {
-	Text      string
-	FirstRef  *int16
-	SecondRef *int16
+	Text    string
+	BackRef *int16
+	Kind    ListKind
 }
 
 func (c *CustomScriptCharItem) UnmarshalJSON(data []byte) error {
@@ -72,26 +119,33 @@ func (c *CustomScriptCharItem) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &tuple); err != nil {
 		return err
 	}
-	if len(tuple) != 3 {
-		return fmt.Errorf("custom_script_chars_arr tuple must have length 3")
+	if len(tuple) < 2 || len(tuple) > 3 {
+		return fmt.Errorf("custom_script_chars_arr tuple must have length 2 or 3, got %d", len(tuple))
 	}
-	if err := json.Unmarshal(tuple[0], &c.Text); err != nil {
+	var text string
+	if err := json.Unmarshal(tuple[0], &text); err != nil {
 		return err
 	}
-	if string(tuple[1]) != "null" {
+	var backRef *int16
+	if string(bytes.TrimSpace(tuple[1])) != "null" {
 		var ref int16
 		if err := json.Unmarshal(tuple[1], &ref); err != nil {
 			return err
 		}
-		c.FirstRef = &ref
+		backRef = &ref
 	}
-	if string(tuple[2]) != "null" {
-		var ref int16
-		if err := json.Unmarshal(tuple[2], &ref); err != nil {
+	kind := ListKindNone
+	if len(tuple) == 3 && string(bytes.TrimSpace(tuple[2])) != "null" {
+		var k uint8
+		if err := json.Unmarshal(tuple[2], &k); err != nil {
 			return err
 		}
-		c.SecondRef = &ref
+		if k > uint8(ListKindSvara) {
+			return fmt.Errorf("invalid custom script char kind: %d", k)
+		}
+		kind = ListKind(k)
 	}
+	*c = CustomScriptCharItem{Text: text, BackRef: backRef, Kind: kind}
 	return nil
 }
 
@@ -105,86 +159,62 @@ func (t *TextMapEntry) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &tuple); err != nil {
 		return err
 	}
-	if len(tuple) != 2 {
-		return fmt.Errorf("text map tuple must have length 2")
+	if len(tuple) < 1 || len(tuple) > 5 {
+		return fmt.Errorf("text map tuple must have length 1..5, got %d", len(tuple))
 	}
-	if err := json.Unmarshal(tuple[0], &t.Text); err != nil {
+	var text string
+	if err := json.Unmarshal(tuple[0], &text); err != nil {
 		return err
 	}
-	if err := json.Unmarshal(tuple[1], &t.Value); err != nil {
-		return err
+	var val TextToKramaMap
+	if len(tuple) >= 2 {
+		raw := bytes.TrimSpace(tuple[1])
+		if string(raw) != "null" {
+			if len(raw) > 0 && raw[0] == '[' {
+				if err := json.Unmarshal(raw, &val.Krama); err != nil {
+					return err
+				}
+			} else {
+				var single int16
+				if err := json.Unmarshal(raw, &single); err != nil {
+					return err
+				}
+				val.Krama = []int16{single}
+			}
+		}
 	}
-	return nil
-}
-
-type ListItem struct {
-	Type          string  `json:"type"`
-	KramaRef      []int16 `json:"krama_ref"`
-	MatraKramaRef []int16 `json:"mAtrA_krama_ref,omitempty"`
-
-	// kind is `Type` as an enum (runtime only, set by `initLookups`)
-	kind ListKind
-}
-
-// ListKind is the variant tag (`type`) of a ListItem.
-// Comparing it is cheaper than comparing the `Type` string.
-type ListKind uint8
-
-const (
-	// ListKindNone is the kind of a missing (nil) list item
-	ListKindNone ListKind = iota
-	ListKindAnya
-	ListKindVyanjana
-	ListKindMatra
-	ListKindSvara
-)
-
-func listKindOf(t string) ListKind {
-	switch t {
-	case "anya":
-		return ListKindAnya
-	case "vyanjana":
-		return ListKindVyanjana
-	case "mAtrA":
-		return ListKindMatra
-	case "svara":
-		return ListKindSvara
+	if len(tuple) >= 3 {
+		raw := bytes.TrimSpace(tuple[2])
+		if string(raw) != "null" {
+			if err := json.Unmarshal(raw, &val.Next); err != nil {
+				return err
+			}
+		}
 	}
-	return ListKindNone
-}
-
-// AnyaListItem is a stand-in for list items synthesized at runtime;
-// context consumers only inspect the kind. Must not be mutated.
-var AnyaListItem = ListItem{Type: "anya", KramaRef: []int16{}, kind: ListKindAnya}
-
-// Kind returns the kind of the list item, `ListKindNone` for a nil item.
-func (l *ListItem) Kind() ListKind {
-	if l == nil {
-		return ListKindNone
+	if len(tuple) >= 4 {
+		raw := bytes.TrimSpace(tuple[3])
+		if string(raw) != "null" {
+			var k uint8
+			if err := json.Unmarshal(raw, &k); err != nil {
+				return err
+			}
+			if k > uint8(ListKindSvara) {
+				return fmt.Errorf("invalid fallback_kind: %d", k)
+			}
+			val.FallbackKind = ListKind(k)
+		}
 	}
-	return l.kind
-}
-
-func (l *ListItem) UnmarshalJSON(data []byte) error {
-	type rawListItem struct {
-		Type          string  `json:"type"`
-		KramaRef      []int16 `json:"krama_ref"`
-		MatraKramaRef []int16 `json:"mAtrA_krama_ref"`
+	if len(tuple) >= 5 {
+		raw := bytes.TrimSpace(tuple[4])
+		if string(raw) != "null" {
+			var ref int16
+			if err := json.Unmarshal(raw, &ref); err != nil {
+				return err
+			}
+			val.CustomBackRef = &ref
+		}
 	}
-
-	var raw rawListItem
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return err
-	}
-	if raw.Type == "" {
-		return fmt.Errorf("list item missing type")
-	}
-	if raw.Type == "svara" && len(raw.MatraKramaRef) == 0 {
-		return fmt.Errorf("list item type=svara requires mAtrA_krama_ref")
-	}
-	l.Type = raw.Type
-	l.KramaRef = raw.KramaRef
-	l.MatraKramaRef = raw.MatraKramaRef
+	*t = TextMapEntry{Text: text, Value: val}
 	return nil
 }
 
@@ -202,18 +232,11 @@ const (
 	KramaKindPrefixOnly
 )
 
-// KramaMeta holds flat per-krama metadata for L1-friendly hot-path lookups
-// without chasing ListArrRef -> List -> MatraKramaRef pointers.
+// KramaMeta holds flat per-krama metadata for L1-friendly hot-path lookups.
 type KramaMeta struct {
 	Text          string
 	Kind          ListKind
 	Flags         uint8
-	MatraKramaIdx int16
-}
-
-// ListMeta holds flat per-list metadata (kind + svara matra krama index).
-type ListMeta struct {
-	Kind          ListKind
 	MatraKramaIdx int16
 }
 
@@ -268,9 +291,9 @@ type CompactMapEntry struct {
 	T1Target         uint16
 	OverflowIdx      uint16
 	SingleKrama      int16
-	FallbackListRef  int16
 	FallbackKramaIdx int16
 	CustomBackRef    int16
+	FallbackKind     ListKind
 	Kind             KramaKind
 	Flags            uint8
 }
@@ -289,6 +312,43 @@ func (e CompactMapEntry) NextTarget(r rune, overflow []NextTransitions) int {
 	return -1
 }
 
+// SharedTypingRuntime holds the prebuilt typing-map lookup structures shared across all scripts
+// referencing the same `TypingMapRef`.
+type SharedTypingRuntime struct {
+	Entries             []TextMapEntry
+	Map                 map[string]TextToKramaMap
+	Lookup              map[string]int
+	CharLookup          CharIndexTable
+	CombinedCharLookup  CharIndexTable
+	CompactMap          []CompactMapEntry
+	OverflowTransitions []NextTransitions
+}
+
+func buildSharedTypingRuntime(entries []TextMapEntry, normal *ScriptData) *SharedTypingRuntime {
+	arr := withNextChars(append([]TextMapEntry(nil), entries...))
+	lookup := entriesIndexLookup(arr)
+	var overflow []NextTransitions
+	var normalLookup map[string]int
+	var normalKramas []KramaTextItem
+	if normal != nil {
+		normalLookup = normal.KramaTextLookup
+		normalKramas = normal.KramaTextArr
+	}
+	compact := buildCompactMap(arr, lookup, normalLookup, &overflow)
+	rt := &SharedTypingRuntime{
+		Entries:             arr,
+		Map:                 textEntriesToMap(arr),
+		Lookup:              lookup,
+		CharLookup:          newCharIndexTableFromKeys(len(arr), func(i int) string { return arr[i].Text }),
+		CompactMap:          compact,
+		OverflowTransitions: overflow,
+	}
+	if normal != nil {
+		rt.CombinedCharLookup = buildCombinedCharTable(arr, normalKramas)
+	}
+	return rt
+}
+
 type ScriptData struct {
 	ScriptName string     `json:"script_name"`
 	ScriptID   uint8      `json:"script_id"`
@@ -296,7 +356,7 @@ type ScriptData struct {
 
 	KramaTextArr         []KramaTextItem        `json:"krama_text_arr"`
 	CustomScriptCharsArr []CustomScriptCharItem `json:"custom_script_chars_arr"`
-	List                 []ListItem             `json:"list"`
+	TypingMapRef         string                 `json:"typing_map_ref,omitempty"`
 
 	TextMap              map[string]TextToKramaMap `json:"-"`
 	TypingTextMap        map[string]TextToKramaMap `json:"-"`
@@ -327,12 +387,11 @@ type ScriptData struct {
 	TypingCombinedCharLookup CharIndexTable `json:"-"`
 	// Flat per-krama metadata (text, kind, matra krama index, halant/nuqta flags)
 	KramaMeta []KramaMeta `json:"-"`
-	// Flat per-list metadata (kind, matra krama index)
-	ListMeta []ListMeta `json:"-"`
 	// Compact runtime trie/map tables mirroring TextToKramaMapArr / TypingTextToKramaMapArr
-	CompactMap          []CompactMapEntry `json:"-"`
-	CompactTypingMap    []CompactMapEntry `json:"-"`
-	OverflowTransitions []NextTransitions `json:"-"`
+	CompactMap                []CompactMapEntry `json:"-"`
+	CompactTypingMap          []CompactMapEntry `json:"-"`
+	OverflowTransitions       []NextTransitions `json:"-"`
+	TypingOverflowTransitions []NextTransitions `json:"-"`
 	// index in `TextToKramaMapArr` of a sign written as a consonant + halant (the Tamil anusvAra
 	// ம்), -1 if none. Where the sign cannot be it is that consonant + halant.
 	DeadConsonantSignIndex int `json:"-"`
@@ -341,6 +400,28 @@ type ScriptData struct {
 	Halant         string  `json:"halant,omitempty"`
 	Nuqta          *string `json:"nuqta,omitempty"`
 	SchwaCharacter string  `json:"schwa_character,omitempty"`
+}
+
+func (s *ScriptData) attachSharedTypingRuntime(rt *SharedTypingRuntime) {
+	if rt == nil {
+		s.TypingTextMapEntries = nil
+		s.TypingTextMap = nil
+		s.TypingTextToKramaMapArr = nil
+		s.TypingTextToKramaLookup = nil
+		s.TypingTextToKramaCharLookup = CharIndexTable{}
+		s.TypingCombinedCharLookup = CharIndexTable{}
+		s.CompactTypingMap = nil
+		s.TypingOverflowTransitions = nil
+		return
+	}
+	s.TypingTextMapEntries = rt.Entries
+	s.TypingTextMap = rt.Map
+	s.TypingTextToKramaMapArr = rt.Entries
+	s.TypingTextToKramaLookup = rt.Lookup
+	s.TypingTextToKramaCharLookup = rt.CharLookup
+	s.TypingCombinedCharLookup = rt.CombinedCharLookup
+	s.CompactTypingMap = rt.CompactMap
+	s.TypingOverflowTransitions = rt.OverflowTransitions
 }
 
 func (s *ScriptData) initLookups() {
@@ -357,14 +438,8 @@ func (s *ScriptData) initLookups() {
 		}
 	}
 
-	for i := range s.List {
-		s.List[i].kind = listKindOf(s.List[i].Type)
-	}
-
 	s.TextToKramaMapArr = withNextChars(textMapToSortedEntries(s.TextMap))
-	s.TypingTextToKramaMapArr = withNextChars(typingEntriesForGob(*s))
 	s.TextToKramaLookup = entriesIndexLookup(s.TextToKramaMapArr)
-	s.TypingTextToKramaLookup = entriesIndexLookup(s.TypingTextToKramaMapArr)
 
 	s.KramaTextCharLookup = newCharIndexTableFromKeys(len(s.KramaTextArr), func(i int) string {
 		return s.KramaTextArr[i].Text
@@ -372,19 +447,8 @@ func (s *ScriptData) initLookups() {
 	s.TextToKramaCharLookup = newCharIndexTableFromKeys(len(s.TextToKramaMapArr), func(i int) string {
 		return s.TextToKramaMapArr[i].Text
 	})
-	s.TypingTextToKramaCharLookup = newCharIndexTableFromKeys(len(s.TypingTextToKramaMapArr), func(i int) string {
-		return s.TypingTextToKramaMapArr[i].Text
-	})
 
-	// Flat ListMeta and KramaMeta tables
-	s.ListMeta = make([]ListMeta, len(s.List))
-	for i := range s.List {
-		matraIdx := int16(-1)
-		if s.List[i].kind == ListKindSvara && len(s.List[i].MatraKramaRef) > 0 {
-			matraIdx = s.List[i].MatraKramaRef[0]
-		}
-		s.ListMeta[i] = ListMeta{Kind: s.List[i].kind, MatraKramaIdx: matraIdx}
-	}
+	// Flat KramaMeta table
 	s.KramaMeta = make([]KramaMeta, len(s.KramaTextArr))
 	hasNuqta := s.ScriptType == ScriptTypeBrahmic && s.Nuqta != nil
 	nuqtaStr := ""
@@ -392,12 +456,6 @@ func (s *ScriptData) initLookups() {
 		nuqtaStr = *s.Nuqta
 	}
 	for i, item := range s.KramaTextArr {
-		lm := ListMeta{Kind: ListKindNone, MatraKramaIdx: -1}
-		if item.ListArrRef != nil {
-			if ref := int(*item.ListArrRef); ref >= 0 && ref < len(s.ListMeta) {
-				lm = s.ListMeta[ref]
-			}
-		}
 		var flags uint8
 		if s.ScriptType == ScriptTypeBrahmic && s.Halant != "" && item.Text == s.Halant {
 			flags |= KramaFlagHalant
@@ -407,9 +465,9 @@ func (s *ScriptData) initLookups() {
 		}
 		s.KramaMeta[i] = KramaMeta{
 			Text:          item.Text,
-			Kind:          lm.Kind,
+			Kind:          item.Kind,
 			Flags:         flags,
-			MatraKramaIdx: lm.MatraKramaIdx,
+			MatraKramaIdx: item.MatraKramaIdx,
 		}
 	}
 
@@ -417,11 +475,17 @@ func (s *ScriptData) initLookups() {
 	// then tagged direct krama indices, then '~' as skip if not present in either.
 	s.CombinedCharLookup = buildCombinedCharTable(s.TextToKramaMapArr, s.KramaTextArr)
 
-	// Compact trie/map tables
+	// Compact trie/map table for text_to_krama_map
 	var overflow []NextTransitions
 	s.CompactMap = buildCompactMap(s.TextToKramaMapArr, s.TextToKramaLookup, s.KramaTextLookup, &overflow)
-	s.CompactTypingMap = buildCompactMap(s.TypingTextToKramaMapArr, s.TypingTextToKramaLookup, nil, &overflow)
 	s.OverflowTransitions = overflow
+
+	// Build typing lookups inline only if entries are present and not yet attached via shared runtime
+	if len(s.TypingTextMapEntries) > 0 || len(s.TypingTextMap) > 0 {
+		entries := typingEntriesForGob(*s)
+		rt := buildSharedTypingRuntime(entries, nil)
+		s.attachSharedTypingRuntime(rt)
+	}
 
 	s.DeadConsonantSignIndex = s.deadConsonantSignIndex()
 }
@@ -495,10 +559,6 @@ func buildCompactMap(
 				kind = KramaKindPrefixOnly
 			}
 		}
-		fallbackListRef := int16(-1)
-		if m.FallbackListRef != nil {
-			fallbackListRef = *m.FallbackListRef
-		}
 		customBackRef := int16(-1)
 		if m.CustomBackRef != nil {
 			customBackRef = *m.CustomBackRef
@@ -544,9 +604,9 @@ func buildCompactMap(
 			T1Target:         t1Target,
 			OverflowIdx:      overflowIdx,
 			SingleKrama:      singleKrama,
-			FallbackListRef:  fallbackListRef,
 			FallbackKramaIdx: fallbackKramaIdx,
 			CustomBackRef:    customBackRef,
+			FallbackKind:     m.FallbackKind,
 			Kind:             kind,
 			Flags:            flags,
 		}
@@ -561,13 +621,10 @@ func (s *ScriptData) deadConsonantSignIndex() int {
 		return -1
 	}
 	kindOf := func(kramaIdx int) ListKind {
-		if kramaIdx < 0 || kramaIdx >= len(s.KramaTextArr) || s.KramaTextArr[kramaIdx].ListArrRef == nil {
+		if kramaIdx < 0 || kramaIdx >= len(s.KramaTextArr) {
 			return ListKindNone
 		}
-		if ref := int(*s.KramaTextArr[kramaIdx].ListArrRef); ref >= 0 && ref < len(s.List) {
-			return s.List[ref].Kind()
-		}
-		return ListKindNone
+		return s.KramaTextArr[kramaIdx].Kind
 	}
 	for i, entry := range s.TextToKramaMapArr {
 		krama := entry.Value.Krama
@@ -585,20 +642,14 @@ func (s *ScriptData) deadConsonantSignIndex() int {
 	return -1
 }
 
-// withNextChars fills `NextChars` of each entry (entries are copies, the source maps are untouched)
+// withNextChars fills `NextChars` of each entry from `Next`.
 func withNextChars(entries []TextMapEntry) []TextMapEntry {
 	for i := range entries {
 		next := entries[i].Value.Next
 		if len(next) == 0 {
 			continue
 		}
-		chars := make([]rune, 0, len(next))
-		for _, n := range next {
-			if r, ok := singleRune(n); ok {
-				chars = append(chars, r)
-			}
-		}
-		entries[i].Value.NextChars = chars
+		entries[i].Value.NextChars = []rune(next)
 	}
 	return entries
 }
@@ -645,9 +696,8 @@ type scriptDataGob struct {
 
 	KramaTextArr         []kramaTextItemGob
 	CustomScriptCharsArr []customScriptCharItemGob
-	List                 []ListItem
 	TextMapEntries       []textMapEntryGob
-	TypingTextEntries    []textMapEntryGob
+	TypingMapRef         string
 
 	SchwaProperty  bool
 	Halant         string
@@ -656,26 +706,33 @@ type scriptDataGob struct {
 }
 
 type kramaTextItemGob struct {
-	Text       string
-	ListArrRef int16
+	Text          string
+	Kind          ListKind
+	MatraKramaIdx int16
 }
 
 type customScriptCharItemGob struct {
-	Text      string
-	FirstRef  int16
-	SecondRef int16
+	Text    string
+	BackRef int16
+	Kind    ListKind
 }
 
 type textToKramaMapGob struct {
-	Next            []string
-	Krama           []int16
-	FallbackListRef int16
-	CustomBackRef   int16
+	Next          string
+	Krama         []int16
+	FallbackKind  ListKind
+	CustomBackRef int16
 }
 
 type textMapEntryGob struct {
 	Text  string
 	Value textToKramaMapGob
+}
+
+// TypingMapBlobEntry holds one deduplicated shared typing map in `script_data.gob`.
+type TypingMapBlobEntry struct {
+	Ref     string
+	Entries []textMapEntryGob
 }
 
 const missingRefSentinel int16 = -1
@@ -699,8 +756,9 @@ func kramaTextArrToGob(items []KramaTextItem) []kramaTextItemGob {
 	out := make([]kramaTextItemGob, 0, len(items))
 	for _, item := range items {
 		out = append(out, kramaTextItemGob{
-			Text:       item.Text,
-			ListArrRef: refToGob(item.ListArrRef),
+			Text:          item.Text,
+			Kind:          item.Kind,
+			MatraKramaIdx: item.MatraKramaIdx,
 		})
 	}
 	return out
@@ -710,8 +768,9 @@ func kramaTextArrFromGob(items []kramaTextItemGob) []KramaTextItem {
 	out := make([]KramaTextItem, 0, len(items))
 	for _, item := range items {
 		out = append(out, KramaTextItem{
-			Text:       item.Text,
-			ListArrRef: refFromGob(item.ListArrRef),
+			Text:          item.Text,
+			Kind:          item.Kind,
+			MatraKramaIdx: item.MatraKramaIdx,
 		})
 	}
 	return out
@@ -721,9 +780,9 @@ func customScriptCharsToGob(items []CustomScriptCharItem) []customScriptCharItem
 	out := make([]customScriptCharItemGob, 0, len(items))
 	for _, item := range items {
 		out = append(out, customScriptCharItemGob{
-			Text:      item.Text,
-			FirstRef:  refToGob(item.FirstRef),
-			SecondRef: refToGob(item.SecondRef),
+			Text:    item.Text,
+			BackRef: refToGob(item.BackRef),
+			Kind:    item.Kind,
 		})
 	}
 	return out
@@ -733,9 +792,9 @@ func customScriptCharsFromGob(items []customScriptCharItemGob) []CustomScriptCha
 	out := make([]CustomScriptCharItem, 0, len(items))
 	for _, item := range items {
 		out = append(out, CustomScriptCharItem{
-			Text:      item.Text,
-			FirstRef:  refFromGob(item.FirstRef),
-			SecondRef: refFromGob(item.SecondRef),
+			Text:    item.Text,
+			BackRef: refFromGob(item.BackRef),
+			Kind:    item.Kind,
 		})
 	}
 	return out
@@ -745,10 +804,10 @@ func textEntryToGob(entry TextMapEntry) textMapEntryGob {
 	return textMapEntryGob{
 		Text: entry.Text,
 		Value: textToKramaMapGob{
-			Next:            entry.Value.Next,
-			Krama:           entry.Value.Krama,
-			FallbackListRef: refToGob(entry.Value.FallbackListRef),
-			CustomBackRef:   refToGob(entry.Value.CustomBackRef),
+			Next:          entry.Value.Next,
+			Krama:         entry.Value.Krama,
+			FallbackKind:  entry.Value.FallbackKind,
+			CustomBackRef: refToGob(entry.Value.CustomBackRef),
 		},
 	}
 }
@@ -757,10 +816,10 @@ func textEntryFromGob(entry textMapEntryGob) TextMapEntry {
 	return TextMapEntry{
 		Text: entry.Text,
 		Value: TextToKramaMap{
-			Next:            entry.Value.Next,
-			Krama:           entry.Value.Krama,
-			FallbackListRef: refFromGob(entry.Value.FallbackListRef),
-			CustomBackRef:   refFromGob(entry.Value.CustomBackRef),
+			Next:          entry.Value.Next,
+			Krama:         entry.Value.Krama,
+			FallbackKind:  entry.Value.FallbackKind,
+			CustomBackRef: refFromGob(entry.Value.CustomBackRef),
 		},
 	}
 }
@@ -794,7 +853,6 @@ func typingEntriesForGob(s ScriptData) []TextMapEntry {
 
 func (s ScriptData) GobEncode() ([]byte, error) {
 	textEntries := textMapToSortedEntries(s.TextMap)
-	typingEntries := typingEntriesForGob(s)
 
 	wire := scriptDataGob{
 		ScriptName:           s.ScriptName,
@@ -802,9 +860,8 @@ func (s ScriptData) GobEncode() ([]byte, error) {
 		ScriptType:           s.ScriptType,
 		KramaTextArr:         kramaTextArrToGob(s.KramaTextArr),
 		CustomScriptCharsArr: customScriptCharsToGob(s.CustomScriptCharsArr),
-		List:                 s.List,
 		TextMapEntries:       textEntriesToGob(textEntries),
-		TypingTextEntries:    textEntriesToGob(typingEntries),
+		TypingMapRef:         s.TypingMapRef,
 		SchwaProperty:        s.SchwaProperty,
 		Halant:               s.Halant,
 		Nuqta:                s.Nuqta,
@@ -829,10 +886,8 @@ func (s *ScriptData) GobDecode(data []byte) error {
 		ScriptType:           wire.ScriptType,
 		KramaTextArr:         kramaTextArrFromGob(wire.KramaTextArr),
 		CustomScriptCharsArr: customScriptCharsFromGob(wire.CustomScriptCharsArr),
-		List:                 wire.List,
+		TypingMapRef:         wire.TypingMapRef,
 		TextMap:              textEntriesToMap(textEntriesFromGob(wire.TextMapEntries)),
-		TypingTextMap:        textEntriesToMap(textEntriesFromGob(wire.TypingTextEntries)),
-		TypingTextMapEntries: textEntriesFromGob(wire.TypingTextEntries),
 		SchwaProperty:        wire.SchwaProperty,
 		Halant:               wire.Halant,
 		Nuqta:                wire.Nuqta,
@@ -850,9 +905,8 @@ func (s *ScriptData) UnmarshalJSON(data []byte) error {
 
 		KramaTextArr         []KramaTextItem        `json:"krama_text_arr"`
 		TextToKramaMap       []TextMapEntry         `json:"text_to_krama_map"`
-		TypingTextToKramaMap []TextMapEntry         `json:"typing_text_to_krama_map"`
+		TypingMapRef         string                 `json:"typing_map_ref"`
 		CustomScriptCharsArr []CustomScriptCharItem `json:"custom_script_chars_arr"`
-		List                 []ListItem             `json:"list"`
 
 		SchwaProperty  bool    `json:"schwa_property"`
 		Halant         string  `json:"halant"`
@@ -872,10 +926,6 @@ func (s *ScriptData) UnmarshalJSON(data []byte) error {
 	if err != nil {
 		return fmt.Errorf("text_to_krama_map: %w", err)
 	}
-	typingMap, err := convertTextMap(wire.TypingTextToKramaMap)
-	if err != nil {
-		return fmt.Errorf("typing_text_to_krama_map: %w", err)
-	}
 
 	*s = ScriptData{
 		ScriptName:           wire.ScriptName,
@@ -883,10 +933,8 @@ func (s *ScriptData) UnmarshalJSON(data []byte) error {
 		ScriptType:           wire.ScriptType,
 		KramaTextArr:         wire.KramaTextArr,
 		CustomScriptCharsArr: wire.CustomScriptCharsArr,
-		List:                 wire.List,
+		TypingMapRef:         wire.TypingMapRef,
 		TextMap:              textMap,
-		TypingTextMap:        typingMap,
-		TypingTextMapEntries: wire.TypingTextToKramaMap,
 		SchwaProperty:        wire.SchwaProperty,
 		Halant:               wire.Halant,
 		Nuqta:                wire.Nuqta,
@@ -1013,7 +1061,8 @@ type ScriptDataEntry struct {
 }
 
 type ScriptDataBlob struct {
-	Entries []ScriptDataEntry
+	Entries    []ScriptDataEntry
+	TypingMaps []TypingMapBlobEntry
 }
 
 type CustomOptionEntry struct {
@@ -1042,7 +1091,7 @@ type ScriptListBlob struct {
 	ScriptAlternatesMap []StringKV
 }
 
-func NewScriptDataBlob(input map[string]ScriptData) ScriptDataBlob {
+func NewScriptDataBlob(input map[string]ScriptData, typingMaps map[string][]TextMapEntry) ScriptDataBlob {
 	keys := make([]string, 0, len(input))
 	for key := range input {
 		keys = append(keys, key)
@@ -1055,21 +1104,50 @@ func NewScriptDataBlob(input map[string]ScriptData) ScriptDataBlob {
 		data.initLookups()
 		entries = append(entries, ScriptDataEntry{Name: key, Data: data})
 	}
-	return ScriptDataBlob{Entries: entries}
+
+	tKeys := make([]string, 0, len(typingMaps))
+	for ref := range typingMaps {
+		tKeys = append(tKeys, ref)
+	}
+	sort.Strings(tKeys)
+
+	tEntries := make([]TypingMapBlobEntry, 0, len(tKeys))
+	for _, ref := range tKeys {
+		tEntries = append(tEntries, TypingMapBlobEntry{
+			Ref:     ref,
+			Entries: textEntriesToGob(typingMaps[ref]),
+		})
+	}
+	return ScriptDataBlob{Entries: entries, TypingMaps: tEntries}
+}
+
+func (b *ScriptDataBlob) BuildRuntimeMap() map[string]*ScriptData {
+	out := make(map[string]*ScriptData, len(b.Entries))
+	for i := range b.Entries {
+		out[b.Entries[i].Name] = &b.Entries[i].Data
+	}
+	normal := out["Normal"]
+	shared := make(map[string]*SharedTypingRuntime, len(b.TypingMaps))
+	for _, tm := range b.TypingMaps {
+		shared[tm.Ref] = buildSharedTypingRuntime(textEntriesFromGob(tm.Entries), normal)
+	}
+	for _, data := range out {
+		if data.TypingMapRef != "" {
+			if rt, ok := shared[data.TypingMapRef]; ok {
+				data.attachSharedTypingRuntime(rt)
+			}
+		} else if normal != nil {
+			data.InitTypingLookups(normal)
+		}
+	}
+	return out
 }
 
 func (b ScriptDataBlob) ToMap() map[string]ScriptData {
-	out := make(map[string]ScriptData, len(b.Entries))
-	for _, entry := range b.Entries {
-		data := entry.Data
-		data.initLookups()
-		out[entry.Name] = data
-	}
-	if normal, ok := out["Normal"]; ok {
-		for name, data := range out {
-			data.InitTypingLookups(&normal)
-			out[name] = data
-		}
+	ptrMap := b.BuildRuntimeMap()
+	out := make(map[string]ScriptData, len(ptrMap))
+	for name, data := range ptrMap {
+		out[name] = *data
 	}
 	return out
 }

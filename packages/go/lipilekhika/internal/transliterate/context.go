@@ -222,18 +222,14 @@ func (ctx *transliterateCtx) emitPendingSchwa(itemText string, itemKind scriptda
 // the vyanjana takes the halant.
 //
 // It returns `true` when the item (the mAtrA) was written to the result here
-func (ctx *transliterateCtx) joinToPrevVyanjana(itemText string, itemList *scriptdata.ListItem) bool {
-	itemKind := itemList.Kind()
+func (ctx *transliterateCtx) joinToPrevVyanjana(itemText string, itemMeta scriptdata.ListMeta) bool {
+	itemKind := itemMeta.Kind
 	prevIsVyanjana := ctx.prevCtx.lastIsVyanjana()
 	if prevIsVyanjana &&
 		(itemKind == scriptdata.ListKindMatra || itemKind == scriptdata.ListKindSvara) {
 		linkedMatra := itemText
 		if itemKind == scriptdata.ListKindSvara {
-			kr := -1
-			if len(itemList.MatraKramaRef) > 0 {
-				kr = int(itemList.MatraKramaRef[0])
-			}
-			linkedMatra = kramaTextOrEmpty(ctx.toData, kr)
+			linkedMatra = kramaTextOrEmpty(ctx.toData, int(itemMeta.MatraKramaIdx))
 		}
 		if ctx.resultEndsWithTaExtSuperscript() {
 			ctx.result.emitPiecesWithReorder([]string{linkedMatra}, ctx.toData.Halant, true)
@@ -261,7 +257,7 @@ func (ctx *transliterateCtx) joinToPrevVyanjana(itemText string, itemList *scrip
 func (ctx *transliterateCtx) updatePrevContext(
 	itemText string,
 	itemKind scriptdata.ListKind,
-	next []string,
+	hasNext bool,
 	emitsTaExtSuperscriptTail bool,
 ) {
 	isNuqta := ctx.hasNuqta && itemText == ctx.brahmicNuqta
@@ -271,7 +267,7 @@ func (ctx *transliterateCtx) updatePrevContext(
 	}
 	// custom typing mode context clear logic
 	// only clear context if there are no next characters
-	if len(next) == 0 &&
+	if !hasNext &&
 		// the case below is to enable typing of _, ' (Vedic svara chihnas too)
 		!(ctx.isToTamilExt && (emitsTaExtSuperscriptTail || isTaExtSuperscriptTail(ctx.result.lastChar()))) &&
 		// do not clear the context only if case where the current added element is a vyanjana
@@ -286,17 +282,16 @@ func (ctx *transliterateCtx) updatePrevContext(
 // (the inherent vowel, the halant, or the item itself as a mAtrA), then adds the item to the
 // context.
 //
-//   - `itemText`: text of the current item (stored in the context), `itemList` its list item (type)
-//   - `next`: the keys that can follow the item (typing mode: the context is kept while more keys
-//     can follow)
+//   - `itemText`: text of the current item (stored in the context), `itemMeta` its kind/matra info
+//   - `hasNext`: whether more keys can follow the item (typing mode: context is kept while true)
 //
 // It returns `true` when the current write already handled concatenation/reordering.
 func (ctx *transliterateCtx) prevContextCleanup(
 	itemText string,
-	itemList *scriptdata.ListItem,
-	next []string,
+	itemMeta scriptdata.ListMeta,
+	hasNext bool,
 ) bool {
-	return ctx.prevContextCleanupExt(itemText, itemList, next, false)
+	return ctx.prevContextCleanupExt(itemText, itemMeta, hasNext, false)
 }
 
 // prevContextCleanupExt is prevContextCleanup with `emitsTaExtSuperscriptTail`: the text of the
@@ -305,11 +300,11 @@ func (ctx *transliterateCtx) prevContextCleanup(
 // Vedic svara typed next goes before it.
 func (ctx *transliterateCtx) prevContextCleanupExt(
 	itemText string,
-	itemList *scriptdata.ListItem,
-	next []string,
+	itemMeta scriptdata.ListMeta,
+	hasNext bool,
 	emitsTaExtSuperscriptTail bool,
 ) bool {
-	itemKind := itemList.Kind()
+	itemKind := itemMeta.Kind
 	if itemKind == scriptdata.ListKindAnya {
 		ctx.clearContextAfterMatra()
 	}
@@ -318,9 +313,9 @@ func (ctx *transliterateCtx) prevContextCleanupExt(
 	case modeBrahmicToOther:
 		ctx.emitPendingSchwa(itemText, itemKind)
 	case modeOtherToBrahmic:
-		resultConcat = ctx.joinToPrevVyanjana(itemText, itemList)
+		resultConcat = ctx.joinToPrevVyanjana(itemText, itemMeta)
 	}
-	ctx.updatePrevContext(itemText, itemKind, next, emitsTaExtSuperscriptTail)
+	ctx.updatePrevContext(itemText, itemKind, hasNext, emitsTaExtSuperscriptTail)
 	return resultConcat
 }
 
@@ -336,6 +331,6 @@ func (ctx *transliterateCtx) flushPrevContext() {
 	case modeBrahmicToOther:
 		ctx.emitPendingSchwa("", scriptdata.ListKindNone)
 	case modeOtherToBrahmic:
-		ctx.joinToPrevVyanjana("", nil)
+		ctx.joinToPrevVyanjana("", scriptdata.ListMetaEmpty)
 	}
 }

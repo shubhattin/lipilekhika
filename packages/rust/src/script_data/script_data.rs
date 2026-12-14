@@ -4,7 +4,7 @@ use crate::scripts::ScriptListEnum;
 
 use super::blob::{CustomChars, get_lipi_data, hash_lookup};
 use super::char_table::{CharIndexTable, CharIndexTableU8, DIRECT_KRAMA_FLAG};
-use super::schema::{CompactMapEntry, KramaMeta, ListKind, ListMeta, MapTable};
+use super::schema::{CompactMapEntry, KramaMeta, ListKind, MapTable};
 
 /// The data of a script, read in place from the embedded `lipi_data.bin` (see `blob.rs`):
 /// every field is a view of it, the lookup tables included (built ahead of time by
@@ -49,8 +49,6 @@ pub struct CommonScriptAttr {
     pub krama_text_blob: &'static str,
     /// Per krama entry: its text, `ListKind`, svara mAtrA, halant flag (`krama_text_arr`)
     pub krama_meta: &'static [KramaMeta],
-    /// Per `list` entry
-    pub list_meta: &'static [ListMeta],
 }
 
 #[derive(Debug)]

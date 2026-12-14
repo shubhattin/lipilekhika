@@ -41,7 +41,7 @@ func signHasBase(s *scriptdata.ScriptData, cursor *inputCursor, index int) bool 
 			}
 		}
 	}
-	switch kramaListItem(s, kramaIndex).Kind() {
+	switch kramaKind(s, kramaIndex) {
 	case scriptdata.ListKindVyanjana, scriptdata.ListKindSvara, scriptdata.ListKindMatra:
 		return true
 	}
@@ -141,7 +141,7 @@ func (ctx *transliterateCtx) scanLongestMatchWithTaExtSkip(textIndex int) (match
 		if checkVowelRetraction && len(potentialMatch.Krama) > 0 {
 			kramaID := potentialMatch.Krama[0]
 			if kramaID >= 0 {
-				kind := kramaListItem(ctx.toData, int(kramaID)).Kind()
+				kind := kramaKind(ctx.toData, int(kramaID))
 				isSingleVowel := len(potentialMatch.Krama) == 1 &&
 					(kind == scriptdata.ListKindSvara || kind == scriptdata.ListKindMatra)
 				if isSingleVowel {
@@ -188,10 +188,11 @@ func (ctx *transliterateCtx) scanLongestMatch(ch rune, textIndex int) (matchInde
 		return -1, -1, false
 	}
 	compactMap := lookupData.CompactMap
+	overflow := lookupData.OverflowTransitions
 	if useTypingMap {
 		compactMap = lookupData.CompactTypingMap
+		overflow = lookupData.TypingOverflowTransitions
 	}
-	overflow := lookupData.OverflowTransitions
 	toMeta := ctx.toData.KramaMeta
 
 	scanUnits := 0
