@@ -2,8 +2,8 @@ use core::ops::Deref;
 
 use crate::scripts::ScriptListEnum;
 
-use super::blob::{CustomChars, Overflow, get_lipi_data, hash_lookup};
-use super::char_table::CharIndexTable;
+use super::blob::{CustomChars, get_lipi_data, hash_lookup};
+use super::char_table::{CharIndexTable, CharIndexTableU8, DIRECT_KRAMA_FLAG};
 use super::schema::{CompactMapEntry, KramaMeta, ListKind, ListMeta, MapTable};
 
 /// The data of a script, read in place from the embedded `lipi_data.bin` (see `blob.rs`):
@@ -17,10 +17,8 @@ pub struct CommonScriptAttr {
     pub typing_text_to_krama_map: MapTable,
     pub custom_script_chars_arr: CustomChars,
 
-    pub krama_text_char_lookup: CharIndexTable,
-    pub text_to_krama_char_lookup: CharIndexTable,
-    pub typing_text_to_krama_char_lookup: CharIndexTable,
-    /// Combined single-char lookup for non-typing transliteration:
+    pub krama_text_char_lookup: CharIndexTableU8,
+    /// Combined single-char lookup for non-typing transliteration (also serves map-only lookups):
     /// - `0..DIRECT_KRAMA_FLAG`: index in `text_to_krama_map`
     /// - `DIRECT_KRAMA_FLAG..SKIP_CHAR_TAG`: direct index in `krama_text_arr` (low 15 bits)
     /// - `SKIP_CHAR_TAG`: passthrough skip char
@@ -34,18 +32,16 @@ pub struct CommonScriptAttr {
     pub typing_combined_char_lookup: CharIndexTable,
     /// text -> first index, of the texts of more than one character (or none): one character
     /// is looked up in the char tables
-    pub(super) krama_hash: &'static [u16],
-    pub(super) map_hash: &'static [u16],
-    pub(super) typing_hash: &'static [u16],
+    pub(super) krama_hash: &'static [u8],
+    pub(super) map_hash: &'static [u8],
+    pub(super) typing_hash: &'static [u8],
     /// text -> first index, of all the texts
-    pub(super) custom_hash: &'static [u16],
+    pub(super) custom_hash: &'static [u8],
 
     /// The hot fields of `text_to_krama_map`
     pub compact_map: &'static [CompactMapEntry],
     /// The hot fields of `typing_text_to_krama_map`
     pub compact_typing_map: &'static [CompactMapEntry],
-    /// Overflow transitions for `CompactMapEntry` items with >2 outgoing transitions.
-    pub overflow_transitions: Overflow,
     /// Index in `text_to_krama_map` of a sign written as a consonant + halant (the Tamil
     /// anusvAra ம்). Where the sign cannot be it is that consonant + halant.
     pub dead_consonant_sign_index: Option<usize>,
@@ -112,43 +108,35 @@ impl ScriptData {
     pub fn krama_texts(&self) -> impl Iterator<Item = (&'static str, Option<ListKind>)> + '_ {
         (0..self.krama_meta.len()).map(|i| {
             let m = self.krama_meta[i];
-            let start = m.text_offset as usize;
-            (
-                &self.krama_text_blob[start..start + m.text_len as usize],
-                m.kind,
-            )
+            let start = m.text_offset();
+            (&self.krama_text_blob[start..start + m.text_len()], m.kind())
         })
     }
 
     /// The first index of `text` in the (typing) text to krama map
     #[inline]
     pub fn text_to_krama_map_index(&self, text: &str, use_typing_map: bool) -> Option<usize> {
-        let (map, hash, chars) = if use_typing_map {
-            (
-                &self.typing_text_to_krama_map,
-                self.typing_hash,
-                &self.typing_text_to_krama_char_lookup,
-            )
-        } else {
-            (
-                &self.text_to_krama_map,
-                self.map_hash,
-                &self.text_to_krama_char_lookup,
-            )
-        };
         match single_char(text) {
-            Some(ch) => chars.get(ch),
-            None => hash_lookup(hash, text, |i| map.text(i)),
+            Some(ch) => self.text_to_krama_map_char_index(ch, use_typing_map),
+            None => {
+                let (map, hash) = if use_typing_map {
+                    (&self.typing_text_to_krama_map, self.typing_hash)
+                } else {
+                    (&self.text_to_krama_map, self.map_hash)
+                };
+                hash_lookup(hash, text, |i| map.text(i))
+            }
         }
     }
 
     #[inline]
     pub fn text_to_krama_map_char_index(&self, ch: char, use_typing_map: bool) -> Option<usize> {
-        if use_typing_map {
-            self.typing_text_to_krama_char_lookup.get(ch)
+        let v = if use_typing_map {
+            self.typing_combined_char_lookup.get_raw(ch)
         } else {
-            self.text_to_krama_char_lookup.get(ch)
-        }
+            self.combined_char_lookup.get_raw(ch)
+        };
+        (v < DIRECT_KRAMA_FLAG).then_some(v as usize)
     }
 
     pub fn custom_script_char_index_of_text(&self, text: &str) -> Option<usize> {
@@ -174,10 +162,10 @@ impl ScriptData {
     #[inline(always)]
     fn krama_text_static(&self, idx: usize) -> &'static str {
         let meta = self.krama_meta[idx];
-        let start = meta.text_offset as usize;
+        let start = meta.text_offset();
         let blob: &'static str = self.krama_text_blob;
         // SAFETY: checked at load (`blob::check_texts`): in bounds, on char boundaries.
-        unsafe { blob.get_unchecked(start..start + meta.text_len as usize) }
+        unsafe { blob.get_unchecked(start..start + meta.text_len()) }
     }
 }
 

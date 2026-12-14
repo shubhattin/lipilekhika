@@ -1,18 +1,41 @@
 // Shared by every WASM binding (base64, `.wasm` module import, manual init):
 // the calls into the wasm-bindgen glue once the module is initialized.
 import {
-  transliterate_no_options,
-  transliterate_with_options,
-  transliterate_many_no_options,
-  transliterate_many_with_options,
+  transliterate_str,
+  transliterate_many,
   wasm_in_buf,
   wasm_out_ptr_addr,
   wasm_transliterate_buf,
   type InitOutput
 } from './pkg/lipilekhika_wasm.js';
+import custom_options_json from '../src/custom_options.json';
 import type { TransliterationOptions, TransliterateInput, TransliterateOutput } from '../src/types';
 import { script_list_obj } from '../src/utils/lang_list';
 import { to_well_formed } from '../src/utils/validate_input';
+
+/** Bitmask index for each custom option key, matching Rust's `CustomOptions::KEYS` order. */
+const OPTION_BIT_BY_KEY: Record<string, number> = Object.fromEntries(
+  Object.keys(custom_options_json).map((key, index) => [key, 1 << index])
+);
+
+function encodeTransOptions(trans_options?: TransliterationOptions | null): number {
+  if (trans_options == null) return 0;
+  let mask = 0;
+  for (const key in trans_options) {
+    if (!Object.hasOwn(trans_options, key)) continue;
+    const bit = OPTION_BIT_BY_KEY[key];
+    if (bit === undefined) {
+      throw new Error(`unknown trans_options key: ${key}`);
+    }
+    const value = trans_options[key as keyof TransliterationOptions];
+    if (value === undefined) continue;
+    if (typeof value !== 'boolean') {
+      throw new TypeError('trans_options value must be a boolean');
+    }
+    if (value) mask |= bit;
+  }
+  return mask;
+}
 
 /** What a binding gives to the public `transliterate_wasm` / `preloadWasm` wrappers. */
 export type WasmBackend = {
@@ -137,12 +160,12 @@ function packStrings(texts: readonly string[]): { joined: string; offsets: Uint3
   return { joined: parts.join(''), offsets };
 }
 
-function transliterateOneFast(text: string, fromId: number, toId: number): string {
+function transliterateOne(text: string, fromId: number, toId: number, optionsMask: number): string {
   const len = text.length;
   if (len === 0) return '';
   const maxBytes = len * 3;
   if (wasmMemory === null || maxBytes > MAX_SCRATCH_BYTES) {
-    return transliterate_no_options(text, fromId, toId);
+    return transliterate_str(text, fromId, toId, optionsMask);
   }
   if (maxBytes > scratchInCap) {
     const nextCap = Math.min(MAX_SCRATCH_BYTES, Math.max(4096, maxBytes));
@@ -153,9 +176,9 @@ function transliterateOneFast(text: string, fromId: number, toId: number): strin
     getMemU8();
   }
   const written = utf8Encoder.encodeInto(text, cachedInView!).written;
-  const outLen = wasm_transliterate_buf(written, fromId, toId) >>> 0;
+  const outLen = wasm_transliterate_buf(written, fromId, toId, optionsMask) >>> 0;
   if (outLen === 0xffffffff) {
-    return transliterate_no_options(text, fromId, toId);
+    return transliterate_str(text, fromId, toId, optionsMask);
   }
   if (outLen === 0) return '';
   const outMem = getMemU8();
@@ -163,36 +186,21 @@ function transliterateOneFast(text: string, fromId: number, toId: number): strin
   return decodeUtf8(outMem.subarray(outPtr, outPtr + outLen));
 }
 
-function transliterateOne(
-  text: string,
-  fromId: number,
-  toId: number,
-  trans_options?: TransliterationOptions | null
-): string {
-  if (trans_options == null) {
-    return transliterateOneFast(text, fromId, toId);
-  }
-  return transliterate_with_options(text, fromId, toId, trans_options);
-}
-
 function transliterateMany(
   texts: readonly string[],
   fromId: number,
   toId: number,
-  trans_options?: TransliterationOptions | null
+  optionsMask: number
 ): string[] {
   if (texts.length === 0) {
     return [];
   }
   if (texts.length === 1) {
-    return [transliterateOne(texts[0], fromId, toId, trans_options)];
+    return [transliterateOne(texts[0], fromId, toId, optionsMask)];
   }
 
   const { joined, offsets } = packStrings(texts);
-  if (trans_options == null) {
-    return transliterate_many_no_options(joined, offsets, fromId, toId);
-  }
-  return transliterate_many_with_options(joined, offsets, fromId, toId, trans_options);
+  return transliterate_many(joined, offsets, fromId, toId, optionsMask);
 }
 
 function transliterateSync<T extends TransliterateInput>(
@@ -203,10 +211,11 @@ function transliterateSync<T extends TransliterateInput>(
 ): TransliterateOutput<T> {
   const fromId = scriptId(from);
   const toId = scriptId(to);
+  const optionsMask = encodeTransOptions(trans_options);
   if (typeof text === 'string') {
-    return transliterateOne(text, fromId, toId, trans_options) as TransliterateOutput<T>;
+    return transliterateOne(text, fromId, toId, optionsMask) as TransliterateOutput<T>;
   }
-  return transliterateMany(text, fromId, toId, trans_options) as TransliterateOutput<T>;
+  return transliterateMany(text, fromId, toId, optionsMask) as TransliterateOutput<T>;
 }
 
 /**

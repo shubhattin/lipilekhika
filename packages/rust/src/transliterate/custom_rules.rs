@@ -43,6 +43,51 @@ fn get_rule_replace_text(rule: &Rule, script_data: &ScriptData) -> String {
         }
     }
 }
+/// Finds the first byte index of `needle` in `haystack` (both valid UTF-8).
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    let first = needle[0];
+    let last_start = haystack.len() - needle.len();
+    let mut i = 0;
+    while i <= last_start {
+        if haystack[i] == first && haystack[i..i + needle.len()] == *needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Replaces every non-overlapping occurrence of `pat` in `text` with `rep`, borrowing `text`
+/// unchanged when `pat` does not occur.
+fn replace_all_cow<'a>(text: Cow<'a, str>, pat: &str, rep: &str) -> Cow<'a, str> {
+    let hay = text.as_bytes();
+    let needle = pat.as_bytes();
+    let Some(first_match) = find_bytes(hay, needle) else {
+        return text;
+    };
+    let mut out = String::with_capacity(hay.len());
+    let mut pos = 0;
+    let mut m = first_match;
+    loop {
+        if let Some(seg) = text.get(pos..m) {
+            out.push_str(seg);
+        }
+        out.push_str(rep);
+        pos = m + needle.len();
+        match find_bytes(&hay[pos..], needle) {
+            Some(rel) => m = pos + rel,
+            None => break,
+        }
+    }
+    if let Some(tail) = text.get(pos..) {
+        out.push_str(tail);
+    }
+    Cow::Owned(out)
+}
+
 /// Only applies rules marked with `use_replace=true` (fast replaceAll pass).
 pub(super) fn apply_custom_replace_rules<'a, R: Borrow<Rule>>(
     text: &'a str,
@@ -86,7 +131,7 @@ pub(super) fn apply_custom_replace_rules<'a, R: Borrow<Rule>>(
                         s.push_str(follow_krama_string);
                         s
                     };
-                    if text.contains(&search) {
+                    if find_bytes(text.as_bytes(), search.as_bytes()).is_some() {
                         let replace = {
                             let mut s =
                                 String::with_capacity(repl_text.len() + follow_krama_string.len());
@@ -94,7 +139,7 @@ pub(super) fn apply_custom_replace_rules<'a, R: Borrow<Rule>>(
                             s.push_str(follow_krama_string);
                             s
                         };
-                        text = Cow::Owned(text.replace(&search, &replace));
+                        text = replace_all_cow(text, &search, &replace);
                     }
                 }
             }
@@ -115,8 +160,8 @@ pub(super) fn apply_custom_replace_rules<'a, R: Borrow<Rule>>(
                         .map(|&k| script_data.krama_text_or_empty(k))
                         .collect::<String>();
 
-                    if !to_replace_string.is_empty() && text.contains(&*to_replace_string) {
-                        text = Cow::Owned(text.replace(&to_replace_string, &replace_with));
+                    if !to_replace_string.is_empty() {
+                        text = replace_all_cow(text, &to_replace_string, &replace_with);
                     }
                 }
             }

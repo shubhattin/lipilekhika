@@ -8,6 +8,7 @@ pub fn get_custom_options() -> &'static [CustomOptionInfo] {
 }
 
 /// The custom option with the `category:option` key `key`.
+#[allow(dead_code)]
 pub fn get_custom_option(key: &str) -> Option<&'static CustomOptionInfo> {
     get_custom_options().iter().find(|o| o.key == key)
 }

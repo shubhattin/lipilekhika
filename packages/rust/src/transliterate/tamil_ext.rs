@@ -114,17 +114,18 @@ where
             _ => return None,
         };
         let nth_ch = nth_next_character?;
+        let tail_slice = char_to_search.get(tail_start..)?;
         if tail_start == 0
             || next_transitions.contains(nth_ch)
             || end_index < back
-            || self.cursor.slice(end_index - back, end_index) != Some(&char_to_search[tail_start..])
+            || self.cursor.slice(end_index - back, end_index) != Some(tail_slice)
         {
             return None;
         }
         // the longest text from the halant up to the superscript (after
         // Vedic svaras)
         let mut tail = String::with_capacity(24);
-        tail.push_str(&char_to_search[tail_start..]);
+        tail.push_str(tail_slice);
         let mut tail_end = end_index;
         while let Some(c) = self.cursor.peek_at(tail_end) {
             if is_ta_ext_superscript_tail(Some(c)) {
@@ -159,7 +160,7 @@ where
         if !tail_is_matra {
             return None;
         }
-        from_script_data.text_to_krama_map_index(&char_to_search[..tail_start], false)
+        from_script_data.text_to_krama_map_index(char_to_search.get(..tail_start)?, false)
     }
 
     /// The characters of the matched text that are not advanced over: `1` when it ends with a
@@ -245,7 +246,7 @@ where
         if pieces[0] == to_halant
             || to_script_data
                 .krama_meta_of(krama_index)
-                .kind
+                .kind()
                 .is_some_and(|k| k.is_matra())
         {
             self.result

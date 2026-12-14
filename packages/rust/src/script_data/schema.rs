@@ -30,8 +30,8 @@ pub enum ListKind {
     Svara = 4,
 }
 
-// `KramaMeta` / `ListMeta` are cast from the bytes of `lipi_data.bin`, where `0` is a `None`
-// kind: the compiler must lay `Option<ListKind>` out that way (it does, checked at build time).
+// `KramaMeta` / `ListMeta` / `CompactMapEntry` are cast from the bytes of `lipi_data.bin`,
+// where `0` is a `None` kind: the compiler must lay `Option<ListKind>` out that way.
 const _: () = {
     use core::mem::transmute;
     assert!(core::mem::size_of::<Option<ListKind>>() == 1);
@@ -64,13 +64,13 @@ impl ListKind {
     }
 }
 
-/// Compact per-`list` metadata (4 bytes) for hot-path lookups.
+/// Compact per-`list` metadata (2 bytes) for hot-path lookups.
 #[derive(Debug, Clone, Copy, Default)]
 #[repr(C)]
 pub struct ListMeta {
     pub kind: Option<ListKind>,
     /// For a svara, the first entry of its `mAtrA_krama_ref`, else `-1`.
-    pub matra_krama_idx: i16,
+    pub matra_krama_idx: i8,
 }
 
 impl ListMeta {
@@ -82,30 +82,71 @@ impl ListMeta {
         kind: Some(ListKind::Anya),
         matra_krama_idx: -1,
     };
+
+    #[inline(always)]
+    pub const fn of_kind(kind: ListKind) -> Self {
+        Self {
+            kind: Some(kind),
+            matra_krama_idx: -1,
+        }
+    }
 }
 
-pub const KRAMA_FLAG_HALANT: u16 = 1 << 0;
-pub const KRAMA_FLAG_NUQTA: u16 = 1 << 1;
+pub const KRAMA_FLAG_HALANT: u32 = 1 << 29;
+pub const KRAMA_FLAG_NUQTA: u32 = 1 << 30;
 
-/// Compact per-krama metadata + slice coordinates into `krama_text_blob` (8 bytes).
-#[derive(Debug, Clone, Copy, Default)]
-#[repr(C)]
-pub struct KramaMeta {
-    pub text_offset: u16,
-    pub text_len: u8,
-    pub kind: Option<ListKind>,
-    /// For a svara, the first entry of its `mAtrA_krama_ref`, else `-1`.
-    pub matra_krama_idx: i16,
-    /// Bitflags (`KRAMA_FLAG_HALANT`, `KRAMA_FLAG_NUQTA`).
-    pub flags: u16,
-}
+/// Packed 4-byte per-krama metadata + slice coordinates into `krama_text_blob`:
+/// - bits 0..14: `text_offset` (0..16383)
+/// - bits 14..19: `text_len` (0..31)
+/// - bits 19..22: `Option<ListKind>` (0 = None, 1..=4 = ListKind)
+/// - bits 22..29: `matra_krama_idx + 1` (0 = -1/none, 1..=127 = 0..=126)
+/// - bit 29: `KRAMA_FLAG_HALANT`, bit 30: `KRAMA_FLAG_NUQTA`
+#[derive(Debug, Clone, Copy, Default, bytemuck::Zeroable, bytemuck::Pod)]
+#[repr(transparent)]
+pub struct KramaMeta(pub u32);
 
 impl KramaMeta {
     #[inline(always)]
-    pub fn list_meta(self) -> ListMeta {
+    pub const fn text_offset(self) -> usize {
+        (self.0 & 0x3FFF) as usize
+    }
+
+    #[inline(always)]
+    pub const fn text_len(self) -> usize {
+        ((self.0 >> 14) & 0x1F) as usize
+    }
+
+    #[inline(always)]
+    pub const fn kind(self) -> Option<ListKind> {
+        match (self.0 >> 19) & 0x7 {
+            1 => Some(ListKind::Anya),
+            2 => Some(ListKind::Vyanjana),
+            3 => Some(ListKind::Matra),
+            4 => Some(ListKind::Svara),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn matra_krama_idx(self) -> i8 {
+        (((self.0 >> 22) & 0x7F) as i8) - 1
+    }
+
+    #[inline(always)]
+    pub const fn is_halant(self) -> bool {
+        (self.0 & KRAMA_FLAG_HALANT) != 0
+    }
+
+    #[inline(always)]
+    pub const fn is_nuqta(self) -> bool {
+        (self.0 & KRAMA_FLAG_NUQTA) != 0
+    }
+
+    #[inline(always)]
+    pub const fn list_meta(self) -> ListMeta {
         ListMeta {
-            kind: self.kind,
-            matra_krama_idx: self.matra_krama_idx,
+            kind: self.kind(),
+            matra_krama_idx: self.matra_krama_idx(),
         }
     }
 }
@@ -122,39 +163,47 @@ pub enum KramaKind {
     PrefixOnly = 2,
 }
 
-/// Compact 24-byte entry of `text_to_krama_map` / `typing_text_to_krama_map` for
+/// Compact 12-byte entry of `text_to_krama_map` / `typing_text_to_krama_map` for
 /// L1-cache-resident trie walks and single-krama emission.
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
 pub struct CompactMapEntry {
-    /// First two single-char trie transitions stored inline as Unicode scalar values
-    /// (`u32::MAX` = unused slot, which can never match any valid `char`).
-    /// Covers >99.9% of all transition checks with 2 register compares.
-    pub t0_char: u32,
-    pub t1_char: u32,
-    pub t0_target: u16,
-    pub t1_target: u16,
-    /// Index into the overflow transitions of the script, or `u16::MAX` if all transitions fit
+    /// First two BMP single-char trie transitions stored inline (`0xD800` = unused slot, a UTF-16
+    /// surrogate that can never equal any valid Rust `char as u32`). Non-BMP transitions and any
+    /// 3rd+ transitions live in `overflow`.
+    pub t0_char: u16,
+    pub t1_char: u16,
+    pub t0_target: u8,
+    pub t1_target: u8,
+    /// Index into the overflow transitions of this map table, or `u8::MAX` if all transitions fit
     /// in `t0`/`t1`.
-    pub overflow_idx: u16,
+    pub overflow_idx: u8,
     /// Single non-negative krama index (`>= 0`), or `-1`.
-    pub single_krama: i16,
-    /// `fallback_list_ref` (`>= 0`), or `-1`.
-    pub fallback_list_ref: i16,
+    pub single_krama: i8,
     /// Precomputed `krama_text_arr` index for `KramaKind::None` entries, or `-1`.
-    pub fallback_krama_idx: i16,
+    pub fallback_krama_idx: i8,
     /// `custom_back_ref` (`>= 0`), or `-1`.
-    pub custom_back_ref: i16,
-    pub krama_kind: KramaKind,
-    /// Bit 0 = `has_next`, bit 1 = `has_transitions`, bits 2..8 = the number of characters of
-    /// the key.
+    pub custom_back_ref: i8,
+    /// Resolved `ListKind` of `fallback_list_ref`, or `None`.
+    pub fallback_list_kind: Option<ListKind>,
+    /// Bits 0..2 = `KramaKind`, bit 2 = `has_next`, bit 3 = `has_transitions`,
+    /// bits 4..8 = number of characters of the key.
     pub flags: u8,
 }
 
 impl CompactMapEntry {
-    pub const NO_CHAR: u32 = u32::MAX;
-    pub const FLAG_HAS_NEXT: u8 = 1 << 0;
-    pub const FLAG_HAS_TRANS: u8 = 1 << 1;
+    pub const NO_CHAR: u16 = 0xD800;
+    pub const FLAG_HAS_NEXT: u8 = 1 << 2;
+    pub const FLAG_HAS_TRANS: u8 = 1 << 3;
+
+    #[inline(always)]
+    pub fn krama_kind(self) -> KramaKind {
+        match self.flags & 0x3 {
+            1 => KramaKind::HasOutput,
+            2 => KramaKind::PrefixOnly,
+            _ => KramaKind::None,
+        }
+    }
 
     #[inline(always)]
     pub fn has_next(self) -> bool {
@@ -169,17 +218,17 @@ impl CompactMapEntry {
     /// The number of characters of the key
     #[inline(always)]
     pub fn char_len(self) -> u8 {
-        self.flags >> 2
+        self.flags >> 4
     }
 
     #[inline(always)]
     pub fn next_target(self, ch: char, overflow: &Overflow) -> Option<usize> {
         let c = ch as u32;
-        if self.t0_char == c {
+        if u32::from(self.t0_char) == c {
             Some(self.t0_target as usize)
-        } else if self.t1_char == c {
+        } else if u32::from(self.t1_char) == c {
             Some(self.t1_target as usize)
-        } else if self.overflow_idx != u16::MAX {
+        } else if self.overflow_idx != u8::MAX {
             overflow.get(self.overflow_idx as usize, ch)
         } else {
             None
@@ -217,7 +266,7 @@ pub struct TextToKramaMap {
     /// The key
     pub text: &'static str,
     pub krama: Option<&'static [i16]>,
-    pub fallback_list_ref: Option<i16>,
+    pub fallback_list_kind: Option<ListKind>,
     /// only in `typing_text_to_krama_map`
     pub custom_back_ref: Option<i16>,
     /// Direct single-char trie transitions `(next_char -> next_map_index)`.
@@ -245,7 +294,7 @@ pub struct MapTable {
     pub(super) text_off: &'static [u16],
     pub(super) text_len: &'static [u8],
     pub(super) krama: &'static [u16],
-    pub(super) overflow: Overflow,
+    pub(crate) overflow: Overflow,
     pub(super) pools: &'static Pools,
 }
 
@@ -297,20 +346,20 @@ impl MapTable {
     #[inline(always)]
     pub fn get(&self, i: usize) -> TextToKramaMap {
         let entry = &self.compact[i];
-        let opt = |v: i16| if v < 0 { None } else { Some(v) };
         TextToKramaMap {
             text: self.text(i),
             krama: self.krama(i),
-            fallback_list_ref: opt(entry.fallback_list_ref),
-            custom_back_ref: opt(entry.custom_back_ref),
+            fallback_list_kind: entry.fallback_list_kind,
+            custom_back_ref: (entry.custom_back_ref >= 0)
+                .then_some(i16::from(entry.custom_back_ref)),
             next_transitions: NextTransitions {
                 entry,
                 overflow: self.overflow,
             },
             char_len: entry.char_len(),
-            krama_kind: entry.krama_kind,
-            single_krama: entry.single_krama,
-            fallback_krama_idx: entry.fallback_krama_idx,
+            krama_kind: entry.krama_kind(),
+            single_krama: i16::from(entry.single_krama),
+            fallback_krama_idx: i16::from(entry.fallback_krama_idx),
             has_next: entry.has_next(),
         }
     }

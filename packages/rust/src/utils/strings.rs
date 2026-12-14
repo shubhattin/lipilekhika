@@ -16,5 +16,5 @@ pub fn char_substring(s: &str, start: usize, end: usize) -> &str {
         None => s.len(),
     };
 
-    &s[start_byte..end_byte]
+    s.get(start_byte..end_byte).unwrap_or("")
 }

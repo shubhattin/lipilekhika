@@ -36,7 +36,7 @@ fn sign_has_base(script_data: &ScriptData, cursor: &InputTextCursor, index: usiz
     });
     krama_index
         .and_then(|i| script_data.krama_meta.get(i))
-        .and_then(|m| m.kind)
+        .and_then(|m| m.kind())
         .is_some_and(|k| k.is_vyanjana() || k.is_svara() || k.is_matra())
 }
 
@@ -297,7 +297,7 @@ where
             {
                 if single_krama >= 0 {
                     let is_single_vowel = to_script_data
-                        .krama_kind(single_krama)
+                        .krama_kind(i16::from(single_krama))
                         .is_some_and(|t| t.is_svara() || t.is_matra());
                     if is_single_vowel {
                         last_valid_vowel_match_index = Some(match_index);
@@ -409,7 +409,7 @@ where
             .filter(|&end| end > 0)
             .find_map(|end| {
                 self.lookup_data
-                    .text_to_krama_map_index(&matched_text[..end], self.use_typing_map)
+                    .text_to_krama_map_index(matched_text.get(..end)?, self.use_typing_map)
                     .filter(|&index| is_fully_read_krama(text_to_krama_map.krama(index)))
             })
             .unwrap_or(match_index)

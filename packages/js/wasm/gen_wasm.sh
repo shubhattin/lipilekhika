@@ -2,7 +2,7 @@
 
 set -e
 
-wasm-pack build --profile wasm-release --target web
+wasm-pack build --profile wasm-release --target web --no-opt
 
 WASM_OPT="$(
   command -v wasm-opt || {
@@ -17,7 +17,7 @@ WASM_OPT="$(
 if [[ -n "$WASM_OPT" ]]; then
   # Speed-oriented wasm-opt pass (-O3); skip -Oz to avoid trading runtime perf for size.
   echo "Optimizing with $WASM_OPT -O3..."
-  "$WASM_OPT" -O3 pkg/lipilekhika_wasm_bg.wasm -o pkg/lipilekhika_wasm_bg.wasm
+  "$WASM_OPT" -O3 --converge --strip-producers --strip-target-features pkg/lipilekhika_wasm_bg.wasm -o pkg/lipilekhika_wasm_bg.wasm
 elif [[ -n "${CI:-}" ]]; then
   echo "error: wasm-opt not found in CI (expected in PATH or wasm-pack cache)" >&2
   exit 1

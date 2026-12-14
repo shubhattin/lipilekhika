@@ -76,6 +76,54 @@ impl CustomOptions {
             normal_to_brahmic_keep_ascii_numerals: true,
         }
     }
+    /// Builds [`CustomOptions`] from a bitmask indexed by [`Self::KEYS`].
+    #[inline]
+    pub const fn from_bitmask(mask: u32) -> Self {
+        Self {
+            all_to_normal_replace_pancham_varga_varna_with_n: (mask & 1) != 0,
+            brahmic_to_brahmic_replace_pancham_varga_varna_with_anusvAra: (mask & 2) != 0,
+            all_to_sinhala_use_conjunct_enabling_halant: (mask & 4) != 0,
+            all_to_normal_remove_virAma_and_double_virAma: (mask & 8) != 0,
+            all_to_normal_replace_avagraha_with_a: (mask & 16) != 0,
+            normal_to_all_use_typing_chars: (mask & 32) != 0,
+            all_to_normal_preserve_specific_chars: (mask & 64) != 0,
+            normal_to_brahmic_include_inherent_vowel: (mask & 128) != 0,
+            normal_to_brahmic_keep_ascii_numerals: (mask & 256) != 0,
+        }
+    }
+    /// Packs enabled options into a bitmask indexed by [`Self::KEYS`].
+    #[inline]
+    pub const fn as_bitmask(&self) -> u32 {
+        let mut mask = 0u32;
+        if self.all_to_normal_replace_pancham_varga_varna_with_n {
+            mask |= 1;
+        }
+        if self.brahmic_to_brahmic_replace_pancham_varga_varna_with_anusvAra {
+            mask |= 2;
+        }
+        if self.all_to_sinhala_use_conjunct_enabling_halant {
+            mask |= 4;
+        }
+        if self.all_to_normal_remove_virAma_and_double_virAma {
+            mask |= 8;
+        }
+        if self.all_to_normal_replace_avagraha_with_a {
+            mask |= 16;
+        }
+        if self.normal_to_all_use_typing_chars {
+            mask |= 32;
+        }
+        if self.all_to_normal_preserve_specific_chars {
+            mask |= 64;
+        }
+        if self.normal_to_brahmic_include_inherent_vowel {
+            mask |= 128;
+        }
+        if self.normal_to_brahmic_keep_ascii_numerals {
+            mask |= 256;
+        }
+        mask
+    }
     /// Sets an option by its canonical `category:option` key.
     #[inline]
     pub fn try_set(&mut self, key: &str, value: bool) -> Result<(), UnknownCustomOptionKey> {

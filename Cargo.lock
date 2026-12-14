@@ -4549,7 +4549,6 @@ dependencies = [
 name = "lipilekhika-wasm"
 version = "0.1.0"
 dependencies = [
- "js-sys",
  "lipilekhika 1.2.0",
  "wasm-bindgen",
 ]
