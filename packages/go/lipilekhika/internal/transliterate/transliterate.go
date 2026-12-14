@@ -93,17 +93,17 @@ func (ctx *transliterateCtx) emitASCIIDigit(ch rune, textIndex int) {
 func (ctx *transliterateCtx) emitPreservedCustomChar(textIndex int) bool {
 	fromData := ctx.fromData
 	chStr, _ := ctx.cursor.peekAtStr(textIndex)
-	idx, ok := fromData.CustomScriptCharsLookup[chStr]
-	if !ok || onlyReadInLongerText(fromData, &ctx.cursor, textIndex) {
+	idx := fromData.CustomScriptCharIndex(chStr)
+	if idx < 0 || onlyReadInLongerText(fromData, &ctx.cursor, textIndex) {
 		return false
 	}
 	item := &fromData.CustomScriptCharsArr[idx]
 	ctx.prevContextCleanup(item.Text, scriptdata.ListMetaOfKind(item.Kind), false)
 	normalText := ""
-	if item.BackRef != nil {
-		si := int(*item.BackRef)
-		if si >= 0 && si < len(fromData.TypingTextToKramaMapArr) {
-			normalText = fromData.TypingTextToKramaMapArr[si].Text
+	if item.BackRef >= 0 {
+		si := int(item.BackRef)
+		if si < fromData.TypingTextToKramaMap.Len() {
+			normalText = fromData.TypingTextToKramaMap.Text(si)
 		}
 	}
 	ctx.result.emit(normalText)
@@ -135,22 +135,22 @@ func (ctx *transliterateCtx) emitPassthroughChar(ch rune, textIndex int) bool {
 
 // emitTypingCustomChar: a key of the typing map that is a custom script character of the target
 // script
-func (ctx *transliterateCtx) emitTypingCustomChar(matchedText string, m *scriptdata.TextToKramaMap) {
+func (ctx *transliterateCtx) emitTypingCustomChar(matchedText string, entry scriptdata.CompactMapEntry) {
 	toData := ctx.toData
-	customItem := &toData.CustomScriptCharsArr[*m.CustomBackRef]
+	customItem := &toData.CustomScriptCharsArr[entry.CustomBackRef]
 	// cleanup first, so a pending halant goes before the custom character
 	// (kqq -> क्q, k.qSha -> क्‍ष)
 	// custom characters are never svara/mAtrA, so cleanup never emits them itself
-	ctx.prevContextCleanup(matchedText, scriptdata.ListMetaOfKind(customItem.Kind), len(m.Next) > 0)
+	ctx.prevContextCleanup(matchedText, scriptdata.ListMetaOfKind(customItem.Kind), entry.HasNext())
 	ctx.result.emit(customItem.Text)
 }
 
 // sourceListMetaOfMatch (brahmic -> other) is the ListMeta (type info) that stands for a match
 // of the brahmic text
-func (ctx *transliterateCtx) sourceListMetaOfMatch(m *scriptdata.TextToKramaMap, krama []int16) scriptdata.ListMeta {
+func (ctx *transliterateCtx) sourceListMetaOfMatch(entry scriptdata.CompactMapEntry, krama []int16) scriptdata.ListMeta {
 	fromData := ctx.fromData
-	if m.FallbackKind != scriptdata.ListKindNone && !ctx.useTypingChars {
-		return scriptdata.ListMetaOfKind(m.FallbackKind)
+	if entry.FallbackKind != scriptdata.ListKindNone && !ctx.useTypingChars {
+		return scriptdata.ListMetaOfKind(entry.FallbackKind)
 	}
 	if len(krama) == 0 {
 		return scriptdata.ListMetaEmpty
@@ -172,18 +172,18 @@ func (ctx *transliterateCtx) sourceListMetaOfMatch(m *scriptdata.TextToKramaMap,
 // is of the brahmic target
 func (ctx *transliterateCtx) updateContextForBrahmicTarget(
 	matchedText string,
-	m *scriptdata.TextToKramaMap,
+	entry scriptdata.CompactMapEntry,
 	krama []int16,
 ) bool {
 	toData := ctx.toData
 	item := scriptdata.ListMetaEmpty
-	if m.FallbackKind != scriptdata.ListKindNone {
-		item = scriptdata.ListMetaOfKind(m.FallbackKind)
+	if entry.FallbackKind != scriptdata.ListKindNone {
+		item = scriptdata.ListMetaOfKind(entry.FallbackKind)
 	} else if len(krama) > 0 {
 		item = kramaListMeta(toData, int(krama[0]))
 	}
 	typingFromNormal := ctx.typingMode && ctx.fromName == "Normal"
-	hasNext := typingFromNormal && len(m.Next) > 0
+	hasNext := typingFromNormal && entry.HasNext()
 	// The halant typed by its own key (`.h`) is passed as the halant itself, so
 	// that the cleanup does not add a second one after a vyanjana
 	// (k.h -> क्, not क््)
@@ -201,7 +201,7 @@ func (ctx *transliterateCtx) updateContextForBrahmicTarget(
 // It returns `true` when the cleanup already wrote the item (as the mAtrA of the vyanjana before)
 func (ctx *transliterateCtx) updateContextForMatch(
 	matchedText string,
-	m *scriptdata.TextToKramaMap,
+	entry scriptdata.CompactMapEntry,
 	krama []int16,
 ) bool {
 	switch ctx.mode {
@@ -210,11 +210,11 @@ func (ctx *transliterateCtx) updateContextForMatch(
 		// passed as the halant itself, so that the cleanup does not add an inherent
 		// vowel before it (ක්‍ෂ -> kSha, not kaSha)
 		itemText := contextTextOfMatch(ctx.fromData, krama, matchedText, ctx.brahmicHalant)
-		return ctx.prevContextCleanup(itemText, ctx.sourceListMetaOfMatch(m, krama), false)
+		return ctx.prevContextCleanup(itemText, ctx.sourceListMetaOfMatch(entry, krama), false)
 	case modeOtherToBrahmic:
-		return ctx.updateContextForBrahmicTarget(matchedText, m, krama)
+		return ctx.updateContextForBrahmicTarget(matchedText, entry, krama)
 	case modeTypingToOther:
-		return ctx.prevContextCleanup(matchedText, scriptdata.ListMetaEmpty, len(m.Next) > 0)
+		return ctx.prevContextCleanup(matchedText, scriptdata.ListMetaEmpty, entry.HasNext())
 	}
 	return false
 }
@@ -238,12 +238,12 @@ func (ctx *transliterateCtx) emitKramaWithInMatchRules(krama []int16, matchStart
 // emitMatchKrama: a match with a krama (at least one entry is not `-1`), emitted directly
 func (ctx *transliterateCtx) emitMatchKrama(
 	matchedText string,
-	m *scriptdata.TextToKramaMap,
+	entry scriptdata.CompactMapEntry,
 	krama []int16,
 	matchStart int,
 ) {
 	// prev-context bookkeeping
-	resultConcat := ctx.updateContextForMatch(matchedText, m, krama)
+	resultConcat := ctx.updateContextForMatch(matchedText, entry, krama)
 	if !resultConcat {
 		// Tamil-Extended output reorder (matra/halant after superscript)
 		if ctx.toData.ScriptType == scriptdata.ScriptTypeBrahmic && ctx.resultEndsWithTaExtSuperscript() {
@@ -280,31 +280,30 @@ func (ctx *transliterateCtx) emitPrefixOnlyMatch(matchedText string, hasNext boo
 //
 // `superscriptDetached`: see taExtMatchWithSuperscript
 func (ctx *transliterateCtx) emitMatch(matchIndex int, ch rune, superscriptDetached bool) bool {
-	entry := &ctx.textToKramaMap[matchIndex]
-	matchedText := entry.Text
-	m := &entry.Value
+	entry := ctx.textToKramaMap.Compact[matchIndex]
+	matchedText := ctx.textToKramaMap.Text(matchIndex)
+	krama := ctx.textToKramaMap.Krama(matchIndex)
 	matchStart := ctx.cursor.pos
 	// a match always starts at `ch`, so equal byte length means it is exactly `ch`
 	matchedCharCount := 1
 	if len(matchedText) != utf8.RuneLen(ch) {
 		matchedCharCount = utf8.RuneCountInString(matchedText)
 	}
-	ctx.cursor.advance(matchedCharCount - ctx.taExtUnconsumedSuperscriptUnits(superscriptDetached, matchedText, matchedCharCount, m))
+	ctx.cursor.advance(matchedCharCount - ctx.taExtUnconsumedSuperscriptUnits(superscriptDetached, matchedText, matchedCharCount, krama))
 
-	if ctx.useTypingChars && m.CustomBackRef != nil &&
-		*m.CustomBackRef >= 0 && int(*m.CustomBackRef) < len(ctx.toData.CustomScriptCharsArr) {
-		ctx.emitTypingCustomChar(matchedText, m)
+	if ctx.useTypingChars && entry.CustomBackRef >= 0 &&
+		int(entry.CustomBackRef) < len(ctx.toData.CustomScriptCharsArr) {
+		ctx.emitTypingCustomChar(matchedText, entry)
 		return true
 	}
 
-	krama := m.Krama
 	// If krama exists and has at least one non -1, emit directly
 	if hasKramaOtherThanNeg1(krama) {
-		ctx.emitMatchKrama(matchedText, m, krama, matchStart)
+		ctx.emitMatchKrama(matchedText, entry, krama, matchStart)
 		return true
 	}
 	if containsI16(krama, -1) {
-		ctx.emitPrefixOnlyMatch(matchedText, len(m.Next) > 0)
+		ctx.emitPrefixOnlyMatch(matchedText, entry.HasNext())
 		return true
 	}
 	return false
@@ -355,15 +354,11 @@ func (ctx *transliterateCtx) emitKramaChar(ch rune, matchIndex int) {
 		charToSearch, _ = ctx.cursor.peekAtStr(ctx.cursor.pos - 1)
 		index = kramaIndexOfChar(ctx.fromData, ch) // no string lookup needed
 	} else {
-		entry := &ctx.textToKramaMap[matchIndex]
-		charToSearch = entry.Text
-		hasNext = len(entry.Value.Next) > 0
-		compactMap := ctx.lookupData.CompactMap
-		if ctx.useTypingMap {
-			compactMap = ctx.lookupData.CompactTypingMap
-		}
-		if compactMap[matchIndex].Kind == scriptdata.KramaKindNone {
-			index = int(compactMap[matchIndex].FallbackKramaIdx)
+		entry := ctx.textToKramaMap.Compact[matchIndex]
+		charToSearch = ctx.textToKramaMap.Text(matchIndex)
+		hasNext = entry.HasNext()
+		if entry.KramaKind() == scriptdata.KramaKindNone {
+			index = int(entry.FallbackKramaIdx)
 		} else {
 			index = kramaIndexOfText(ctx.fromData, charToSearch)
 		}

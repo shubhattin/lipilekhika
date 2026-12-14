@@ -67,7 +67,7 @@ func signHasBaseStr(s *scriptdata.ScriptData, text string, bytePos int) bool {
 			_, prev2Size := utf8.DecodeLastRuneInString(text[:prevStart])
 			if prev2Size > 0 {
 				if mapIndex := s.TextToKramaMapIndex(text[prevStart-prev2Size:end], false); mapIndex >= 0 {
-					if krama := s.TextToKramaMapArr[mapIndex].Value.Krama; len(krama) > 0 {
+					if krama := s.TextToKramaMap.Krama(mapIndex); len(krama) > 0 {
 						kramaIndex = int(krama[len(krama)-1])
 					}
 				}
@@ -87,13 +87,13 @@ func signHasBaseStr(s *scriptdata.ScriptData, text string, bytePos int) bool {
 // nfdSplitBeforeMarkedLetterStr handles decomposed Latin (NFD) splitting directly on `text`.
 func nfdSplitBeforeMarkedLetterStr(
 	lookupData *scriptdata.ScriptData,
-	textToKramaMap []scriptdata.TextMapEntry,
+	textToKramaMap scriptdata.MapTable,
 	useTypingMap bool,
 	matchIndex int,
 	matchedText string,
 	mark rune,
 ) int {
-	if !isLatinCombiningMark(mark) || containsRune(textToKramaMap[matchIndex].Value.NextChars, mark) {
+	if !isLatinCombiningMark(mark) || textToKramaMap.NextTarget(matchIndex, mark) >= 0 {
 		return -1
 	}
 	last, lastSize := utf8.DecodeLastRuneInString(matchedText)
@@ -102,7 +102,7 @@ func nfdSplitBeforeMarkedLetterStr(
 	}
 	head := matchedText[:len(matchedText)-lastSize]
 	headIndex := lookupData.TextToKramaMapIndex(head, useTypingMap)
-	if headIndex < 0 || !isFullyReadKrama(textToKramaMap[headIndex].Value.Krama) {
+	if headIndex < 0 || !isFullyReadKrama(textToKramaMap.Krama(headIndex)) {
 		return -1
 	}
 	if lookupData.TextToKramaMapIndex(string(last)+string(mark), useTypingMap) < 0 {
@@ -123,9 +123,9 @@ func transliterateBrahmicToBrahmicFast(
 	out := takeOutBuf(scratch, capHint)
 
 	fromCombined := &fromData.CombinedCharLookup
-	fromMap := fromData.TextToKramaMapArr
-	fromCompact := fromData.CompactMap
-	fromOverflow := fromData.OverflowTransitions
+	fromMap := fromData.TextToKramaMap
+	fromCompact := fromMap.Compact
+	fromOverflow := fromMap.Overflow
 	deadConsonantSignIndex := fromData.DeadConsonantSignIndex
 	toMeta := toData.KramaMeta
 
@@ -147,23 +147,20 @@ func transliterateBrahmicToBrahmicFast(
 				if kramaIdx < len(toMeta) {
 					out = append(out, toMeta[kramaIdx].Text...)
 				}
-			} else {
+			} else if raw == scriptdata.SkipCharTag {
 				out = append(out, byte(ch))
+			} else {
+				out = append(out, text[bytePos:bytePos+chLen]...)
 			}
-			bytePos += chLen
-			continue
-		}
-		if raw == 0 {
-			out = append(out, text[bytePos:bytePos+chLen]...)
 			bytePos += chLen
 			continue
 		}
 
 		// Step 1 longest-match trie walk using CompactMap.
-		matchIndex := int(raw - 1)
+		matchIndex := int(raw)
 		scanPos := bytePos + chLen
 		entry := fromCompact[matchIndex]
-		for (entry.Flags&scriptdata.CompactFlagHasTran) != 0 && scanPos < n {
+		for entry.HasTrans() && scanPos < n {
 			nextCh, nextLen := decodeNextRune(text, scanPos)
 			if nextIdx := entry.NextTarget(nextCh, fromOverflow); nextIdx >= 0 {
 				matchIndex = nextIdx
@@ -190,21 +187,20 @@ func transliterateBrahmicToBrahmicFast(
 				out = append(out, toMeta[entry.SingleKrama].Text...)
 			}
 		} else {
-			matchedText := fromMap[matchIndex].Text
-			switch entry.Kind {
+			switch entry.KramaKind() {
 			case scriptdata.KramaKindHasOutput:
-				for _, k := range fromMap[matchIndex].Value.Krama {
+				for _, k := range fromMap.Krama(matchIndex) {
 					if k >= 0 && int(k) < len(toMeta) {
 						out = append(out, toMeta[k].Text...)
 					}
 				}
 			case scriptdata.KramaKindPrefixOnly:
-				out = append(out, matchedText...)
+				out = append(out, fromMap.Text(matchIndex)...)
 			case scriptdata.KramaKindNone:
 				if entry.FallbackKramaIdx >= 0 && int(entry.FallbackKramaIdx) < len(toMeta) {
 					out = append(out, toMeta[entry.FallbackKramaIdx].Text...)
 				} else {
-					out = append(out, matchedText...)
+					out = append(out, fromMap.Text(matchIndex)...)
 				}
 			}
 		}
@@ -285,16 +281,14 @@ func transliterateOtherToBrahmicFast(
 
 	lookupData := fromData
 	combined := &fromData.CombinedCharLookup
-	compactMap := fromData.CompactMap
-	textToKramaMap := fromData.TextToKramaMapArr
-	overflow := fromData.OverflowTransitions
+	textToKramaMap := fromData.TextToKramaMap
 	if typingMode {
 		lookupData = toData
 		combined = &toData.TypingCombinedCharLookup
-		compactMap = toData.CompactTypingMap
-		textToKramaMap = toData.TypingTextToKramaMapArr
-		overflow = toData.TypingOverflowTransitions
+		textToKramaMap = toData.TypingTextToKramaMap
 	}
+	compactMap := textToKramaMap.Compact
+	overflow := textToKramaMap.Overflow
 	toMeta := toData.KramaMeta
 	halant := toData.Halant
 	hasNuqta := toData.Nuqta != nil
@@ -342,7 +336,7 @@ func transliterateOtherToBrahmicFast(
 				if !written {
 					out = append(out, km.Text...)
 				}
-			} else {
+			} else if raw == scriptdata.SkipCharTag {
 				out, _ = cleanupOtherToBrahmic(
 					&prevCtx, out, toMeta, halant, includeInherentVowel, typingMode,
 					" ", scriptdata.ListKindNone, -1, false, false, false,
@@ -350,34 +344,32 @@ func transliterateOtherToBrahmicFast(
 				prevCtx.clear()
 				out = append(out, byte(ch))
 				bytePos++
+			} else {
+				chSlice := text[bytePos : bytePos+chLen]
+				bytePos += chLen
+				isHalant := chLen > 1 && chSlice == halant
+				isNuqta := chLen > 1 && hasNuqta && chSlice == nuqta
+				out, _ = cleanupOtherToBrahmic(
+					&prevCtx, out, toMeta, halant, includeInherentVowel, typingMode,
+					chSlice, scriptdata.ListKindNone, -1, isHalant, isNuqta, false,
+				)
+				prevCtx.clear()
+				out = append(out, chSlice...)
 			}
-			continue
-		}
-		if raw == 0 {
-			chSlice := text[bytePos : bytePos+chLen]
-			bytePos += chLen
-			isHalant := chLen > 1 && chSlice == halant
-			isNuqta := chLen > 1 && hasNuqta && chSlice == nuqta
-			out, _ = cleanupOtherToBrahmic(
-				&prevCtx, out, toMeta, halant, includeInherentVowel, typingMode,
-				chSlice, scriptdata.ListKindNone, -1, isHalant, isNuqta, false,
-			)
-			prevCtx.clear()
-			out = append(out, chSlice...)
 			continue
 		}
 
 		// Step 1 longest-match trie walk using CompactMap.
-		matchIndex := int(raw - 1)
+		matchIndex := int(raw)
 		entry := compactMap[matchIndex]
 		scanPos := bytePos + chLen
-		if (entry.Flags&scriptdata.CompactFlagHasTran) != 0 && scanPos < n {
+		if entry.HasTrans() && scanPos < n {
 			checkVowelRetraction := prevCtx.endsWithVyanjana()
 			lastValidVowelIdx := -1
 			lastValidVowelEnd := 0
 
 			for {
-				hasTrans := (entry.Flags & scriptdata.CompactFlagHasTran) != 0
+				hasTrans := entry.HasTrans()
 				if checkVowelRetraction && (lastValidVowelIdx >= 0 || hasTrans) {
 					if entry.SingleKrama >= 0 {
 						k := int(entry.SingleKrama)
@@ -393,7 +385,7 @@ func transliterateOtherToBrahmicFast(
 							break
 						}
 					} else if lastValidVowelIdx >= 0 {
-						krama := textToKramaMap[matchIndex].Value.Krama
+						krama := textToKramaMap.Krama(matchIndex)
 						if len(krama) > 0 && krama[0] >= 0 {
 							matchIndex = lastValidVowelIdx
 							scanPos = lastValidVowelEnd
@@ -421,7 +413,7 @@ func transliterateOtherToBrahmicFast(
 								matchIndex, text[bytePos:scanPos], nextCh,
 							); headIdx >= 0 {
 								matchIndex = headIdx
-								scanPos = bytePos + len(textToKramaMap[headIdx].Text)
+								scanPos = bytePos + len(textToKramaMap.Text(headIdx))
 								entry = compactMap[matchIndex]
 							}
 						}
@@ -433,7 +425,7 @@ func transliterateOtherToBrahmicFast(
 
 		matchSlice := text[bytePos:scanPos]
 		bytePos = scanPos
-		hasNext := (entry.Flags & scriptdata.CompactFlagHasNext) != 0
+		hasNext := entry.HasNext()
 
 		if typingMode && entry.CustomBackRef >= 0 && int(entry.CustomBackRef) < len(toData.CustomScriptCharsArr) {
 			customItem := &toData.CustomScriptCharsArr[entry.CustomBackRef]
@@ -477,9 +469,9 @@ func transliterateOtherToBrahmicFast(
 			continue
 		}
 
-		switch entry.Kind {
+		switch entry.KramaKind() {
 		case scriptdata.KramaKindHasOutput:
-			krama := textToKramaMap[matchIndex].Value.Krama
+			krama := textToKramaMap.Krama(matchIndex)
 			itemKind := scriptdata.ListKindNone
 			itemMatraIdx := int16(-1)
 			if entry.FallbackKind != scriptdata.ListKindNone {
@@ -586,9 +578,9 @@ func transliterateBrahmicToOtherFast(
 	out := takeOutBuf(scratch, capHint)
 
 	fromCombined := &fromData.CombinedCharLookup
-	fromMap := fromData.TextToKramaMapArr
-	fromCompact := fromData.CompactMap
-	fromOverflow := fromData.OverflowTransitions
+	fromMap := fromData.TextToKramaMap
+	fromCompact := fromMap.Compact
+	fromOverflow := fromMap.Overflow
 	fromMeta := fromData.KramaMeta
 	toMeta := toData.KramaMeta
 	deadConsonantSignIndex := fromData.DeadConsonantSignIndex
@@ -632,34 +624,32 @@ func transliterateBrahmicToOtherFast(
 				if kramaIdx < len(toMeta) {
 					out = append(out, toMeta[kramaIdx].Text...)
 				}
-			} else {
+			} else if raw == scriptdata.SkipCharTag {
 				out = cleanupBrahmicToOther(&prevCtx, out, schwaCharacter, " ", scriptdata.ListKindNone, false, false)
 				prevCtx.clear()
 				out = append(out, byte(ch))
 				bytePos++
-			}
-			continue
-		}
-		if raw == 0 {
-			chSlice := text[bytePos : bytePos+chLen]
-			bytePos += chLen
-			if ch != zwjRune && ch != zwnjRune {
-				out = cleanupBrahmicToOther(
-					&prevCtx, out, schwaCharacter, chSlice, scriptdata.ListKindNone,
-					chSlice == halant,
-					hasNuqta && chSlice == nuqta,
-				)
-				prevCtx.clear()
-				out = append(out, chSlice...)
+			} else {
+				chSlice := text[bytePos : bytePos+chLen]
+				bytePos += chLen
+				if ch != zwjRune && ch != zwnjRune {
+					out = cleanupBrahmicToOther(
+						&prevCtx, out, schwaCharacter, chSlice, scriptdata.ListKindNone,
+						chSlice == halant,
+						hasNuqta && chSlice == nuqta,
+					)
+					prevCtx.clear()
+					out = append(out, chSlice...)
+				}
 			}
 			continue
 		}
 
 		// Longest-match compact trie walk.
-		matchIndex := int(raw - 1)
+		matchIndex := int(raw)
 		scanPos := bytePos + chLen
 		entry := fromCompact[matchIndex]
-		for (entry.Flags&scriptdata.CompactFlagHasTran) != 0 && scanPos < n {
+		for entry.HasTrans() && scanPos < n {
 			nextCh, nextLen := decodeNextRune(text, scanPos)
 			if nextIdx := entry.NextTarget(nextCh, fromOverflow); nextIdx >= 0 {
 				matchIndex = nextIdx
@@ -699,7 +689,7 @@ func transliterateBrahmicToOtherFast(
 		}
 
 		bytePos = scanPos
-		matchedText := fromMap[matchIndex].Text
+		matchedText := fromMap.Text(matchIndex)
 		if entry.SingleKrama >= 0 {
 			k := int(entry.SingleKrama)
 			var fm scriptdata.KramaMeta
@@ -723,9 +713,9 @@ func transliterateBrahmicToOtherFast(
 			continue
 		}
 
-		switch entry.Kind {
+		switch entry.KramaKind() {
 		case scriptdata.KramaKindHasOutput:
-			krama := fromMap[matchIndex].Value.Krama
+			krama := fromMap.Krama(matchIndex)
 			kind := scriptdata.ListKindNone
 			if entry.FallbackKind != scriptdata.ListKindNone {
 				kind = entry.FallbackKind

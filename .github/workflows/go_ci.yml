@@ -45,5 +45,4 @@ jobs:
       - name: Verify Generated Artifacts Are Current
         run: |
           cd packages/go/lipilekhika
-          go run ./cmd/generate-data
-          git diff --exit-code data/gob/*.gob
+          git diff --exit-code data/lipi_data.bin internal/scriptdata/script_list_gen.go

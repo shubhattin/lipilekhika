@@ -9,17 +9,14 @@ import (
 )
 
 func kramaTextOrEmpty(s *scriptdata.ScriptData, idx int) string {
-	if idx < 0 || idx >= len(s.KramaTextArr) {
+	if idx < 0 || idx >= len(s.KramaMeta) {
 		return ""
 	}
-	return s.KramaTextArr[idx].Text
+	return s.KramaMeta[idx].Text
 }
 
 func kramaIndexOfText(s *scriptdata.ScriptData, text string) int {
-	if idx, ok := s.KramaTextLookup[text]; ok {
-		return idx
-	}
-	return -1
+	return s.KramaIndexOfText(text)
 }
 
 // kramaIndexOfChar is kramaIndexOfText for a single rune (no string needed).

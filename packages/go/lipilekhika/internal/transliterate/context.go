@@ -47,7 +47,7 @@ type transliterateCtx struct {
 	// the script data whose (typing) text to krama map is looked up
 	lookupData *scriptdata.ScriptData
 	// The map whose indices the lookups (`TextToKramaMapIndex`, ...) return
-	textToKramaMap []scriptdata.TextMapEntry
+	textToKramaMap scriptdata.MapTable
 	fromIsOther    bool
 	// `~` is a letter in some romanization schemes (Harvard-Kyoto candrabindu, ITRANS `~N`),
 	// there it is read instead of skipped
@@ -132,10 +132,10 @@ func (ctx *transliterateCtx) init(
 	ctx.useTypingChars = opts.TypingMode || transOpt(transOptions, optUseTypingChars)
 	ctx.useTypingMap = ctx.useTypingChars && fromName == "Normal"
 	ctx.lookupData = fromData
-	ctx.textToKramaMap = fromData.TextToKramaMapArr
+	ctx.textToKramaMap = fromData.TextToKramaMap
 	if ctx.useTypingMap {
 		ctx.lookupData = toData
-		ctx.textToKramaMap = toData.TypingTextToKramaMapArr
+		ctx.textToKramaMap = toData.TypingTextToKramaMap
 	}
 	ctx.tildeIsText = ctx.lookupData.TextToKramaMapCharIndex('~', ctx.useTypingMap) != -1 ||
 		kramaIndexOfText(fromData, "~") != -1

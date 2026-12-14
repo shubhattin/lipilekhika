@@ -34,6 +34,7 @@ import type { CustomOptions } from './_custom_options_type';
 
 const OUTPUT_DIR = path.resolve(import.meta.dir, '../output');
 const RUST_COPY = path.resolve(import.meta.dir, '../../packages/rust/src/generated/lipi_data.bin');
+const GO_COPY = path.resolve(import.meta.dir, '../../packages/go/lipilekhika/data/lipi_data.bin');
 const scripts: OutputScriptData[] = SCRIPT_LIST.map((name) =>
   JSON.parse(fs.readFileSync(path.join(OUTPUT_DIR, 'script_data', `${name}.json`), 'utf-8'))
 );
@@ -204,9 +205,11 @@ describe('lipi_data.bin', () => {
     expect(encodeLipiData(scripts, typingMaps, customOptions)).toEqual(bin);
   });
 
-  it('is the file committed for Rust', () => {
-    const committed: Uint8Array = new Uint8Array(fs.readFileSync(RUST_COPY));
-    expect(committed).toEqual(bin);
+  it('is the file committed for Rust and Go', () => {
+    const rustCopy: Uint8Array = new Uint8Array(fs.readFileSync(RUST_COPY));
+    const goCopy: Uint8Array = new Uint8Array(fs.readFileSync(GO_COPY));
+    expect(rustCopy).toEqual(bin);
+    expect(goCopy).toEqual(bin);
   });
 
   scripts.forEach((data, si) => {
