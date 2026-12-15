@@ -20,7 +20,13 @@
  * Tamil-Extended has its own handling in Step 1 and when writing (`tamil_ext.ts`).
  */
 import {
+  COMPACT_FLAG_HAS_NEXT,
   KRAMA_KIND_NONE,
+  LIST_KIND_ANYA,
+  LIST_KIND_MATRA,
+  LIST_KIND_NONE,
+  LIST_KIND_VYANJANA,
+  ensureTypingMapLoaded,
   getScriptData,
   getScriptDataSync,
   type ScriptData
@@ -42,8 +48,6 @@ import {
   MODE_NONE,
   MODE_OTHER_TO_BRAHMIC,
   MODE_TYPING_TO_OTHER,
-  type ListItem,
-  type TextToKramaItem,
   type TransliterateCtx
 } from './context';
 import { match_text_to_krama, only_read_in_longer_text } from './matcher';
@@ -70,8 +74,8 @@ import {
   emit_krama_pieces,
   has_krama_other_than,
   isSkipChar,
-  listItemOfKrama,
-  ANYA_LIST_ITEM,
+  kramaKindOf,
+  kramaMatraIdxOf,
   ZWJ,
   ZWNJ
 } from './helpers';
@@ -121,7 +125,7 @@ function skip_consumed_ta_ext_superscript(
 function emit_skip_char(ctx: TransliterateCtx, char_index: number, char_width: number) {
   ctx.cursor.advance(char_width);
   if (ctx.mode !== MODE_NONE) {
-    prev_context_cleanup(ctx, ' ', null);
+    prev_context_cleanup(ctx, ' ', LIST_KIND_NONE);
     ctx.prev_context.clear();
   }
   ctx.result.emit(ctx.cursor.slice(char_index, char_index + char_width));
@@ -133,7 +137,7 @@ function emit_ascii_digit(ctx: TransliterateCtx, char_index: number, char_width:
   ctx.cursor.advance(char_width);
   // cleanup first, so a pending halant/schwa goes before the digit (k0 -> क्0)
   if (ctx.mode !== MODE_NONE) {
-    prev_context_cleanup(ctx, char, null);
+    prev_context_cleanup(ctx, char, LIST_KIND_NONE);
   }
   ctx.result.emit(char);
 }
@@ -156,8 +160,8 @@ function emit_preserved_custom_char(
     only_read_in_longer_text(from_script_data, cursor, char_index, char_width)
   )
     return false;
-  prev_context_cleanup(ctx, char, from_script_data.list[custom_script_val[0] ?? -1] ?? null);
-  const normal_text = getTypingTextToKramaText(from_script_data, custom_script_val[1]);
+  prev_context_cleanup(ctx, char, custom_script_val[1] ?? LIST_KIND_NONE);
+  const normal_text = getTypingTextToKramaText(from_script_data, custom_script_val[0]);
   ctx.result.emit(normal_text ?? '');
   cursor.advance(char.length);
   return true;
@@ -189,7 +193,7 @@ function emit_typing_custom_char(
   ctx: TransliterateCtx,
   matched_text: string,
   custom_back_ref: number,
-  next: string[] | null | undefined
+  has_next: boolean
 ) {
   const { to_script_data } = ctx;
   const custom_script_char_item = to_script_data.custom_script_chars_arr[custom_back_ref];
@@ -199,55 +203,57 @@ function emit_typing_custom_char(
   prev_context_cleanup(
     ctx,
     matched_text,
-    to_script_data.list[custom_script_char_item[1] ?? -1] ?? null,
-    next
+    custom_script_char_item[2] ?? LIST_KIND_NONE,
+    -1,
+    has_next
   );
   ctx.result.emit(custom_script_char_item[0]);
 }
 
-/** brahmic -> other: the list item (type info) that stands for a match of the brahmic text */
-function source_list_item_of_match(
+/** brahmic -> other: the `ListKind` that stands for a match of the brahmic text */
+function source_kind_of_match(
   ctx: TransliterateCtx,
-  map: TextToKramaItem[1],
+  fallback_kind: number,
   krama: number[]
-): ListItem | null | undefined {
+): number {
   const { from_script_data } = ctx;
-  if (
-    !ctx.use_typing_chars &&
-    map.fallback_list_ref !== undefined &&
-    map.fallback_list_ref !== null
-  )
-    return from_script_data.list[map.fallback_list_ref];
+  if (!ctx.use_typing_chars && fallback_kind !== LIST_KIND_NONE) return fallback_kind;
   // if otherwise then follow the the last kram ref
   // use last as that is prev which will be used to decide svara or vyanjana
   // This condition very well may change in the future so be careful
-  if (krama.length === 0) return null;
-  if (!ctx.is_from_tamil_ext) return listItemOfKrama(from_script_data, krama[0]);
-  const list_refs = krama.map((krama_index) => listItemOfKrama(from_script_data, krama_index));
-  // if mixture of vyanjana and mAtrA then return the first item as anya type
-  if (
-    list_refs.some((item) => item?.type === 'mAtrA') &&
-    list_refs.some((item) => item?.type === 'vyanjana')
-  )
-    return ANYA_LIST_ITEM;
-  if (list_refs.length > 1 && list_refs.some((item) => item === undefined || item === null))
-    return list_refs.at(-1);
-  return list_refs[0];
+  if (krama.length === 0) return LIST_KIND_NONE;
+  if (!ctx.is_from_tamil_ext) return kramaKindOf(from_script_data, krama[0]);
+  let has_matra = false;
+  let has_vyanjana = false;
+  let has_none = false;
+  for (let i = 0; i < krama.length; i++) {
+    const k = kramaKindOf(from_script_data, krama[i]);
+    if (k === LIST_KIND_MATRA) has_matra = true;
+    else if (k === LIST_KIND_VYANJANA) has_vyanjana = true;
+    else if (k === LIST_KIND_NONE) has_none = true;
+  }
+  // if mixture of vyanjana and mAtrA then return anya type
+  if (has_matra && has_vyanjana) return LIST_KIND_ANYA;
+  if (krama.length > 1 && has_none) return kramaKindOf(from_script_data, krama[krama.length - 1]);
+  return kramaKindOf(from_script_data, krama[0]);
 }
 
 /** other -> brahmic: the context update for a match, the item is of the brahmic target */
 function update_context_for_brahmic_target(
   ctx: TransliterateCtx,
   matched_text: string,
-  map: TextToKramaItem[1],
+  fallback_kind: number,
+  has_next: boolean,
   krama: number[]
 ): boolean {
   const { to_script_data } = ctx;
-  let item: ListItem | null | undefined;
-  if (map.fallback_list_ref !== undefined && map.fallback_list_ref !== null) {
-    item = to_script_data.list[map.fallback_list_ref];
-  } else {
-    item = krama.length > 0 ? (listItemOfKrama(to_script_data, krama[0]) ?? null) : null;
+  let item_kind = LIST_KIND_NONE;
+  let item_matra_idx = -1;
+  if (fallback_kind !== LIST_KIND_NONE) {
+    item_kind = fallback_kind;
+  } else if (krama.length > 0) {
+    item_kind = kramaKindOf(to_script_data, krama[0]);
+    item_matra_idx = kramaMatraIdxOf(to_script_data, krama[0]);
   }
   // The halant typed by its own key (`.h`) is passed as the halant itself, so that
   // the cleanup does not add a second one after a vyanjana (k.h -> क्, not क््)
@@ -257,13 +263,14 @@ function update_context_for_brahmic_target(
     return prev_context_cleanup(
       ctx,
       item_text,
-      item,
-      map.next,
+      item_kind,
+      item_matra_idx,
+      has_next,
       ctx.is_to_tamil_ext &&
         isTaExtSuperscriptTail(kramaTextOrEmpty(to_script_data, krama[krama.length - 1]).at(-1))
     );
   }
-  return prev_context_cleanup(ctx, item_text, item);
+  return prev_context_cleanup(ctx, item_text, item_kind, item_matra_idx);
 }
 
 /**
@@ -273,7 +280,8 @@ function update_context_for_brahmic_target(
 function update_context_for_match(
   ctx: TransliterateCtx,
   matched_text: string,
-  map: TextToKramaItem[1],
+  fallback_kind: number,
+  has_next: boolean,
   krama: number[]
 ): boolean {
   switch (ctx.mode) {
@@ -284,12 +292,12 @@ function update_context_for_match(
         // the halant itself, so that the cleanup does not add an inherent vowel before it
         // (ක්‍ෂ -> kSha, not kaSha)
         context_text_of_match(ctx.from_script_data, krama, matched_text, ctx.BRAHMIC_HALANT),
-        source_list_item_of_match(ctx, map, krama)
+        source_kind_of_match(ctx, fallback_kind, krama)
       );
     case MODE_OTHER_TO_BRAHMIC:
-      return update_context_for_brahmic_target(ctx, matched_text, map, krama);
+      return update_context_for_brahmic_target(ctx, matched_text, fallback_kind, has_next, krama);
     case MODE_TYPING_TO_OTHER:
-      return prev_context_cleanup(ctx, matched_text, null, map.next);
+      return prev_context_cleanup(ctx, matched_text, LIST_KIND_NONE, -1, has_next);
     default:
       return false;
   }
@@ -325,11 +333,18 @@ function emit_krama_with_in_match_rules(
 function emit_match_krama(
   ctx: TransliterateCtx,
   matched_text: string,
-  map: TextToKramaItem[1],
+  fallback_kind: number,
+  has_next: boolean,
   krama: number[],
   match_start: number
 ) {
-  const result_concat_status = update_context_for_match(ctx, matched_text, map, krama);
+  const result_concat_status = update_context_for_match(
+    ctx,
+    matched_text,
+    fallback_kind,
+    has_next,
+    krama
+  );
   if (!result_concat_status) {
     if (result_ends_with_ta_ext_superscript(ctx)) emit_krama_after_ta_ext_superscript(ctx, krama);
     else if (ctx.has_in_match_rules && krama.length > 1)
@@ -344,19 +359,15 @@ function emit_match_krama(
  * A match where any one of the krama poiting is -1
  * (prefix-only entries like `c` of `ch` or `S` of `Sh`, emitted as they are)
  */
-function emit_prefix_only_match(
-  ctx: TransliterateCtx,
-  matched_text: string,
-  next: string[] | null | undefined
-) {
+function emit_prefix_only_match(ctx: TransliterateCtx, matched_text: string, has_next: boolean) {
   // cleanup first, so a pending halant goes before the text (kc -> क्c)
   if (ctx.typing_mode) {
     // custom context setup call where -1
     // Like for Sh('), ''(')\
-    prev_context_cleanup(ctx, matched_text, null, next);
+    prev_context_cleanup(ctx, matched_text, LIST_KIND_NONE, -1, has_next);
   } else if (ctx.mode !== MODE_NONE) {
     // like an unknown character (see Step 2), `kca` -> क्cअ
-    prev_context_cleanup(ctx, matched_text, null);
+    prev_context_cleanup(ctx, matched_text, LIST_KIND_NONE);
     ctx.prev_context.clear();
   }
   ctx.result.emit(matched_text);
@@ -368,28 +379,33 @@ function emit_prefix_only_match(
  * @returns `false` when the entry has no krama of its own: its text is read in Step 2
  */
 function emit_match(ctx: TransliterateCtx, match_index: number, match_start: number): boolean {
-  const [matched_text, map] = ctx.text_to_krama_map[match_index];
+  const trie = ctx.compact_map;
+  const matched_text = trie.texts[match_index];
+  const krama = trie.kramas[match_index];
+  const has_next = (trie.flags[match_index] & COMPACT_FLAG_HAS_NEXT) !== 0;
   // we have to componsate for the superscript number's length
   ctx.cursor.advance(
-    matched_text.length - ta_ext_unconsumed_superscript_units(ctx, matched_text, map)
+    matched_text.length - ta_ext_unconsumed_superscript_units(ctx, matched_text, krama)
   );
-  if (
-    ctx.use_typing_chars &&
-    'custom_back_ref' in map &&
-    map.custom_back_ref !== undefined &&
-    map.custom_back_ref !== null
-  ) {
-    emit_typing_custom_char(ctx, matched_text, map.custom_back_ref, map.next);
+  const custom_back_ref = trie.custom_back_ref[match_index];
+  if (ctx.use_typing_chars && custom_back_ref >= 0) {
+    emit_typing_custom_char(ctx, matched_text, custom_back_ref, has_next);
     return true;
   }
-  const krama = map.krama;
-  if (krama === null || krama === undefined) return false;
+  if (krama === null) return false;
   if (has_krama_other_than(krama, -1)) {
-    emit_match_krama(ctx, matched_text, map, krama, match_start);
+    emit_match_krama(
+      ctx,
+      matched_text,
+      trie.fallback_kind[match_index],
+      has_next,
+      krama,
+      match_start
+    );
     return true;
   }
   if (krama.indexOf(-1) !== -1) {
-    emit_prefix_only_match(ctx, matched_text, map.next);
+    emit_prefix_only_match(ctx, matched_text, has_next);
     return true;
   }
   return false;
@@ -402,7 +418,7 @@ function emit_unknown_char(ctx: TransliterateCtx, char: string) {
   // क्‍ष and क‍्ष are kSha (were k‍Sha and ka‍Sha)
   if (ctx.mode === MODE_BRAHMIC_TO_OTHER && (char === ZWJ || char === ZWNJ)) return;
   if (ctx.mode !== MODE_NONE) {
-    prev_context_cleanup(ctx, char, null);
+    prev_context_cleanup(ctx, char, LIST_KIND_NONE);
     ctx.prev_context.clear();
     // clear the array as an unidentified character found
   }
@@ -414,19 +430,35 @@ function update_context_for_krama_char(
   ctx: TransliterateCtx,
   char: string,
   index: number,
-  text_to_krama_item: TextToKramaItem | null
+  match_index: number
 ): boolean {
   switch (ctx.mode) {
     case MODE_BRAHMIC_TO_OTHER:
-      return prev_context_cleanup(ctx, char, listItemOfKrama(ctx.from_script_data, index));
+      return prev_context_cleanup(
+        ctx,
+        char,
+        kramaKindOf(ctx.from_script_data, index),
+        kramaMatraIdxOf(ctx.from_script_data, index)
+      );
     case MODE_OTHER_TO_BRAHMIC:
-      return prev_context_cleanup(ctx, char, listItemOfKrama(ctx.to_script_data, index));
+      return prev_context_cleanup(
+        ctx,
+        char,
+        kramaKindOf(ctx.to_script_data, index),
+        kramaMatraIdxOf(ctx.to_script_data, index)
+      );
     case MODE_TYPING_TO_OTHER:
       // Typing into an `other` script: a key with no krama in the typing map (Romanized `sh` /
       // `ch`, prefixes of `shh` / `sh^` / `chh`) is resolved here. Pass its `next` as in Step 1,
       // so the context is kept while more keys can follow (else `shh` at the start of a word
       // comes out as `śh`), and cleared like in Step 1 when none can.
-      prev_context_cleanup(ctx, char, null, text_to_krama_item?.[1].next);
+      prev_context_cleanup(
+        ctx,
+        char,
+        LIST_KIND_NONE,
+        -1,
+        match_index !== -1 && (ctx.compact_map.flags[match_index] & COMPACT_FLAG_HAS_NEXT) !== 0
+      );
       return false;
     default:
       return false;
@@ -446,27 +478,25 @@ function emit_krama_char(
   match_index: number
 ) {
   const { from_script_data } = ctx;
-  const text_to_krama_item = match_index !== -1 ? ctx.text_to_krama_map[match_index] : null;
+  const matched_text = match_index !== -1 ? ctx.compact_map.texts[match_index] : null;
   let index: number;
-  if (text_to_krama_item === null) {
+  if (matched_text === null) {
     index = kramaIndexOfChar(from_script_data, cp); // by code point, no string needed
   } else {
-    const trie = ctx.use_typing_map
-      ? ctx.lookup_data.compact_typing_map
-      : ctx.lookup_data.compact_map;
+    const trie = ctx.compact_map;
     if (!ctx.use_typing_map && trie.krama_kind[match_index] === KRAMA_KIND_NONE) {
       index = trie.fallback_krama_idx[match_index];
     } else {
-      index = kramaIndexOfText(from_script_data, text_to_krama_item[0]);
+      index = kramaIndexOfText(from_script_data, matched_text);
     }
   }
   // only built when needed
   const char_to_search =
-    text_to_krama_item === null
+    matched_text === null
       ? index === -1 || ctx.mode !== MODE_NONE
         ? ctx.cursor.slice(char_index, char_index + char_width)
         : ''
-      : text_to_krama_item[0];
+      : matched_text;
   if (index === -1) {
     emit_unknown_char(ctx, char_to_search);
     return;
@@ -475,7 +505,7 @@ function emit_krama_char(
     ctx,
     char_to_search,
     index,
-    text_to_krama_item
+    match_index
   );
   if (!result_concat_status) {
     if (result_ends_with_ta_ext_superscript(ctx)) emit_piece_after_ta_ext_superscript(ctx, index);
@@ -680,6 +710,20 @@ export const transliterate_text = async (
   // enabled ones into one list: the core reads these, not the input options.
   const { trans_options: active_resolved_trans_options, custom_rules: resolved_custom_rules } =
     resolve_transliteration_rules(from_script_data, to_script_data, transliteration_input_options);
+  if (
+    from_script_name === 'Normal' &&
+    (typing_mode || active_resolved_trans_options['normal_to_all:use_typing_chars'] === true) &&
+    !to_script_data.typing_loaded
+  ) {
+    await ensureTypingMapLoaded(to_script_data);
+  }
+  if (
+    to_script_name === 'Normal' &&
+    active_resolved_trans_options['all_to_normal:preserve_specific_chars'] === true &&
+    !from_script_data.typing_loaded
+  ) {
+    await ensureTypingMapLoaded(from_script_data);
+  }
   return transliterate_text_core(
     text,
     from_script_name,

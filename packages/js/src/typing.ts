@@ -1,5 +1,13 @@
 import { getNormalizedScriptName } from './utils/lang_list/script_normalization';
-import { ensureTypingLookups, getScriptData } from './utils/get_script_data';
+import {
+  COMPACT_FLAG_HAS_NEXT,
+  LIST_KIND_MATRA,
+  LIST_KIND_SVARA,
+  LIST_KIND_VYANJANA,
+  ensureTypingLookups,
+  ensureTypingMapLoaded,
+  getScriptData
+} from './utils/get_script_data';
 import {
   resolve_transliteration_rules,
   transliterate_text_core,
@@ -150,6 +158,9 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
       getScriptData('Normal'),
       getScriptData(normalized_typing_lang)
     ]);
+    if (!toData.typing_loaded) {
+      await ensureTypingMapLoaded(toData);
+    }
     from_script_data = fromData;
     to_script_data = toData;
     const resolved = resolve_transliteration_rules(fromData, toData);
@@ -961,6 +972,19 @@ export function clearTypingContextOnKeyDown(
 
 type ListType = 'svara' | 'vyanjana' | 'anya' | 'mAtrA';
 
+const listTypeFromKind = (kind: number | undefined): ListType => {
+  switch (kind) {
+    case LIST_KIND_VYANJANA:
+      return 'vyanjana';
+    case LIST_KIND_MATRA:
+      return 'mAtrA';
+    case LIST_KIND_SVARA:
+      return 'svara';
+    default:
+      return 'anya';
+  }
+};
+
 /**
  * Functions to get the krama array for a script.
  *
@@ -975,9 +999,9 @@ export async function getScriptKramaData(script: ScriptLangType) {
     throw new Error(`Invalid script name: ${String(script)}`);
   }
   const script_data = await getScriptData(normalized_typing_lang);
-  const data: [text: string, type: ListType][] = script_data.krama_text_arr.map((val) => [
-    val[0],
-    script_data.list[val[1] ?? -1]?.type ?? 'anya'
+  const data: [text: string, type: ListType][] = script_data.krama_texts.map((text, i) => [
+    text,
+    listTypeFromKind(script_data.krama_kinds[i])
   ]);
   return data;
 }
@@ -997,9 +1021,16 @@ export async function getScriptInputTexts(script: ScriptLangType) {
     throw new Error(`Invalid script name: ${String(script)}`);
   }
   const script_data = await getScriptData(normalized_typing_lang);
-  return script_data.text_to_krama_map
-    .filter(([text, entry]) => text && entry.krama?.length && entry.krama.every((k) => k >= 0))
-    .map(([text]) => text);
+  const out: string[] = [];
+  const trie = script_data.compact_map;
+  for (let i = 0; i < trie.texts.length; i++) {
+    const text = trie.texts[i];
+    const krama = trie.kramas[i];
+    if (text && krama && krama.length > 0 && krama.every((k) => k >= 0)) {
+      out.push(text);
+    }
+  }
+  return out;
 }
 
 /**
@@ -1016,6 +1047,9 @@ export async function getScriptTypingDataMap(script: ScriptLangType) {
     getScriptData(normalized_typing_lang),
     getScriptData('Normal')
   ]);
+  if (!script_data.typing_loaded) {
+    await ensureTypingMapLoaded(script_data);
+  }
   type Item = [text: string, type: ListType, mappings: string[]];
   const mergeDuplicateTextMappings = (items: Item[]) => {
     // Merge items that end up with the same displayed text (and type), and keep mappings unique.
@@ -1062,14 +1096,14 @@ export async function getScriptTypingDataMap(script: ScriptLangType) {
      */
     script_specific_krama_map: Item[];
   } = {
-    common_krama_map: script_data.krama_text_arr.map((v) => [
-      v[0],
-      script_data.list[v[1] ?? -1]?.type ?? 'anya',
+    common_krama_map: script_data.krama_texts.map((text, i) => [
+      text,
+      listTypeFromKind(script_data.krama_kinds[i]),
       []
     ]),
     script_specific_krama_map: script_data.custom_script_chars_arr.map((val) => [
       val[0],
-      script_data.list[val[1] ?? -1]?.type ?? 'anya',
+      listTypeFromKind(val[2]),
       []
     ])
   };
@@ -1077,34 +1111,38 @@ export async function getScriptTypingDataMap(script: ScriptLangType) {
   /** A key without a krama in the typing map is read from the Normal krama (Step 2 of the
    * transliteration), the first index of its text wins */
   const normal_krama_index = new Map<string, number>();
-  for (let i = 0; i < normal_script_data.krama_text_arr.length; i++) {
-    const text = normal_script_data.krama_text_arr[i][0];
+  for (let i = 0; i < normal_script_data.krama_texts.length; i++) {
+    const text = normal_script_data.krama_texts[i];
     if (text && !normal_krama_index.has(text)) normal_krama_index.set(text, i);
   }
   const typing_map_texts = new Set<string>();
   const multi_krama_keys: Item[] = [];
-  for (let i = 0; i < script_data.typing_text_to_krama_map.length; i++) {
-    const item = script_data.typing_text_to_krama_map[i];
-    const normal_text_map = item[0];
+  const typing_trie = script_data.compact_typing_map;
+  for (let i = 0; i < typing_trie.texts.length; i++) {
+    const normal_text_map = typing_trie.texts[i];
     typing_map_texts.add(normal_text_map);
     if (normal_text_map === '') continue;
 
-    if (item[1] && item[1].custom_back_ref !== undefined && item[1].custom_back_ref !== null) {
-      res.script_specific_krama_map[item[1].custom_back_ref][2].push(normal_text_map);
-    } else if (item[1] && item[1].krama && item[1].krama.length === 1) {
-      const krama_index = item[1].krama[0] ?? -1;
+    const custom_back_ref = typing_trie.custom_back_ref[i];
+    const krama = typing_trie.kramas[i];
+    const has_next = (typing_trie.flags[i] & COMPACT_FLAG_HAS_NEXT) !== 0;
+
+    if (custom_back_ref >= 0) {
+      res.script_specific_krama_map[custom_back_ref][2].push(normal_text_map);
+    } else if (krama && krama.length === 1) {
+      const krama_index = krama[0] ?? -1;
       if (krama_index !== -1) {
         res.common_krama_map[krama_index][2].push(normal_text_map);
       }
-    } else if (item[1] && item[1].krama && item[1].krama.length > 1) {
+    } else if (krama && krama.length > 1) {
       // A key of several krama (`x` -> क्ष). An intermediate typing state (`AU` of `AUM`) is
       // not a key of its own
-      if (item[1].next?.length || item[1].krama.some((i) => i === -1)) continue;
-      const text = item[1].krama.map((i) => script_data.krama_text_arr[i]?.[0] ?? '').join('');
-      const last_krama = item[1].krama[item[1].krama.length - 1];
-      const type = script_data.list[script_data.krama_text_arr[last_krama]?.[1] ?? -1]?.type;
-      multi_krama_keys.push([text, type ?? 'anya', [normal_text_map]]);
-    } else if (item[1] && !item[1].krama?.length) {
+      if (has_next || krama.some((k) => k === -1)) continue;
+      const text = krama.map((k) => script_data.krama_texts[k] ?? '').join('');
+      const last_krama = krama[krama.length - 1];
+      const type = listTypeFromKind(script_data.krama_kinds[last_krama]);
+      multi_krama_keys.push([text, type, [normal_text_map]]);
+    } else if (!krama?.length) {
       // a prefix of longer keys which is a character too (`sh` -> श, the start of `shh`)
       const krama_index = normal_krama_index.get(normal_text_map);
       if (krama_index !== undefined) res.common_krama_map[krama_index][2].push(normal_text_map);

@@ -11,6 +11,7 @@ import {
   COMPACT_NO_OVERFLOW,
   LIST_KIND_MATRA,
   LIST_KIND_SVARA,
+  LIST_KIND_VYANJANA,
   type CompactTrie,
   type ScriptData
 } from '../utils/get_script_data';
@@ -25,7 +26,7 @@ import {
   isVedicSvaraTailCp,
   isWordCp,
   kramaIndexOfChar,
-  listItemOfKrama,
+  kramaKindOf,
   make_input_cursor,
   textToKramaMapCharIndex,
   textToKramaMapIndex,
@@ -57,10 +58,10 @@ const sign_has_base = (
       script_data,
       cursor.slice(cursor.prevCharIndex(prev), end)
     );
-    krama_index = script_data.text_to_krama_map[map_index]?.[1].krama?.at(-1) ?? -1;
+    krama_index = (map_index !== -1 ? script_data.compact_map.kramas[map_index]?.at(-1) : -1) ?? -1;
   }
-  const type = listItemOfKrama(script_data, krama_index)?.type;
-  return type === 'vyanjana' || type === 'svara' || type === 'mAtrA';
+  const kind = kramaKindOf(script_data, krama_index);
+  return kind === LIST_KIND_VYANJANA || kind === LIST_KIND_SVARA || kind === LIST_KIND_MATRA;
 };
 
 /**
@@ -76,7 +77,7 @@ export const only_read_in_longer_text = (
 ): boolean => {
   const cp = cursor.cpAt(index);
   let map_index = textToKramaMapCharIndex(script_data, cp);
-  const own_krama = map_index !== -1 ? script_data.text_to_krama_map[map_index][1].krama : null;
+  const own_krama = map_index !== -1 ? script_data.compact_map.kramas[map_index] : null;
   if (
     kramaIndexOfChar(script_data, cp) !== -1 ||
     (own_krama && has_krama_other_than(own_krama, -1))
@@ -90,7 +91,7 @@ export const only_read_in_longer_text = (
     if (next_cps === null || cp === -1 || !next_cps.includes(cp)) break;
     end += cpWidth(cp);
     map_index = textToKramaMapIndex(script_data, cursor.slice(index, end));
-    const krama = map_index !== -1 ? script_data.text_to_krama_map[map_index][1].krama : null;
+    const krama = map_index !== -1 ? script_data.compact_map.kramas[map_index] : null;
     if (krama && has_krama_other_than(krama, -1)) read = true;
   }
   return read;
@@ -99,8 +100,8 @@ export const only_read_in_longer_text = (
 /** The krama is one single vowel (svara / mAtrA) of the script */
 function is_single_vowel_krama(script_data: ScriptData, krama: readonly number[]): boolean {
   if (krama.length !== 1) return false;
-  const type = listItemOfKrama(script_data, krama[0])?.type;
-  return type === 'svara' || type === 'mAtrA';
+  const kind = kramaKindOf(script_data, krama[0]);
+  return kind === LIST_KIND_SVARA || kind === LIST_KIND_MATRA;
 }
 
 /**
@@ -144,7 +145,7 @@ function nfd_split_before_marked_letter(
     cursor.slice(text_index, last_index),
     use_typing_map
   );
-  const head_krama = head_index !== -1 ? ctx.text_to_krama_map[head_index][1].krama : null;
+  const head_krama = head_index !== -1 ? ctx.compact_map.kramas[head_index] : null;
   if (
     is_fully_read_krama(head_krama) &&
     textToKramaMapIndex(
@@ -192,7 +193,7 @@ function scan_longest_match_with_ta_ext_skip(
     if (match_index === -1) return -1;
 
     if (check_vowel_retraction) {
-      const krama = ctx.text_to_krama_map[match_index][1].krama;
+      const krama = ctx.compact_map.kramas[match_index];
       if (krama && krama.length >= 1) {
         if (is_single_vowel_krama(ctx.to_script_data, krama)) {
           last_valid_vowel_match_index = match_index;
@@ -210,7 +211,7 @@ function scan_longest_match_with_ta_ext_skip(
         let ta_ext_index = ta_ext_match_with_superscript(
           ctx,
           halant,
-          ctx.text_to_krama_map[match_index][1].next!,
+          ctx.text_to_krama_map[match_index][2]!,
           char_to_search,
           end_index
         );
@@ -298,7 +299,7 @@ function scan_longest_match(
         let ta_ext_index = ta_ext_match_with_superscript(
           ctx,
           halant,
-          ctx.text_to_krama_map[match_index][1].next!,
+          ctx.text_to_krama_map[match_index][2]!,
           char_to_search,
           end_index
         );
@@ -366,7 +367,8 @@ function split_om_inside_word(
   const { cursor } = ctx;
   if (char_index <= 0 || !isWordCp(cursor.cpAt(cursor.prevCharIndex(char_index))))
     return match_index;
-  const [matched_text, { krama }] = ctx.text_to_krama_map[match_index];
+  const matched_text = ctx.compact_map.texts[match_index];
+  const krama = ctx.compact_map.kramas[match_index];
   if (krama?.length !== 1 || krama[0] !== OM_KRAMA_INDEX) return match_index;
   const code_points = [...matched_text];
   for (let end = code_points.length - 1; end > 0; end--) {
@@ -375,7 +377,7 @@ function split_om_inside_word(
       code_points.slice(0, end).join(''),
       ctx.use_typing_map
     );
-    const part_krama = index !== -1 ? ctx.text_to_krama_map[index][1].krama : null;
+    const part_krama = index !== -1 ? ctx.compact_map.kramas[index] : null;
     if (is_fully_read_krama(part_krama)) return index;
   }
   return match_index;

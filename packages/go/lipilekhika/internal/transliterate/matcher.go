@@ -36,12 +36,12 @@ func signHasBase(s *scriptdata.ScriptData, cursor *inputCursor, index int) bool 
 	if kramaIndex < 0 && end >= 2 {
 		// a vowel sign or vowel written as its parts (ௌ as ெ + ௗ): the text of the last two
 		if mapIndex := s.TextToKramaMapIndex(cursor.slice(end-2, end), false); mapIndex >= 0 {
-			if krama := s.TextToKramaMapArr[mapIndex].Value.Krama; len(krama) > 0 {
+			if krama := s.TextToKramaMap.Krama(mapIndex); len(krama) > 0 {
 				kramaIndex = int(krama[len(krama)-1])
 			}
 		}
 	}
-	switch kramaListItem(s, kramaIndex).Kind() {
+	switch kramaKind(s, kramaIndex) {
 	case scriptdata.ListKindVyanjana, scriptdata.ListKindSvara, scriptdata.ListKindMatra:
 		return true
 	}
@@ -58,19 +58,23 @@ func onlyReadInLongerText(s *scriptdata.ScriptData, cursor *inputCursor, index i
 	}
 	mapIndex := s.TextToKramaMapCharIndex(ch, false)
 	if kramaIndexOfChar(s, ch) >= 0 ||
-		(mapIndex >= 0 && hasKramaOtherThanNeg1(s.TextToKramaMapArr[mapIndex].Value.Krama)) {
+		(mapIndex >= 0 && hasKramaOtherThanNeg1(s.TextToKramaMap.Krama(mapIndex))) {
 		return false
 	}
 	end := index + 1
 	read := false
 	for mapIndex >= 0 {
 		c, ok := cursor.peekAt(end)
-		if !ok || !containsRune(s.TextToKramaMapArr[mapIndex].Value.NextChars, c) {
+		if !ok {
+			break
+		}
+		nextIndex := s.TextToKramaMap.NextTarget(mapIndex, c)
+		if nextIndex < 0 {
 			break
 		}
 		end++
-		mapIndex = s.TextToKramaMapIndex(cursor.slice(index, end), false)
-		if mapIndex >= 0 && hasKramaOtherThanNeg1(s.TextToKramaMapArr[mapIndex].Value.Krama) {
+		mapIndex = nextIndex
+		if hasKramaOtherThanNeg1(s.TextToKramaMap.Krama(mapIndex)) {
 			read = true
 		}
 	}
@@ -102,7 +106,7 @@ func (ctx *transliterateCtx) nfdSplitBeforeMarkedLetter(matchIndex, textIndex, e
 	cursor := &ctx.cursor
 	mark, ok := cursor.peekAt(endIndex)
 	if !ok || !isLatinCombiningMark(mark) ||
-		containsRune(ctx.textToKramaMap[matchIndex].Value.NextChars, mark) {
+		ctx.textToKramaMap.NextTarget(matchIndex, mark) >= 0 {
 		return -1
 	}
 	last, ok := cursor.peekAt(endIndex - 1)
@@ -113,7 +117,7 @@ func (ctx *transliterateCtx) nfdSplitBeforeMarkedLetter(matchIndex, textIndex, e
 	if headIndex < 0 {
 		return -1
 	}
-	if !isFullyReadKrama(ctx.textToKramaMap[headIndex].Value.Krama) ||
+	if !isFullyReadKrama(ctx.textToKramaMap.Krama(headIndex)) ||
 		ctx.lookupData.TextToKramaMapIndex(string(last)+string(mark), ctx.useTypingMap) < 0 {
 		return -1
 	}
@@ -137,12 +141,12 @@ func (ctx *transliterateCtx) scanLongestMatchWithTaExtSkip(textIndex int) (match
 		if matchIndex < 0 {
 			return -1, -1, false
 		}
-		potentialMatch := &ctx.textToKramaMap[matchIndex].Value
-		if checkVowelRetraction && len(potentialMatch.Krama) > 0 {
-			kramaID := potentialMatch.Krama[0]
+		krama := ctx.textToKramaMap.Krama(matchIndex)
+		if checkVowelRetraction && len(krama) > 0 {
+			kramaID := krama[0]
 			if kramaID >= 0 {
-				kind := kramaListItem(ctx.toData, int(kramaID)).Kind()
-				isSingleVowel := len(potentialMatch.Krama) == 1 &&
+				kind := kramaKind(ctx.toData, int(kramaID))
+				isSingleVowel := len(krama) == 1 &&
 					(kind == scriptdata.ListKindSvara || kind == scriptdata.ListKindMatra)
 				if isSingleVowel {
 					lastValidVowelMatchIndex = matchIndex
@@ -151,18 +155,17 @@ func (ctx *transliterateCtx) scanLongestMatchWithTaExtSkip(textIndex int) (match
 				}
 			}
 		}
-		nextChars := potentialMatch.NextChars
-		if len(nextChars) > 0 {
+		if ctx.textToKramaMap.Compact[matchIndex].HasTrans() {
 			nthCh, nthOk := cursor.peekAt(endIndex)
 			if ctx.isFromTamilExt && ctx.fromData.ScriptType == scriptdata.ScriptTypeBrahmic {
-				if index, sup, detached := ctx.taExtMatchWithSuperscript(nextChars, charToSearch, endIndex, nthCh, nthOk); index >= 0 {
+				if index, sup, detached := ctx.taExtMatchWithSuperscript(matchIndex, charToSearch, endIndex, nthCh, nthOk); index >= 0 {
 					return index, sup, detached
 				}
-				if index := ctx.taExtSplitBeforeHalantMatra(nextChars, charToSearch, endIndex, nthCh, nthOk); index >= 0 {
+				if index := ctx.taExtSplitBeforeHalantMatra(matchIndex, charToSearch, endIndex, nthCh, nthOk); index >= 0 {
 					return index, -1, false
 				}
 			}
-			if nthOk && containsRune(nextChars, nthCh) {
+			if nthOk && ctx.textToKramaMap.NextTarget(matchIndex, nthCh) >= 0 {
 				scanUnits++
 				continue
 			}
@@ -187,11 +190,8 @@ func (ctx *transliterateCtx) scanLongestMatch(ch rune, textIndex int) (matchInde
 	if matchIndex < 0 {
 		return -1, -1, false
 	}
-	compactMap := lookupData.CompactMap
-	if useTypingMap {
-		compactMap = lookupData.CompactTypingMap
-	}
-	overflow := lookupData.OverflowTransitions
+	compactMap := ctx.textToKramaMap.Compact
+	overflow := ctx.textToKramaMap.Overflow
 	toMeta := ctx.toData.KramaMeta
 
 	scanUnits := 0
@@ -201,7 +201,7 @@ func (ctx *transliterateCtx) scanLongestMatch(ch rune, textIndex int) (matchInde
 	for {
 		endIndex := textIndex + scanUnits + 1
 		entry := compactMap[matchIndex]
-		hasTrans := (entry.Flags & scriptdata.CompactFlagHasTran) != 0
+		hasTrans := entry.HasTrans()
 
 		// vowel retraction support (kAUM etc.)
 		if checkVowelRetraction && (lastValidVowelMatchIndex >= 0 || hasTrans) {
@@ -213,7 +213,7 @@ func (ctx *transliterateCtx) scanLongestMatch(ch rune, textIndex int) (matchInde
 					return lastValidVowelMatchIndex, -1, false
 				}
 			} else if lastValidVowelMatchIndex >= 0 {
-				krama := ctx.textToKramaMap[matchIndex].Value.Krama
+				krama := ctx.textToKramaMap.Krama(matchIndex)
 				if len(krama) > 0 && krama[0] >= 0 {
 					return lastValidVowelMatchIndex, -1, false
 				}
@@ -226,12 +226,11 @@ func (ctx *transliterateCtx) scanLongestMatch(ch rune, textIndex int) (matchInde
 
 			// Tamil-Extended special handling (superscript numbers after matra/halant/svara)
 			if ctx.isFromTamilExt && ctx.fromData.ScriptType == scriptdata.ScriptTypeBrahmic {
-				nextChars := ctx.textToKramaMap[matchIndex].Value.NextChars
-				charToSearch := ctx.textToKramaMap[matchIndex].Text
-				if index, sup, detached := ctx.taExtMatchWithSuperscript(nextChars, charToSearch, endIndex, nthCh, nthOk); index >= 0 {
+				charToSearch := ctx.textToKramaMap.Text(matchIndex)
+				if index, sup, detached := ctx.taExtMatchWithSuperscript(matchIndex, charToSearch, endIndex, nthCh, nthOk); index >= 0 {
 					return index, sup, detached
 				}
-				if index := ctx.taExtSplitBeforeHalantMatra(nextChars, charToSearch, endIndex, nthCh, nthOk); index >= 0 {
+				if index := ctx.taExtSplitBeforeHalantMatra(matchIndex, charToSearch, endIndex, nthCh, nthOk); index >= 0 {
 					return index, -1, false
 				}
 			}
@@ -277,10 +276,10 @@ func (ctx *transliterateCtx) splitOmInsideWord(matchIndex, textIndex int) int {
 	if prev, ok := ctx.cursor.peekAt(textIndex - 1); !ok || !isWordRune(prev) {
 		return matchIndex
 	}
-	if krama := ctx.textToKramaMap[matchIndex].Value.Krama; len(krama) != 1 || krama[0] != omKramaIndex {
+	if krama := ctx.textToKramaMap.Krama(matchIndex); len(krama) != 1 || krama[0] != omKramaIndex {
 		return matchIndex
 	}
-	matched := ctx.textToKramaMap[matchIndex].Text
+	matched := ctx.textToKramaMap.Text(matchIndex)
 	for end := len(matched) - 1; end > 0; end-- {
 		if !utf8.RuneStart(matched[end]) {
 			continue
@@ -289,7 +288,7 @@ func (ctx *transliterateCtx) splitOmInsideWord(matchIndex, textIndex int) int {
 		if index < 0 {
 			continue
 		}
-		if isFullyReadKrama(ctx.textToKramaMap[index].Value.Krama) {
+		if isFullyReadKrama(ctx.textToKramaMap.Krama(index)) {
 			return index
 		}
 	}

@@ -262,7 +262,7 @@ export function transliterate_other_to_brahmic_fast(
   const trie_flags = trie.flags;
   const trie_single = trie.single_krama;
   const trie_kind = trie.krama_kind;
-  const trie_fb_list = trie.fallback_list_ref;
+  const trie_fb_kind = trie.fallback_kind;
   const trie_fb_krama = trie.fallback_krama_idx;
   const trie_custom_back = trie.custom_back_ref;
   const trie_texts = trie.texts;
@@ -272,8 +272,6 @@ export function transliterate_other_to_brahmic_fast(
   const to_kinds = to_data.krama_kinds;
   const to_flags = to_data.krama_flags;
   const to_matra_idx = to_data.krama_matra_idx;
-  const to_list_kinds = to_data.list_kinds;
-  const to_list_matra = to_data.list_matra_idx;
   const halant = to_data.script_type === 'brahmic' ? to_data.halant : '';
   const nuqta = to_data.script_type === 'brahmic' ? (to_data.nuqta ?? null) : null;
 
@@ -468,13 +466,7 @@ export function transliterate_other_to_brahmic_fast(
       const cbr = trie_custom_back[match_index];
       if (cbr >= 0 && cbr < to_data.custom_script_chars_arr.length) {
         const custom_item = to_data.custom_script_chars_arr[cbr];
-        const ref = custom_item[1];
-        const item_kind =
-          ref !== null && ref >= 0 && ref < to_list_kinds.length
-            ? to_list_kinds[ref]
-            : LIST_KIND_NONE;
-        const item_matra =
-          ref !== null && ref >= 0 && ref < to_list_matra.length ? to_list_matra[ref] : -1;
+        const item_kind = custom_item[2] ?? LIST_KIND_NONE;
         const is_halant = match_slice === halant;
         const is_nuqta = nuqta !== null && match_slice === nuqta;
 
@@ -488,12 +480,8 @@ export function transliterate_other_to_brahmic_fast(
           }
         }
         const prev_is_vy = (prev_state & PREV_KIND_MASK) === LIST_KIND_VYANJANA;
-        if (prev_is_vy && (item_kind === LIST_KIND_MATRA || item_kind === LIST_KIND_SVARA)) {
-          if (item_kind === LIST_KIND_SVARA) {
-            if (item_matra >= 0 && item_matra < to_texts.length) out += to_texts[item_matra];
-          } else {
-            out += match_slice;
-          }
+        if (prev_is_vy && item_kind === LIST_KIND_MATRA) {
+          out += match_slice;
         } else if (
           (!include_inherent_vowel && prev_is_vy && item_kind !== LIST_KIND_MATRA && !is_halant) ||
           (include_inherent_vowel &&
@@ -517,12 +505,12 @@ export function transliterate_other_to_brahmic_fast(
 
     const sk = trie_single[match_index];
     if (sk >= 0) {
-      const fb_ref = trie_fb_list[match_index];
+      const fb_kind = trie_fb_kind[match_index];
       let item_kind: number;
       let item_matra: number;
-      if (fb_ref >= 0 && fb_ref < to_list_kinds.length) {
-        item_kind = to_list_kinds[fb_ref];
-        item_matra = to_list_matra[fb_ref];
+      if (fb_kind !== LIST_KIND_NONE) {
+        item_kind = fb_kind;
+        item_matra = -1;
       } else {
         item_kind = sk < to_kinds.length ? to_kinds[sk] : LIST_KIND_NONE;
         item_matra = sk < to_matra_idx.length ? to_matra_idx[sk] : -1;
@@ -571,12 +559,11 @@ export function transliterate_other_to_brahmic_fast(
     const kind = trie_kind[match_index];
     if (kind === KRAMA_KIND_HAS_OUTPUT) {
       const krama = trie_kramas[match_index]!;
-      const fb_ref = trie_fb_list[match_index];
+      const fb_kind = trie_fb_kind[match_index];
       let item_kind = LIST_KIND_NONE;
       let item_matra = -1;
-      if (fb_ref >= 0 && fb_ref < to_list_kinds.length) {
-        item_kind = to_list_kinds[fb_ref];
-        item_matra = to_list_matra[fb_ref];
+      if (fb_kind !== LIST_KIND_NONE) {
+        item_kind = fb_kind;
       } else if (krama.length > 0 && krama[0] >= 0 && krama[0] < to_kinds.length) {
         item_kind = to_kinds[krama[0]];
         item_matra = to_matra_idx[krama[0]];
@@ -713,14 +700,13 @@ export function transliterate_brahmic_to_other_fast(
   const trie_flags = trie.flags;
   const trie_single = trie.single_krama;
   const trie_kind = trie.krama_kind;
-  const trie_fb_list = trie.fallback_list_ref;
+  const trie_fb_kind = trie.fallback_kind;
   const trie_fb_krama = trie.fallback_krama_idx;
   const trie_texts = trie.texts;
   const trie_kramas = trie.kramas;
 
   const from_kinds = from_data.krama_kinds;
   const from_flags = from_data.krama_flags;
-  const from_list_kinds = from_data.list_kinds;
   const to_texts = to_data.krama_texts;
   const dead_consonant_sign_index = from_data.dead_consonant_sign_index;
   const halant = from_data.script_type === 'brahmic' ? from_data.halant : '';
@@ -897,10 +883,10 @@ export function transliterate_brahmic_to_other_fast(
     const matched_text = trie_texts[match_index];
     const sk = trie_single[match_index];
     if (sk >= 0) {
-      const fb_ref = trie_fb_list[match_index];
+      const fb_kind = trie_fb_kind[match_index];
       const item_kind =
-        fb_ref >= 0 && fb_ref < from_list_kinds.length
-          ? from_list_kinds[fb_ref]
+        fb_kind !== LIST_KIND_NONE
+          ? fb_kind
           : sk < from_kinds.length
             ? from_kinds[sk]
             : LIST_KIND_NONE;
@@ -935,10 +921,10 @@ export function transliterate_brahmic_to_other_fast(
     const kind = trie_kind[match_index];
     if (kind === KRAMA_KIND_HAS_OUTPUT) {
       const krama = trie_kramas[match_index]!;
-      const fb_ref = trie_fb_list[match_index];
+      const fb_kind = trie_fb_kind[match_index];
       let item_kind = LIST_KIND_NONE;
-      if (fb_ref >= 0 && fb_ref < from_list_kinds.length) {
-        item_kind = from_list_kinds[fb_ref];
+      if (fb_kind !== LIST_KIND_NONE) {
+        item_kind = fb_kind;
       } else if (krama.length > 0 && krama[0] >= 0 && krama[0] < from_kinds.length) {
         item_kind = from_kinds[krama[0]];
       }

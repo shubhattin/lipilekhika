@@ -9,17 +9,14 @@ import (
 )
 
 func kramaTextOrEmpty(s *scriptdata.ScriptData, idx int) string {
-	if idx < 0 || idx >= len(s.KramaTextArr) {
+	if idx < 0 || idx >= len(s.KramaMeta) {
 		return ""
 	}
-	return s.KramaTextArr[idx].Text
+	return s.KramaMeta[idx].Text
 }
 
 func kramaIndexOfText(s *scriptdata.ScriptData, text string) int {
-	if idx, ok := s.KramaTextLookup[text]; ok {
-		return idx
-	}
-	return -1
+	return s.KramaIndexOfText(text)
 }
 
 // kramaIndexOfChar is kramaIndexOfText for a single rune (no string needed).
@@ -27,23 +24,20 @@ func kramaIndexOfChar(s *scriptdata.ScriptData, r rune) int {
 	return s.KramaTextCharLookup.Get(r)
 }
 
-// kramaListItem returns the list item referenced by the krama_text_arr entry `kramaIdx`.
-func kramaListItem(s *scriptdata.ScriptData, kramaIdx int) *scriptdata.ListItem {
-	if kramaIdx < 0 || kramaIdx >= len(s.KramaTextArr) {
-		return nil
+// kramaListMeta returns the ListMeta (kind + linked matra index) of krama_text_arr[kramaIdx].
+func kramaListMeta(s *scriptdata.ScriptData, kramaIdx int) scriptdata.ListMeta {
+	if kramaIdx < 0 || kramaIdx >= len(s.KramaMeta) {
+		return scriptdata.ListMetaEmpty
 	}
-	ref := s.KramaTextArr[kramaIdx].ListArrRef
-	if ref == nil {
-		return nil
-	}
-	return listItemAt(s, int(*ref))
+	km := s.KramaMeta[kramaIdx]
+	return scriptdata.ListMeta{Kind: km.Kind, MatraKramaIdx: km.MatraKramaIdx}
 }
 
-func listItemAt(s *scriptdata.ScriptData, i int) *scriptdata.ListItem {
-	if i < 0 || i >= len(s.List) {
-		return nil
+func kramaKind(s *scriptdata.ScriptData, kramaIdx int) scriptdata.ListKind {
+	if kramaIdx < 0 || kramaIdx >= len(s.KramaMeta) {
+		return scriptdata.ListKindNone
 	}
-	return &s.List[i]
+	return s.KramaMeta[kramaIdx].Kind
 }
 
 // resultStringBuilder constructs the output string.
@@ -522,11 +516,11 @@ func hasKramaOtherThanNeg1(krama []int16) bool {
 	return false
 }
 
-// anyKramaKind reports whether any krama entry's list item has the given kind
-// (`ListKindNone` matches entries without a list item).
+// anyKramaKind reports whether any krama entry has the given kind
+// (`ListKindNone` matches entries without a kind).
 func anyKramaKind(s *scriptdata.ScriptData, krama []int16, kind scriptdata.ListKind) bool {
 	for _, k := range krama {
-		if kramaListItem(s, int(k)).Kind() == kind {
+		if kramaKind(s, int(k)) == kind {
 			return true
 		}
 	}
@@ -550,5 +544,5 @@ func isFullyReadKrama(krama []int16) bool {
 // isMatraChar reports whether the character is a mAtrA (vowel sign) of the script
 func isMatraChar(s *scriptdata.ScriptData, r rune) bool {
 	i := kramaIndexOfChar(s, r)
-	return i >= 0 && kramaListItem(s, i).Kind() == scriptdata.ListKindMatra
+	return i >= 0 && kramaKind(s, i) == scriptdata.ListKindMatra
 }

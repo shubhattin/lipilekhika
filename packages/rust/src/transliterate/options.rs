@@ -30,15 +30,21 @@ pub fn get_active_custom_options(
 
     let from_script_name = from_script_data.script_name;
     let to_script_name = to_script_data.script_name;
-    let mut active = CustomOptions::default();
+    let input_mask = input_options.as_bitmask();
+    if input_mask == 0 {
+        return CustomOptions::default();
+    }
+    let mut active_mask = 0u32;
 
     let from_type = custom_option_script_type_of(from_script_data);
     let to_type = custom_option_script_type_of(to_script_data);
+    let all_options = crate::script_data::get_custom_options();
 
-    for (key, enabled) in input_options.as_entries() {
-        let Some(option_info) = crate::script_data::get_custom_option(key) else {
+    for (i, option_info) in all_options.iter().enumerate() {
+        let bit = 1u32 << i;
+        if (input_mask & bit) == 0 {
             continue;
-        };
+        }
 
         let from_matches = option_info
             .from_script_type
@@ -59,14 +65,12 @@ pub fn get_active_custom_options(
                 .as_ref()
                 .is_some_and(|names| names.iter().any(|n| n == to_script_name));
 
-        if from_matches && to_matches {
-            active
-                .try_set(key, enabled)
-                .expect("CustomOptions keys must remain in sync with custom_options.json");
+        if to_matches {
+            active_mask |= bit;
         }
     }
 
-    active
+    CustomOptions::from_bitmask(active_mask)
 }
 
 #[derive(Debug, Clone)]
@@ -96,13 +100,12 @@ pub fn resolve_transliteration_rules(
     );
 
     let mut custom_rules: Vec<Rule> = Vec::new();
-
-    for (key, enabled) in trans_options.as_entries() {
-        if !enabled {
-            continue;
-        }
-        if let Some(opt) = crate::script_data::get_custom_option(key) {
-            custom_rules.extend(opt.rules());
+    let active_mask = trans_options.as_bitmask();
+    if active_mask != 0 {
+        for (i, opt) in crate::script_data::get_custom_options().iter().enumerate() {
+            if (active_mask & (1u32 << i)) != 0 {
+                custom_rules.extend(opt.rules());
+            }
         }
     }
 

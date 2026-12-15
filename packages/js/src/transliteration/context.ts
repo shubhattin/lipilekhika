@@ -5,6 +5,7 @@ import {
   LIST_KIND_NONE,
   LIST_KIND_SVARA,
   LIST_KIND_VYANJANA,
+  type CompactTrie,
   type ScriptData
 } from '../utils/get_script_data';
 import type { script_list_type } from '../utils/lang_list';
@@ -23,7 +24,6 @@ import {
   ZWJ
 } from './helpers';
 
-export type ListItem = ScriptData['list'][number];
 export type TextToKramaItem =
   | ScriptData['text_to_krama_map'][number]
   | ScriptData['typing_text_to_krama_map'][number];
@@ -84,6 +84,8 @@ export type TransliterateCtx = {
   lookup_data: ScriptData;
   /** The map whose indices the lookups (`textToKramaMapIndex`, ...) return */
   text_to_krama_map: TextToKramaItem[];
+  /** Compact trie mirroring `text_to_krama_map` */
+  compact_map: CompactTrie;
   /** code points of the `next` list of each entry of `text_to_krama_map` */
   text_to_krama_next_cps: (number[] | null)[];
   from_is_other: boolean;
@@ -181,6 +183,7 @@ export function create_transliterate_ctx(
     text_to_krama_map: use_typing_map
       ? to_script_data.typing_text_to_krama_map
       : from_script_data.text_to_krama_map,
+    compact_map: use_typing_map ? to_script_data.compact_typing_map : from_script_data.compact_map,
     text_to_krama_next_cps: use_typing_map
       ? to_script_data.next_cps_typing_text_to_krama_map
       : from_script_data.next_cps_text_to_krama_map,
@@ -257,34 +260,19 @@ function clear_context_after_matra(ctx: TransliterateCtx) {
   ctx.prev_context.clearIfVyanjanaMatra();
 }
 
-function list_type_to_kind(t: ListItem['type'] | undefined): number {
-  switch (t) {
-    case 'anya':
-      return LIST_KIND_ANYA;
-    case 'vyanjana':
-      return LIST_KIND_VYANJANA;
-    case 'mAtrA':
-      return LIST_KIND_MATRA;
-    case 'svara':
-      return LIST_KIND_SVARA;
-    default:
-      return LIST_KIND_NONE;
-  }
-}
-
 /** brahmic -> other: the inherent vowel of the vyanjana before the item, when the item is not
  * its mAtrA or halant */
 function emit_pending_schwa(
   ctx: TransliterateCtx,
   item_text: string | undefined,
-  item_type: ListItem['type'] | undefined
+  item_kind: number
 ) {
   const { BRAHMIC_HALANT, BRAHMIC_NUQTA } = ctx;
   // Short-circuit chain ordered cheapest/most selective first (all checks are pure).
   // Since `item_text !== halant` is required, the former "to anya or null" check
   // (`(type !== mAtrA && text !== halant) || anya || null`) reduces to `type !== mAtrA`.
   if (
-    item_type !== 'mAtrA' &&
+    item_kind !== LIST_KIND_MATRA &&
     // vyanjana or vyanjana, nuqta
     prev_ends_with_vyanjana(ctx) &&
     // two special cases to ignore
@@ -304,14 +292,14 @@ function emit_pending_schwa(
 function join_to_prev_vyanjana(
   ctx: TransliterateCtx,
   item_text: string | undefined,
-  item_list: ListItem | null | undefined
+  item_kind: number,
+  item_matra_idx: number
 ): boolean {
-  const item_type = item_list?.type;
   const prev_is_vyanjana = ctx.prev_context.lastIsVyanjana();
-  if (prev_is_vyanjana && (item_type === 'mAtrA' || item_type === 'svara')) {
+  if (prev_is_vyanjana && (item_kind === LIST_KIND_MATRA || item_kind === LIST_KIND_SVARA)) {
     const linked_mAtrA =
-      item_list!.type === 'svara'
-        ? kramaTextOrEmpty(ctx.to_script_data, item_list!.mAtrA_krama_ref?.[0] ?? -1)
+      item_kind === LIST_KIND_SVARA
+        ? kramaTextOrEmpty(ctx.to_script_data, item_matra_idx)
         : item_text!;
     if (result_ends_with_ta_ext_superscript(ctx)) {
       emitPiecesWithReorder(ctx.result, [linked_mAtrA], ctx.BRAHMIC_HALANT!, true);
@@ -324,10 +312,10 @@ function join_to_prev_vyanjana(
     // default transliteration behavior (without schwa deletion)
     (!ctx.include_inherent_vowel &&
       prev_is_vyanjana &&
-      item_type !== 'mAtrA' &&
+      item_kind !== LIST_KIND_MATRA &&
       item_text !== ctx.BRAHMIC_HALANT) ||
     // if to include inherent vowel then check when to add that skipped halant
-    (ctx.include_inherent_vowel && item_type === 'vyanjana' && prev_ends_with_vyanjana(ctx))
+    (ctx.include_inherent_vowel && item_kind === LIST_KIND_VYANJANA && prev_ends_with_vyanjana(ctx))
   ) {
     emit_halant(ctx);
   }
@@ -338,32 +326,31 @@ function join_to_prev_vyanjana(
 function update_prev_context(
   ctx: TransliterateCtx,
   item_text: string | undefined,
-  item_type: ListItem['type'] | undefined,
-  next: string[] | null | undefined,
+  item_kind: number,
+  has_next: boolean,
   emits_ta_ext_superscript_tail: boolean
 ) {
   const is_nuqta = ctx.BRAHMIC_NUQTA !== null && item_text === ctx.BRAHMIC_NUQTA;
-  const kind = list_type_to_kind(item_type);
   if (!ctx.typing_mode) {
-    ctx.prev_context.push(item_text, kind, is_nuqta);
+    ctx.prev_context.push(item_text, item_kind, is_nuqta);
     return;
   }
   // custom typing mode context clear logic
   // only clear context if there are no next characters
   if (
-    (next === undefined || next === null || next.length === 0) &&
+    !has_next &&
     // the case below is to enable typing of _, ' (Vedic svara chihnas too)
     !(
       ctx.is_to_tamil_ext &&
       (emits_ta_ext_superscript_tail || isTaExtSuperscriptTail(ctx.result.lastChar()))
     ) &&
     // do not clear the context only if case where the current added element is a vyanjana
-    item_type !== 'vyanjana'
+    item_kind !== LIST_KIND_VYANJANA
   ) {
     ctx.prev_context.clear();
     return;
   }
-  ctx.prev_context.push(item_text, kind, is_nuqta);
+  ctx.prev_context.push(item_text, item_kind, is_nuqta);
 }
 
 /**
@@ -371,9 +358,9 @@ function update_prev_context(
  * halant, or the item itself as a mAtrA), then adds the item to the context.
  *
  * @param item_text text of the current item (stored in the context)
- * @param item_list list item (type info) of the current item
- * @param next the keys that can follow the item (typing mode: the context is kept while more
- * keys can follow)
+ * @param item_kind `ListKind` (`LIST_KIND_*`) of the current item
+ * @param item_matra_idx linked mAtrA krama index if `item_kind === LIST_KIND_SVARA`, else `-1`
+ * @param has_next whether more keys can follow the item (typing mode: context is kept while true)
  * @param emits_ta_ext_superscript_tail the text of the current item (emitted after this call)
  * ends with a Tamil-Extended superscript, eg `RR` -> `ரூ²`. Like when the superscript is already
  * the last character, the typing context is kept so that a Vedic svara typed next goes before it.
@@ -382,24 +369,25 @@ function update_prev_context(
 export function prev_context_cleanup(
   ctx: TransliterateCtx,
   item_text: string | undefined,
-  item_list: ListItem | null | undefined,
-  next: string[] | null | undefined = null,
+  item_kind: number,
+  item_matra_idx: number = -1,
+  has_next: boolean = false,
   emits_ta_ext_superscript_tail: boolean = false
 ): boolean {
-  const item_type = item_list?.type;
   // (on the last call, `flush_prev_context`, the Rust and Go versions also clear here)
-  if (item_type === 'anya') clear_context_after_matra(ctx);
+  if (item_kind === LIST_KIND_ANYA) clear_context_after_matra(ctx);
   let result_str_concat_status = false;
-  if (ctx.mode === MODE_BRAHMIC_TO_OTHER) emit_pending_schwa(ctx, item_text, item_type);
+  if (ctx.mode === MODE_BRAHMIC_TO_OTHER) emit_pending_schwa(ctx, item_text, item_kind);
   else if (ctx.mode === MODE_OTHER_TO_BRAHMIC)
-    result_str_concat_status = join_to_prev_vyanjana(ctx, item_text, item_list);
-  update_prev_context(ctx, item_text, item_type, next, emits_ta_ext_superscript_tail);
+    result_str_concat_status = join_to_prev_vyanjana(ctx, item_text, item_kind, item_matra_idx);
+  update_prev_context(ctx, item_text, item_kind, has_next, emits_ta_ext_superscript_tail);
   return result_str_concat_status;
 }
 
 /** After the last character: the inherent vowel / halant still owed to a trailing vyanjana.
  * Nothing is added to the context. */
 export function flush_prev_context(ctx: TransliterateCtx) {
-  if (ctx.mode === MODE_BRAHMIC_TO_OTHER) emit_pending_schwa(ctx, undefined, undefined);
-  else if (ctx.mode === MODE_OTHER_TO_BRAHMIC) join_to_prev_vyanjana(ctx, undefined, null);
+  if (ctx.mode === MODE_BRAHMIC_TO_OTHER) emit_pending_schwa(ctx, undefined, LIST_KIND_NONE);
+  else if (ctx.mode === MODE_OTHER_TO_BRAHMIC)
+    join_to_prev_vyanjana(ctx, undefined, LIST_KIND_NONE, -1);
 }

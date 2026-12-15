@@ -32,10 +32,12 @@ describe('An alternate spelling is read like the standard one', () => {
       // a consonant, so that a vowel is checked as a mAtrA too
       const k = (await transliterate('क', 'Devanagari', script)).replace(/a$/, '');
       const mismatches: string[] = [];
-      for (const [text, value] of data.text_to_krama_map) {
-        const krama = value.krama;
+      const trie = data.compact_map;
+      for (let i = 0; i < trie.texts.length; i++) {
+        const text = trie.texts[i];
+        const krama = trie.kramas[i];
         if (!krama || krama.length !== 1 || krama[0] === -1) continue;
-        const standard = data.krama_text_arr[krama[0]]?.[0];
+        const standard = data.krama_texts[krama[0]];
         if (!standard || standard === text || EXCEPTIONS[script]?.includes(text)) continue;
         for (const [before, after] of [
           ['', ''],

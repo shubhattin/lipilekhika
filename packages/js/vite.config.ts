@@ -296,19 +296,20 @@ function copyAndMinifyJsonPlugin(): Plugin {
         const srcDir = path.resolve(__dirname, 'src/script_data');
         const destDir = path.resolve(__dirname, 'dist/umd_json/script_data');
 
-        fs.mkdirSync(destDir, { recursive: true });
-
-        // script data files
-        const files = fs.readdirSync(srcDir);
-        for (const file of files) {
-          if (file.endsWith('.json')) {
-            const sourcePath = path.join(srcDir, file);
-            const destPath = path.join(destDir, file);
-            const content = fs.readFileSync(sourcePath, 'utf-8');
+        const copyJsonDir = (fromDir: string, toDir: string) => {
+          if (!fs.existsSync(fromDir)) return;
+          fs.mkdirSync(toDir, { recursive: true });
+          for (const file of fs.readdirSync(fromDir)) {
+            if (!file.endsWith('.json')) continue;
+            const content = fs.readFileSync(path.join(fromDir, file), 'utf-8');
             const minified = JSON.stringify(JSON.parse(content));
-            fs.writeFileSync(destPath, minified, 'utf-8');
+            fs.writeFileSync(path.join(toDir, file), minified, 'utf-8');
           }
-        }
+        };
+
+        // script data files and shared typing map files
+        copyJsonDir(srcDir, destDir);
+        copyJsonDir(path.join(srcDir, 'typing_maps'), path.join(destDir, 'typing_maps'));
       } catch (error) {
         console.error('Error copying and minifying JSON files:', error);
       }

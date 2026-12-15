@@ -52,7 +52,7 @@ The script data that every package uses is defined in [`lipi_script_data`](lipi_
 | --- | --- | --- |
 | JS | `packages/js/src/script_data/`, `src/custom_options.json` | no |
 | Rust | `src/generated/lipi_data.bin` (written by `make-script-data` itself), and the JSON in `packages/rust/data/`, from which `lipilekhika-datagen` writes `src/scripts.rs`, `src/custom_options.rs` | the generated files |
-| Go | the JSON in `packages/go/lipilekhika/data/`, from which `cmd/generate-data` writes `data/gob/*.gob` | the gob files |
+| Go | `packages/go/lipilekhika/data/lipi_data.bin` and `internal/scriptdata/script_list_gen.go` (written by `make-script-data` itself) | yes |
 | Python | `packages/python/lipilekhika/types.py` | yes |
 
 So it also needs [**Rust**](https://www.rust-lang.org) / [**Cargo**](https://doc.rust-lang.org/cargo/) with the `rustfmt` component (included by default with rustup) and [**Go**](https://go.dev). Without them the rest of the data is still generated, but it warns that the committed Rust (or Go) data was not updated. Run it after changing the script data, and commit the updated files.
@@ -391,7 +391,7 @@ Go has no package registry to publish to: a version of the module is a git tag o
 - **Module path**: `github.com/shubhattin/lipilekhika/packages/go/lipilekhika` (the `module` line of [`go.mod`](packages/go/lipilekhika/go.mod)), which is also the import path.
 - **Tag**: the module is in a subdirectory, so its version tags carry the directory as a prefix: `packages/go/lipilekhika/v1.2.3`. A tag without the prefix (`v1.2.3`, `go-lib@v1.2.3`) is not seen by Go.
 - **Version**: only the tag has it, `go.mod` has no version field. The changelog is [`packages/go/lipilekhika/CHANGELOG.md`](packages/go/lipilekhika/CHANGELOG.md).
-- **Script data**: the module embeds `data/gob/*.gob` (`//go:embed` in `data/embed.go`). They are committed, and the tagged commit is exactly what users download, nothing is built for them. `bun run make-script-data` regenerates them, and Go CI ([`go_ci.yml`](.github/workflows/go_ci.yml)) fails when they are out of date. So tag a commit of `main` whose Go CI passed.
+- **Script data**: the module embeds `data/lipi_data.bin` (`//go:embed` in `data/embed.go`) along with `internal/scriptdata/script_list_gen.go`. They are committed, and the tagged commit is exactly what users download, nothing is built for them. `bun run make-script-data` regenerates them, and Go CI ([`go_ci.yml`](.github/workflows/go_ci.yml)) fails when they are out of date. So tag a commit of `main` whose Go CI passed.
 - **Distribution**: on the first `go get` of a version, the Go module proxy (`proxy.golang.org`) downloads the tagged directory and keeps it, and the checksum database records its hash (users get it in `go.sum`). [pkg.go.dev](https://pkg.go.dev/github.com/shubhattin/lipilekhika/packages/go/lipilekhika) shows the documentation of the versions the proxy has.
 - **A version can not be changed**: once the proxy has it, moving or re-creating the tag does not change what users get (and a direct download from git then fails the checksum check). Fix a bad release with a new version; a `retract` directive in `go.mod` marks the bad one.
 - **Version numbers**: `v0.x.y` makes no compatibility promise. `v2.0.0` and later need the module path to end in `/v2` (`.../packages/go/lipilekhika/v2`), so go from `v0` to `v1`, not to `v2`.

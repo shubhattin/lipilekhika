@@ -1,12 +1,30 @@
 import type { script_list_type } from '../../utils/lang_list';
-import type { OutputScriptData } from '@lipilekhika/script-data/output_script_data_schema';
-import { fetchScriptDataPayload } from '@lipilekhika/script-data-source';
+import type {
+  CustomScriptCharEntry,
+  KramaTextEntry,
+  ListKind,
+  OutputScriptData,
+  TextToKramaMapEntry,
+  TypingMapData,
+  TypingTextToKramaMapEntry
+} from '@lipilekhika/script-data/output_script_data_schema';
+import { fetchScriptDataPayload, fetchTypingMapPayload } from '@lipilekhika/script-data-source';
 import { CharIndexTable, DIRECT_KRAMA_FLAG, SKIP_CHAR_TAG, single_code_point } from './char_table';
 
 const SCRIPT_DATA_PROMISE_CACHE: Partial<Record<script_list_type, Promise<ScriptData>>> = {};
 const SCRIPT_DATA_RESOLVED_CACHE: Partial<Record<script_list_type, ScriptData>> = {};
 
-type _custom_script_chars_arr_type = OutputScriptData['custom_script_chars_arr'][number];
+type TypingMapRuntime = {
+  typing_text_to_krama_map: TypingMapData;
+  map_typing_text_to_krama_map: Map<string, number>;
+  char_typing_text_to_krama_map: CharIndexTable;
+  next_cps_typing_text_to_krama_map: (number[] | null)[];
+  compact_typing_map: CompactTrie;
+  typing_combined_char_table: CharIndexTable | null;
+};
+
+const TYPING_MAP_PROMISE_CACHE = new Map<string, Promise<TypingMapRuntime>>();
+const TYPING_MAP_RESOLVED_CACHE = new Map<string, TypingMapRuntime>();
 
 export const LIST_KIND_NONE = 0;
 export const LIST_KIND_ANYA = 1;
@@ -44,7 +62,7 @@ export type CompactTrie = {
   overflow_idx: Uint16Array;
   overflow: OverflowTransitions[];
   single_krama: Int16Array;
-  fallback_list_ref: Int16Array;
+  fallback_kind: Uint8Array;
   fallback_krama_idx: Int16Array;
   custom_back_ref: Int16Array;
   krama_kind: Uint8Array;
@@ -72,6 +90,12 @@ export type ScriptData = OutputScriptData & {
   map_text_to_krama_map: Map<string, number>;
   /** single code point keys of `text_to_krama_map` -> index */
   char_text_to_krama_map: CharIndexTable;
+  /** Whether the shared typing map (if any) has been loaded and attached to this script */
+  typing_loaded: boolean;
+  /** Shared typing map runtime (lazily loaded when typing / preserve-specific-chars is used) */
+  typing_runtime: TypingMapRuntime | null;
+  /** Resolved typing map entries (empty until `ensureTypingMapLoaded` resolves, or for `Normal`) */
+  typing_text_to_krama_map: TypingMapData;
   /** `key` - text, `value` - index in `typing_text_to_krama_map` */
   map_typing_text_to_krama_map: Map<string, number>;
   /** single code point keys of `typing_text_to_krama_map` -> index */
@@ -82,10 +106,8 @@ export type ScriptData = OutputScriptData & {
   next_cps_text_to_krama_map: (number[] | null)[];
   /** Same as `next_cps_text_to_krama_map` but for `typing_text_to_krama_map` */
   next_cps_typing_text_to_krama_map: (number[] | null)[];
-  map_custom_script_chars_arr: Map<
-    string,
-    [_custom_script_chars_arr_type[1], _custom_script_chars_arr_type[2]]
-  >;
+  /** `key` - custom char text, `value` - `[back_ref, kind]` */
+  map_custom_script_chars_arr: Map<string, [number | null, ListKind | undefined]>;
   /** Index in `text_to_krama_map` of a sign written as a consonant + halant (the Tamil anusvAra
    * ம்), `-1` if the script has none. Where the sign cannot be it is that consonant + halant. */
   dead_consonant_sign_index: number;
@@ -97,10 +119,6 @@ export type ScriptData = OutputScriptData & {
   krama_flags: Uint8Array;
   /** Flat per-krama linked matra krama index for svaras (`-1` otherwise) */
   krama_matra_idx: Int16Array;
-  /** Flat per-list ListKind tags */
-  list_kinds: Uint8Array;
-  /** Flat per-list linked matra krama index for svaras (`-1` otherwise) */
-  list_matra_idx: Int16Array;
   /** Combined single-code-point lookup for non-typing transliteration */
   combined_char_table: CharIndexTable;
   /** Combined single-code-point lookup for typing mode (`Normal -> self`), lazily initialized */
@@ -111,19 +129,18 @@ export type ScriptData = OutputScriptData & {
   compact_typing_map: CompactTrie;
 };
 
-const list_kind_of = (t: string | undefined): number => {
-  switch (t) {
-    case 'anya':
-      return LIST_KIND_ANYA;
-    case 'vyanjana':
-      return LIST_KIND_VYANJANA;
-    case 'mAtrA':
-      return LIST_KIND_MATRA;
-    case 'svara':
-      return LIST_KIND_SVARA;
-    default:
-      return LIST_KIND_NONE;
-  }
+export const kramaEntryText = (entry: KramaTextEntry): string =>
+  typeof entry === 'string' ? entry : entry[0];
+
+const kramaEntryKind = (entry: KramaTextEntry): number =>
+  typeof entry === 'string' ? LIST_KIND_NONE : entry[1];
+
+const kramaEntryMatraIdx = (entry: KramaTextEntry): number =>
+  typeof entry === 'string' ? -1 : (entry[2] ?? -1);
+
+const expandKrama = (v: number | number[] | null | undefined): number[] | null => {
+  if (v === null || v === undefined) return null;
+  return typeof v === 'number' ? [v] : v;
 };
 
 const ALWAYS_SKIP_CPS = [
@@ -178,15 +195,7 @@ const make_overflow_transitions = (cps: number[], targets: number[]): OverflowTr
   };
 };
 
-type RawMapEntry = readonly [
-  string,
-  {
-    next?: string[] | null;
-    krama?: number[] | null;
-    fallback_list_ref?: number | null;
-    custom_back_ref?: number | null;
-  }
-];
+type RawMapEntry = TextToKramaMapEntry | TypingTextToKramaMapEntry;
 
 const build_compact_trie = (
   entries: readonly RawMapEntry[],
@@ -202,7 +211,7 @@ const build_compact_trie = (
   const overflow_idx = new Uint16Array(n).fill(COMPACT_NO_OVERFLOW);
   const overflow: OverflowTransitions[] = [];
   const single_krama = new Int16Array(n).fill(-1);
-  const fallback_list_ref = new Int16Array(n).fill(-1);
+  const fallback_kind = new Uint8Array(n);
   const fallback_krama_idx = new Int16Array(n).fill(-1);
   const custom_back_ref = new Int16Array(n).fill(-1);
   const krama_kind = new Uint8Array(n);
@@ -211,9 +220,11 @@ const build_compact_trie = (
   const kramas: (number[] | null)[] = Array.from({ length: n });
 
   for (let i = 0; i < n; i++) {
-    const [text, val] = entries[i];
+    const entry = entries[i];
+    const text = entry[0];
     texts[i] = text;
-    const krama = val.krama ?? null;
+    const raw_krama = entry[1];
+    const krama = expandKrama(raw_krama);
     kramas[i] = krama;
 
     let kind = KRAMA_KIND_NONE;
@@ -234,19 +245,24 @@ const build_compact_trie = (
     }
     krama_kind[i] = kind;
 
-    if (val.fallback_list_ref !== undefined && val.fallback_list_ref !== null) {
-      fallback_list_ref[i] = val.fallback_list_ref;
+    const fb = entry[3];
+    if (fb !== undefined && fb !== null) {
+      fallback_kind[i] = fb;
     }
-    if (val.custom_back_ref !== undefined && val.custom_back_ref !== null) {
-      custom_back_ref[i] = val.custom_back_ref;
+    if (entry.length > 4) {
+      const cbr = entry[4];
+      if (cbr !== undefined && cbr !== null) {
+        custom_back_ref[i] = cbr;
+      }
     }
     if (kind === KRAMA_KIND_NONE && krama_lookup !== null) {
       const idx = krama_lookup.get(text);
       if (idx !== undefined) fallback_krama_idx[i] = idx;
     }
 
+    const next_str = entry[2];
     const next_cps = next_cps_list[i];
-    let f = val.next && val.next.length > 0 ? COMPACT_FLAG_HAS_NEXT : 0;
+    let f = next_str && next_str.length > 0 ? COMPACT_FLAG_HAS_NEXT : 0;
     if (next_cps !== null) {
       const t_cps: number[] = [];
       const t_targets: number[] = [];
@@ -283,7 +299,7 @@ const build_compact_trie = (
     overflow_idx,
     overflow,
     single_krama,
-    fallback_list_ref,
+    fallback_kind,
     fallback_krama_idx,
     custom_back_ref,
     krama_kind,
@@ -293,14 +309,106 @@ const build_compact_trie = (
   };
 };
 
+/** first index wins (to not repeat the same key and match lower bound binary search behaviour) */
+const make_index_map = (keys: readonly string[]) => {
+  const map = new Map<string, number>();
+  for (let i = 0; i < keys.length; i++) {
+    if (!map.has(keys[i])) map.set(keys[i], i);
+  }
+  return map;
+};
+
+const make_next_cps = (map: readonly RawMapEntry[]) =>
+  map.map((entry) => {
+    const next = entry[2];
+    if (!next || next.length === 0) return null;
+    const cps: number[] = [];
+    for (const ch of next) {
+      const cp = ch.codePointAt(0);
+      if (cp !== undefined) cps.push(cp);
+    }
+    return cps.length > 0 ? cps : null;
+  });
+
+const build_typing_runtime = (entries: TypingMapData): TypingMapRuntime => {
+  const keys = entries.map((v) => v[0]);
+  const map_typing_text_to_krama_map = make_index_map(keys);
+  const next_cps_typing_text_to_krama_map = make_next_cps(entries);
+  return {
+    typing_text_to_krama_map: entries,
+    map_typing_text_to_krama_map,
+    char_typing_text_to_krama_map: CharIndexTable.from_keys(keys),
+    next_cps_typing_text_to_krama_map,
+    compact_typing_map: build_compact_trie(
+      entries,
+      map_typing_text_to_krama_map,
+      next_cps_typing_text_to_krama_map,
+      null
+    ),
+    typing_combined_char_table: null
+  };
+};
+
+const EMPTY_TYPING_RUNTIME: TypingMapRuntime = build_typing_runtime([]);
+
+const attach_typing_runtime = (script_data: ScriptData, runtime: TypingMapRuntime) => {
+  script_data.typing_runtime = runtime;
+  script_data.typing_text_to_krama_map = runtime.typing_text_to_krama_map;
+  script_data.map_typing_text_to_krama_map = runtime.map_typing_text_to_krama_map;
+  script_data.char_typing_text_to_krama_map = runtime.char_typing_text_to_krama_map;
+  script_data.next_cps_typing_text_to_krama_map = runtime.next_cps_typing_text_to_krama_map;
+  script_data.compact_typing_map = runtime.compact_typing_map;
+  script_data.typing_combined_char_table = runtime.typing_combined_char_table;
+  script_data.typing_loaded = true;
+};
+
+/**
+ * Lazily loads the shared typing map for `script_data` (cached & shared across scripts with the
+ * same `typing_map_ref`). No-op if already loaded or if the script has no typing map (`Normal`).
+ */
+export const ensureTypingMapLoaded = async (script_data: ScriptData): Promise<void> => {
+  if (script_data.typing_loaded) return;
+  const ref = script_data.typing_map_ref;
+  if (!ref) {
+    script_data.typing_loaded = true;
+    return;
+  }
+  const cached = TYPING_MAP_RESOLVED_CACHE.get(ref);
+  if (cached !== undefined) {
+    attach_typing_runtime(script_data, cached);
+    return;
+  }
+  let promise = TYPING_MAP_PROMISE_CACHE.get(ref);
+  if (!promise) {
+    promise = fetchTypingMapPayload(ref)
+      .then((payload) => {
+        const runtime = build_typing_runtime(payload);
+        TYPING_MAP_RESOLVED_CACHE.set(ref, runtime);
+        return runtime;
+      })
+      .catch((error) => {
+        TYPING_MAP_PROMISE_CACHE.delete(ref);
+        throw error;
+      });
+    TYPING_MAP_PROMISE_CACHE.set(ref, promise);
+  }
+  const runtime = await promise;
+  attach_typing_runtime(script_data, runtime);
+};
+
 /**
  * Lazily finishes typing-mode lookups on `to_script_data` that depend on `Normal`'s krama table.
- * Runs at most once per target script.
+ * Runs at most once per shared typing map.
  */
 export const ensureTypingLookups = (
   to_script_data: ScriptData,
   normal_script_data: ScriptData
 ): CharIndexTable => {
+  const shared = to_script_data.typing_runtime;
+  if (shared !== null && shared.typing_combined_char_table !== null) {
+    to_script_data.typing_combined_char_table = shared.typing_combined_char_table;
+    return shared.typing_combined_char_table;
+  }
   if (to_script_data.typing_combined_char_table !== null) {
     return to_script_data.typing_combined_char_table;
   }
@@ -316,76 +424,38 @@ export const ensureTypingLookups = (
       if (idx !== undefined) fb[i] = idx;
     }
   }
+  if (shared !== null) {
+    shared.typing_combined_char_table = table;
+  }
   to_script_data.typing_combined_char_table = table;
   return table;
 };
 
-const dead_consonant_sign_index = (script_data: OutputScriptData): number => {
+const dead_consonant_sign_index = (
+  script_data: OutputScriptData,
+  krama_texts: readonly string[],
+  krama_kinds: Uint8Array
+): number => {
   if (script_data.script_type !== 'brahmic') return -1;
   const halant = script_data.halant;
-  const type_of = (krama_index: number) =>
-    script_data.list[script_data.krama_text_arr[krama_index]?.[1] ?? -1]?.type;
-  return script_data.text_to_krama_map.findIndex(([text, { krama }]) => {
-    if (!krama || krama.length !== 1 || type_of(krama[0]) === 'vyanjana') return false;
+  return script_data.text_to_krama_map.findIndex(([text, raw_krama]) => {
+    if (typeof raw_krama !== 'number') return false;
+    if (krama_kinds[raw_krama] === LIST_KIND_VYANJANA) return false;
     if (!text.endsWith(halant)) return false;
     const consonant = text.slice(0, -halant.length);
-    return (
-      single_code_point(consonant) !== -1 &&
-      type_of(script_data.krama_text_arr.findIndex(([t]) => t === consonant)) === 'vyanjana'
-    );
+    if (single_code_point(consonant) === -1) return false;
+    const ki = krama_texts.indexOf(consonant);
+    return ki !== -1 && krama_kinds[ki] === LIST_KIND_VYANJANA;
   });
 };
-
-/** first index wins (to not repeat the same key and match lower bound binary search behaviour) */
-const make_index_map = (keys: readonly string[]) => {
-  const map = new Map<string, number>();
-  for (let i = 0; i < keys.length; i++) {
-    if (!map.has(keys[i])) map.set(keys[i], i);
-  }
-  return map;
-};
-
-const make_next_cps = (map: readonly (readonly [string, { next?: string[] | null }])[]) =>
-  map.map(([, value]) => {
-    const next = value.next;
-    if (!next || next.length === 0) return null;
-    const cps: number[] = [];
-    for (const n of next) {
-      const cp = single_code_point(n);
-      if (cp !== -1) cps.push(cp);
-    }
-    return cps.length > 0 ? cps : null;
-  });
 
 const get_runtime_script_data = async (
   script_name: script_list_type,
   script_data_: Promise<OutputScriptData>
 ): Promise<ScriptData> => {
   const script_data = await script_data_;
-  const krama_keys = script_data.krama_text_arr.map((v) => v[0]);
-  const text_to_krama_keys = script_data.text_to_krama_map.map((v) => v[0]);
-  const typing_text_to_krama_keys = script_data.typing_text_to_krama_map.map((v) => v[0]);
-
-  const map_krama_text_arr = make_index_map(krama_keys);
-  const map_text_to_krama_map = make_index_map(text_to_krama_keys);
-  const map_typing_text_to_krama_map = make_index_map(typing_text_to_krama_keys);
-  const next_cps_text_to_krama_map = make_next_cps(script_data.text_to_krama_map);
-  const next_cps_typing_text_to_krama_map = make_next_cps(script_data.typing_text_to_krama_map);
-
-  // Flat list and krama metadata tables
-  const list_len = script_data.list.length;
-  const list_kinds = new Uint8Array(list_len);
-  const list_matra_idx = new Int16Array(list_len).fill(-1);
-  for (let i = 0; i < list_len; i++) {
-    const item = script_data.list[i];
-    const k = list_kind_of(item.type);
-    list_kinds[i] = k;
-    if (k === LIST_KIND_SVARA && 'mAtrA_krama_ref' in item && item.mAtrA_krama_ref?.length) {
-      list_matra_idx[i] = item.mAtrA_krama_ref[0];
-    }
-  }
-
   const krama_len = script_data.krama_text_arr.length;
+  const krama_keys: string[] = Array.from({ length: krama_len });
   const krama_kinds = new Uint8Array(krama_len);
   const krama_flags = new Uint8Array(krama_len);
   const krama_matra_idx = new Int16Array(krama_len).fill(-1);
@@ -393,16 +463,31 @@ const get_runtime_script_data = async (
   const halant = is_brahmic ? script_data.halant : null;
   const nuqta = is_brahmic ? (script_data.nuqta ?? null) : null;
   for (let i = 0; i < krama_len; i++) {
-    const [text, ref] = script_data.krama_text_arr[i];
-    if (ref !== null && ref >= 0 && ref < list_len) {
-      krama_kinds[i] = list_kinds[ref];
-      krama_matra_idx[i] = list_matra_idx[ref];
-    }
+    const entry = script_data.krama_text_arr[i];
+    const text = kramaEntryText(entry);
+    krama_keys[i] = text;
+    krama_kinds[i] = kramaEntryKind(entry);
+    krama_matra_idx[i] = kramaEntryMatraIdx(entry);
     let kf = 0;
     if (halant !== null && text === halant) kf |= KRAMA_FLAG_HALANT;
     if (nuqta !== null && text === nuqta) kf |= KRAMA_FLAG_NUQTA;
     krama_flags[i] = kf;
   }
+
+  const text_to_krama_keys = script_data.text_to_krama_map.map((v) => v[0]);
+  const map_krama_text_arr = make_index_map(krama_keys);
+  const map_text_to_krama_map = make_index_map(text_to_krama_keys);
+  const next_cps_text_to_krama_map = make_next_cps(script_data.text_to_krama_map);
+
+  const custom_map = new Map<string, [number | null, ListKind | undefined]>();
+  for (const entry of script_data.custom_script_chars_arr as readonly CustomScriptCharEntry[]) {
+    custom_map.set(entry[0], [entry[1], entry[2]]);
+  }
+
+  const cachedTyping = script_data.typing_map_ref
+    ? TYPING_MAP_RESOLVED_CACHE.get(script_data.typing_map_ref)
+    : undefined;
+  const initialTyping = cachedTyping ?? EMPTY_TYPING_RUNTIME;
 
   const resolved: ScriptData = {
     ...script_data,
@@ -410,34 +495,28 @@ const get_runtime_script_data = async (
     char_krama_text_arr: CharIndexTable.from_keys(krama_keys),
     map_text_to_krama_map,
     char_text_to_krama_map: CharIndexTable.from_keys(text_to_krama_keys),
-    map_typing_text_to_krama_map,
-    char_typing_text_to_krama_map: CharIndexTable.from_keys(typing_text_to_krama_keys),
+    typing_loaded: !script_data.typing_map_ref || cachedTyping !== undefined,
+    typing_runtime: cachedTyping ?? null,
+    typing_text_to_krama_map: initialTyping.typing_text_to_krama_map,
+    map_typing_text_to_krama_map: initialTyping.map_typing_text_to_krama_map,
+    char_typing_text_to_krama_map: initialTyping.char_typing_text_to_krama_map,
     next_cps_text_to_krama_map,
-    next_cps_typing_text_to_krama_map,
-    map_custom_script_chars_arr: new Map(
-      script_data.custom_script_chars_arr.map((v) => [v[0], [v[1], v[2]]])
-    ),
-    dead_consonant_sign_index: dead_consonant_sign_index(script_data),
+    next_cps_typing_text_to_krama_map: initialTyping.next_cps_typing_text_to_krama_map,
+    map_custom_script_chars_arr: custom_map,
+    dead_consonant_sign_index: dead_consonant_sign_index(script_data, krama_keys, krama_kinds),
     krama_texts: krama_keys,
     krama_kinds,
     krama_flags,
     krama_matra_idx,
-    list_kinds,
-    list_matra_idx,
     combined_char_table: build_combined_char_table(text_to_krama_keys, krama_keys),
-    typing_combined_char_table: null,
+    typing_combined_char_table: initialTyping.typing_combined_char_table,
     compact_map: build_compact_trie(
       script_data.text_to_krama_map,
       map_text_to_krama_map,
       next_cps_text_to_krama_map,
       map_krama_text_arr
     ),
-    compact_typing_map: build_compact_trie(
-      script_data.typing_text_to_krama_map,
-      map_typing_text_to_krama_map,
-      next_cps_typing_text_to_krama_map,
-      null
-    )
+    compact_typing_map: initialTyping.compact_typing_map
   };
   SCRIPT_DATA_RESOLVED_CACHE[script_name] = resolved;
   return resolved;

@@ -266,7 +266,7 @@ where
         let prev_is_vyanjana = self.prev_context.last_is_vyanjana();
         if prev_is_vyanjana && item_meta.kind.is_some_and(|k| k.is_matra() || k.is_svara()) {
             let linked_matra: &str = if item_meta.kind == Some(ListKind::Svara) {
-                to_script_data.krama_text_or_empty(item_meta.matra_krama_idx)
+                to_script_data.krama_text_or_empty(i16::from(item_meta.matra_krama_idx))
             } else {
                 item_text.unwrap_or("")
             };

@@ -12,9 +12,9 @@ use alloc::vec::Vec;
 use bytemuck::{Pod, Zeroable};
 use once_cell::race::OnceBox;
 
-use super::char_table::{BLOCK_SIZE, CharIndexTable, EMPTY};
+use super::char_table::{BLOCK_SIZE, CharIndexTable, CharIndexTableU8, EMPTY, EMPTY_U8};
 use super::schema::{
-    CheckInEnum, CompactMapEntry, CustomOptionScriptTypeEnum, KramaMeta, ListMeta, MapTable,
+    CheckInEnum, CompactMapEntry, CustomOptionScriptTypeEnum, KramaMeta, ListKind, MapTable,
 };
 use super::script_data::{CommonScriptAttr, ScriptData};
 use crate::custom_options::CustomOptions;
@@ -31,8 +31,8 @@ static LIPI_DATA: &Aligned<[u8]> = &Aligned(*include_bytes!("../generated/lipi_d
 
 const MAGIC: &[u8; 8] = b"LIPIDATA";
 /// The version of `lipi_data_bin.ts` this reads
-const VERSION: u32 = 2;
-const SECTION_COUNT: usize = 18;
+const VERSION: u32 = 4;
+const SECTION_COUNT: usize = 21;
 const HEADER_SIZE: usize = 16 + SECTION_COUNT * 8;
 
 // A stale or foreign `lipi_data.bin` fails the build (the rest is checked on first use).
@@ -58,22 +58,25 @@ const _: () = {
 mod sec {
     pub const STRS: usize = 0;
     pub const I16S: usize = 1;
-    pub const U16S: usize = 2;
-    pub const REFS: usize = 3;
-    pub const KRAMA_META: usize = 4;
-    pub const LIST_META: usize = 5;
-    pub const COMPACT_MAPS: usize = 6;
-    pub const MAP_TEXT_OFF: usize = 7;
-    pub const MAP_TEXT_LEN: usize = 8;
-    pub const MAP_KRAMA: usize = 9;
-    pub const OV_RECS: usize = 10;
-    pub const OV_CHARS: usize = 11;
-    pub const OV_TARGETS: usize = 12;
-    pub const CUSTOMS: usize = 13;
-    pub const BLOCKS: usize = 14;
-    pub const SCRIPTS: usize = 15;
-    pub const OPTIONS: usize = 16;
-    pub const RULES: usize = 17;
+    pub const U8S: usize = 2;
+    pub const U16S: usize = 3;
+    pub const EXTRA_U16_CHARS: usize = 4;
+    pub const EXTRA_U16_VALS: usize = 5;
+    pub const EXTRA_U8_CHARS: usize = 6;
+    pub const EXTRA_U8_VALS: usize = 7;
+    pub const REFS: usize = 8;
+    pub const KRAMA_META: usize = 9;
+    pub const COMPACT_MAPS: usize = 10;
+    pub const MAP_TEXT_OFF: usize = 11;
+    pub const MAP_TEXT_LEN: usize = 12;
+    pub const MAP_KRAMA: usize = 13;
+    pub const OV_RECS: usize = 14;
+    pub const OV_CHARS: usize = 15;
+    pub const OV_TARGETS: usize = 16;
+    pub const CUSTOMS: usize = 17;
+    pub const SCRIPTS: usize = 18;
+    pub const OPTIONS: usize = 19;
+    pub const RULES: usize = 20;
 }
 
 /// A text or a list: `offset << 8 | length` (length 255: none)
@@ -93,7 +96,7 @@ impl Ref {
     }
 }
 
-/// `offset, count` of the records of a script (or of a hash table in `u16s`)
+/// `offset, count` of the records of a script (or of a hash table in `u8s`)
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Zeroable, Pod)]
 struct Table {
@@ -115,33 +118,25 @@ impl Table {
 #[derive(Clone, Copy, Debug, Zeroable, Pod)]
 pub(crate) struct CustomRec {
     text: Ref,
-    list_ref: i16,
+    kind: u8,
+    _pad: u8,
     back_ref: i16,
 }
 
-/// A 128-codepoint block of a char table
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Zeroable, Pod)]
-pub(crate) struct BlockRec {
-    pub(crate) id: u32,
-    /// offset of the 128 slots in `u16s`
-    pub(crate) values: u32,
-}
-
-/// A [`CharIndexTable`]: offsets of its 128-slot tables in `u16s`, its other blocks in `blocks`
+/// A [`CharIndexTable`] or [`CharIndexTableU8`]: offsets of its 128-slot tables and flat extra slice
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Zeroable, Pod)]
 struct CharTableRec {
     ascii: u32,
     primary_block_id: u32,
     primary_block: u32,
-    extra_blocks: Ref,
+    extra: Ref,
 }
 
 /// The transitions of a map entry after its first two (`CompactMapEntry::overflow_idx`):
 /// `d & OVERFLOW_TABLE` clear, `b` chars at `a` in `ov_chars` (their targets at the same
-/// place in `ov_targets`); set, a char table `{ ascii: a, primary_block_id: b,
-/// primary_block: c, extra_blocks: d & !OVERFLOW_TABLE }`.
+/// place in `ov_targets`); set, a `CharIndexTableU8` `{ ascii: a, primary_block_id: b,
+/// primary_block: c, extra: d & !OVERFLOW_TABLE }`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Zeroable, Pod)]
 pub(crate) struct OverflowRec {
@@ -159,7 +154,7 @@ impl OverflowRec {
             ascii: self.a,
             primary_block_id: self.b,
             primary_block: self.c,
-            extra_blocks: Ref(self.d & !OVERFLOW_TABLE),
+            extra: Ref(self.d & !OVERFLOW_TABLE),
         }
     }
 }
@@ -168,26 +163,24 @@ impl OverflowRec {
 #[derive(Clone, Copy, Debug, Zeroable, Pod)]
 struct ScriptRec {
     name: Ref,
-    id: u32,
-    kind: u32,
-    schwa_property: u32,
+    id: u8,
+    kind: u8,
+    schwa_property: u8,
+    dead_consonant_sign: i8,
     halant: Ref,
     nuqta: Ref,
     schwa_character: Ref,
-    dead_consonant_sign: i32,
     kramas: Table,
     maps: Table,
     typing_maps: Table,
-    ov_recs: Table,
+    maps_ov: Table,
+    typing_ov: Table,
     customs: Table,
-    lists: Table,
     krama_hash: Table,
     map_hash: Table,
     typing_hash: Table,
     custom_hash: Table,
     krama_chars: CharTableRec,
-    map_chars: CharTableRec,
-    typing_chars: CharTableRec,
     combined_chars: CharTableRec,
     typing_combined_chars: CharTableRec,
 }
@@ -217,74 +210,60 @@ pub(crate) struct RuleRec {
     replace_text: Ref,
 }
 
-// The records read in place without `bytemuck` (they hold enums): their layout is the one of
-// `lipi_data_bin.ts`.
+// The records read in place: their layout is the one of `lipi_data_bin.ts`.
 const _: () = {
     use core::mem::{align_of, offset_of, size_of};
-    assert!(size_of::<KramaMeta>() == 8 && align_of::<KramaMeta>() <= 8);
-    assert!(offset_of!(KramaMeta, text_offset) == 0);
-    assert!(offset_of!(KramaMeta, text_len) == 2);
-    assert!(offset_of!(KramaMeta, kind) == 3);
-    assert!(offset_of!(KramaMeta, matra_krama_idx) == 4);
-    assert!(offset_of!(KramaMeta, flags) == 6);
-    assert!(size_of::<ListMeta>() == 4 && align_of::<ListMeta>() <= 8);
-    assert!(offset_of!(ListMeta, kind) == 0);
-    assert!(offset_of!(ListMeta, matra_krama_idx) == 2);
-    assert!(size_of::<CompactMapEntry>() == 24 && align_of::<CompactMapEntry>() <= 8);
+    assert!(size_of::<KramaMeta>() == 4 && align_of::<KramaMeta>() <= 8);
+    assert!(size_of::<CompactMapEntry>() == 12 && align_of::<CompactMapEntry>() <= 8);
     assert!(offset_of!(CompactMapEntry, t0_char) == 0);
-    assert!(offset_of!(CompactMapEntry, t1_char) == 4);
-    assert!(offset_of!(CompactMapEntry, t0_target) == 8);
-    assert!(offset_of!(CompactMapEntry, t1_target) == 10);
-    assert!(offset_of!(CompactMapEntry, overflow_idx) == 12);
-    assert!(offset_of!(CompactMapEntry, single_krama) == 14);
-    assert!(offset_of!(CompactMapEntry, fallback_list_ref) == 16);
-    assert!(offset_of!(CompactMapEntry, fallback_krama_idx) == 18);
-    assert!(offset_of!(CompactMapEntry, custom_back_ref) == 20);
-    assert!(offset_of!(CompactMapEntry, krama_kind) == 22);
-    assert!(offset_of!(CompactMapEntry, flags) == 23);
+    assert!(offset_of!(CompactMapEntry, t1_char) == 2);
+    assert!(offset_of!(CompactMapEntry, t0_target) == 4);
+    assert!(offset_of!(CompactMapEntry, t1_target) == 5);
+    assert!(offset_of!(CompactMapEntry, overflow_idx) == 6);
+    assert!(offset_of!(CompactMapEntry, single_krama) == 7);
+    assert!(offset_of!(CompactMapEntry, fallback_krama_idx) == 8);
+    assert!(offset_of!(CompactMapEntry, custom_back_ref) == 9);
+    assert!(offset_of!(CompactMapEntry, fallback_list_kind) == 10);
+    assert!(offset_of!(CompactMapEntry, flags) == 11);
 };
 
-// The records read with `bytemuck`: their layout is the one of `lipi_data_bin.ts` (a field moved
-// in one of them would still be read, wrongly, so every offset is pinned here).
+// The records read with `bytemuck`: their layout is the one of `lipi_data_bin.ts`.
 const _: () = {
     use core::mem::{offset_of, size_of};
     assert!(size_of::<Ref>() == 4);
     assert!(size_of::<Table>() == 8 && offset_of!(Table, len) == 4);
     assert!(size_of::<CustomRec>() == 8);
-    assert!(offset_of!(CustomRec, list_ref) == 4 && offset_of!(CustomRec, back_ref) == 6);
-    assert!(size_of::<BlockRec>() == 8 && offset_of!(BlockRec, values) == 4);
+    assert!(offset_of!(CustomRec, kind) == 4 && offset_of!(CustomRec, back_ref) == 6);
     assert!(size_of::<CharTableRec>() == 16);
     assert!(offset_of!(CharTableRec, primary_block_id) == 4);
     assert!(offset_of!(CharTableRec, primary_block) == 8);
-    assert!(offset_of!(CharTableRec, extra_blocks) == 12);
+    assert!(offset_of!(CharTableRec, extra) == 12);
     assert!(size_of::<OverflowRec>() == 16);
     assert!(offset_of!(OverflowRec, b) == 4);
     assert!(offset_of!(OverflowRec, c) == 8);
     assert!(offset_of!(OverflowRec, d) == 12);
-    assert!(size_of::<ScriptRec>() == 192);
+    assert!(size_of::<ScriptRec>() == 148);
     assert!(offset_of!(ScriptRec, name) == 0);
     assert!(offset_of!(ScriptRec, id) == 4);
-    assert!(offset_of!(ScriptRec, kind) == 8);
-    assert!(offset_of!(ScriptRec, schwa_property) == 12);
-    assert!(offset_of!(ScriptRec, halant) == 16);
-    assert!(offset_of!(ScriptRec, nuqta) == 20);
-    assert!(offset_of!(ScriptRec, schwa_character) == 24);
-    assert!(offset_of!(ScriptRec, dead_consonant_sign) == 28);
-    assert!(offset_of!(ScriptRec, kramas) == 32);
-    assert!(offset_of!(ScriptRec, maps) == 40);
-    assert!(offset_of!(ScriptRec, typing_maps) == 48);
-    assert!(offset_of!(ScriptRec, ov_recs) == 56);
-    assert!(offset_of!(ScriptRec, customs) == 64);
-    assert!(offset_of!(ScriptRec, lists) == 72);
-    assert!(offset_of!(ScriptRec, krama_hash) == 80);
-    assert!(offset_of!(ScriptRec, map_hash) == 88);
-    assert!(offset_of!(ScriptRec, typing_hash) == 96);
-    assert!(offset_of!(ScriptRec, custom_hash) == 104);
-    assert!(offset_of!(ScriptRec, krama_chars) == 112);
-    assert!(offset_of!(ScriptRec, map_chars) == 128);
-    assert!(offset_of!(ScriptRec, typing_chars) == 144);
-    assert!(offset_of!(ScriptRec, combined_chars) == 160);
-    assert!(offset_of!(ScriptRec, typing_combined_chars) == 176);
+    assert!(offset_of!(ScriptRec, kind) == 5);
+    assert!(offset_of!(ScriptRec, schwa_property) == 6);
+    assert!(offset_of!(ScriptRec, dead_consonant_sign) == 7);
+    assert!(offset_of!(ScriptRec, halant) == 8);
+    assert!(offset_of!(ScriptRec, nuqta) == 12);
+    assert!(offset_of!(ScriptRec, schwa_character) == 16);
+    assert!(offset_of!(ScriptRec, kramas) == 20);
+    assert!(offset_of!(ScriptRec, maps) == 28);
+    assert!(offset_of!(ScriptRec, typing_maps) == 36);
+    assert!(offset_of!(ScriptRec, maps_ov) == 44);
+    assert!(offset_of!(ScriptRec, typing_ov) == 52);
+    assert!(offset_of!(ScriptRec, customs) == 60);
+    assert!(offset_of!(ScriptRec, krama_hash) == 68);
+    assert!(offset_of!(ScriptRec, map_hash) == 76);
+    assert!(offset_of!(ScriptRec, typing_hash) == 84);
+    assert!(offset_of!(ScriptRec, custom_hash) == 92);
+    assert!(offset_of!(ScriptRec, krama_chars) == 100);
+    assert!(offset_of!(ScriptRec, combined_chars) == 116);
+    assert!(offset_of!(ScriptRec, typing_combined_chars) == 132);
     assert!(size_of::<OptionRec>() == 28);
     assert!(offset_of!(OptionRec, key) == 0);
     assert!(offset_of!(OptionRec, from_script_name) == 4);
@@ -323,11 +302,15 @@ const MAP_KRAMA_REF: u16 = 1 << 15;
 pub(crate) struct Pools {
     pub(crate) strs: &'static str,
     i16s: &'static [i16],
-    pub(crate) u16s: &'static [u16],
+    u8s: &'static [u8],
+    u16s: &'static [u16],
+    extra_u16_chars: &'static [u32],
+    extra_u16_vals: &'static [u16],
+    extra_u8_chars: &'static [u32],
+    extra_u8_vals: &'static [u8],
     refs: &'static [Ref],
-    blocks: &'static [BlockRec],
     ov_chars: &'static [u32],
-    ov_targets: &'static [u16],
+    ov_targets: &'static [u8],
     rules: &'static [RuleRec],
 }
 
@@ -345,15 +328,12 @@ impl Pools {
             b.len() >= HEADER_SIZE && &b[..8] == MAGIC,
             "lipi_data.bin: not a lipi data file"
         );
-        assert_eq!(
-            u32_at(b, 8),
-            VERSION,
-            "lipi_data.bin: format version {} (this reads {VERSION}): run `bun run make-script-data`",
-            u32_at(b, 8)
+        assert!(
+            u32_at(b, 8) == VERSION,
+            "lipi_data.bin: wrong format version: run `bun run make-script-data`"
         );
-        assert_eq!(
-            u32_at(b, 12) as usize,
-            b.len(),
+        assert!(
+            u32_at(b, 12) as usize == b.len(),
             "lipi_data.bin: wrong length"
         );
         let strs = core::str::from_utf8(section::<u8>(b, sec::STRS))
@@ -361,13 +341,22 @@ impl Pools {
         let pools = Pools {
             strs,
             i16s: section(b, sec::I16S),
+            u8s: section(b, sec::U8S),
             u16s: section(b, sec::U16S),
+            extra_u16_chars: section(b, sec::EXTRA_U16_CHARS),
+            extra_u16_vals: section(b, sec::EXTRA_U16_VALS),
+            extra_u8_chars: section(b, sec::EXTRA_U8_CHARS),
+            extra_u8_vals: section(b, sec::EXTRA_U8_VALS),
             refs: section(b, sec::REFS),
-            blocks: section(b, sec::BLOCKS),
             ov_chars: section(b, sec::OV_CHARS),
             ov_targets: section(b, sec::OV_TARGETS),
             rules: section(b, sec::RULES),
         };
+        assert!(
+            pools.extra_u16_chars.len() == pools.extra_u16_vals.len()
+                && pools.extra_u8_chars.len() == pools.extra_u8_vals.len(),
+            "lipi_data.bin: extra char tables are malformed"
+        );
         assert!(
             pools.ov_chars.len() == pools.ov_targets.len()
                 && pools.ov_chars.iter().all(|&c| char::from_u32(c).is_some()),
@@ -384,7 +373,11 @@ impl Pools {
     #[inline]
     pub(crate) fn opt_str(&self, r: Ref) -> Option<&'static str> {
         let (off, len) = r.get()?;
-        Some(&self.strs[off..off + len])
+        Some(
+            self.strs
+                .get(off..off + len)
+                .expect("lipi_data.bin: a text is out of bounds"),
+        )
     }
 
     #[inline]
@@ -399,18 +392,19 @@ impl Pools {
         Some(&self.refs[off..off + len])
     }
 
-    #[inline]
-    fn blocks(&self, r: Ref) -> &'static [BlockRec] {
-        match r.get() {
-            Some((off, len)) => &self.blocks[off..off + len],
-            None => &[],
-        }
-    }
-
-    /// 128 slots at `off` in `u16s`
-    fn slots(&self, off: u32) -> &'static [u16; BLOCK_SIZE] {
+    /// 128 `u16` slots at `off` in `u16s`
+    fn slots_u16(&self, off: u32) -> &'static [u16; BLOCK_SIZE] {
         let off = off as usize;
         self.u16s
+            .get(off..off + BLOCK_SIZE)
+            .and_then(|s| s.try_into().ok())
+            .expect("lipi_data.bin: a char table is out of bounds")
+    }
+
+    /// 128 `u8` slots at `off` in `u8s`
+    fn slots_u8(&self, off: u32) -> &'static [u8; BLOCK_SIZE] {
+        let off = off as usize;
+        self.u8s
             .get(off..off + BLOCK_SIZE)
             .and_then(|s| s.try_into().ok())
             .expect("lipi_data.bin: a char table is out of bounds")
@@ -452,38 +446,98 @@ impl Pools {
         }
     }
 
-    fn char_table(&'static self, t: CharTableRec) -> CharIndexTable {
+    fn char_table_u16(&'static self, t: CharTableRec) -> CharIndexTable {
+        let (extra_chars, extra_vals) = match t.extra.get() {
+            Some((off, len)) => (
+                self.extra_u16_chars
+                    .get(off..off + len)
+                    .expect("lipi_data.bin: a char table is out of bounds"),
+                self.extra_u16_vals
+                    .get(off..off + len)
+                    .expect("lipi_data.bin: a char table is out of bounds"),
+            ),
+            None => (&[][..], &[][..]),
+        };
         CharIndexTable {
-            ascii: self.slots(t.ascii),
-            primary_block: self.slots(t.primary_block),
+            ascii: self.slots_u16(t.ascii),
+            primary_block: self.slots_u16(t.primary_block),
             primary_block_id: t.primary_block_id,
-            extra_blocks: self.blocks(t.extra_blocks),
+            extra_chars,
+            extra_vals,
         }
     }
 
-    /// Every slot of a char table is in bounds, and its values are below `records` (or tags)
-    fn check_char_table(&'static self, t: CharTableRec, ok: impl Fn(u16) -> bool) {
+    fn char_table_u8(&'static self, t: CharTableRec) -> CharIndexTableU8 {
+        let (extra_chars, extra_vals) = match t.extra.get() {
+            Some((off, len)) => (
+                self.extra_u8_chars
+                    .get(off..off + len)
+                    .expect("lipi_data.bin: a char table is out of bounds"),
+                self.extra_u8_vals
+                    .get(off..off + len)
+                    .expect("lipi_data.bin: a char table is out of bounds"),
+            ),
+            None => (&[][..], &[][..]),
+        };
+        CharIndexTableU8 {
+            ascii: self.slots_u8(t.ascii),
+            primary_block: self.slots_u8(t.primary_block),
+            primary_block_id: t.primary_block_id,
+            extra_chars,
+            extra_vals,
+        }
+    }
+
+    /// Validates a combined `CharIndexTable` (`u16`).
+    fn check_char_table_u16(
+        &'static self,
+        t: CharTableRec,
+        maps_limit: usize,
+        kramas_limit: usize,
+    ) {
         // `CharIndexTable::get_raw_brahmic` relies on ASCII (block 0) never being the primary block
         assert!(
             t.primary_block_id != 0,
             "lipi_data.bin: a char table has ASCII as its primary block"
         );
-        let table = self.char_table(t);
-        let mut slots = table.ascii.iter().chain(table.primary_block.iter());
+        let ok = |v: u16| {
+            v == EMPTY
+                || v == super::SKIP_CHAR_TAG
+                || if v & super::DIRECT_KRAMA_FLAG != 0 {
+                    usize::from(v & !super::DIRECT_KRAMA_FLAG) < kramas_limit
+                } else {
+                    usize::from(v) < maps_limit
+                }
+        };
+        let table = self.char_table_u16(t);
         assert!(
-            slots.all(|&v| v == EMPTY || ok(v)),
+            table.ascii.iter().all(|&v| ok(v))
+                && table.primary_block.iter().all(|&v| ok(v))
+                && table.extra_vals.iter().all(|&v| ok(v))
+                && table.extra_chars.windows(2).all(|w| w[0] < w[1]),
             "lipi_data.bin: a char table is malformed"
         );
-        for b in table.extra_blocks {
-            assert!(
-                self.slots(b.values).iter().all(|&v| v == EMPTY || ok(v)),
-                "lipi_data.bin: a char table block is malformed"
-            );
-        }
+    }
+
+    /// Validates a `CharIndexTableU8` (`u8`).
+    fn check_char_table_u8(&'static self, t: CharTableRec, limit: usize) {
+        assert!(
+            t.primary_block_id != 0,
+            "lipi_data.bin: a char table has ASCII as its primary block"
+        );
+        let ok = |v: u8| v == EMPTY_U8 || usize::from(v) < limit;
+        let table = self.char_table_u8(t);
+        assert!(
+            table.ascii.iter().all(|&v| ok(v))
+                && table.primary_block.iter().all(|&v| ok(v))
+                && table.extra_vals.iter().all(|&v| ok(v))
+                && table.extra_chars.windows(2).all(|w| w[0] < w[1]),
+            "lipi_data.bin: a char table is malformed"
+        );
     }
 }
 
-/// The overflow transitions of the map entries of a script (see [`OverflowRec`])
+/// The overflow transitions of a map table (see [`OverflowRec`])
 #[derive(Debug, Clone, Copy)]
 pub struct Overflow {
     recs: &'static [OverflowRec],
@@ -514,11 +568,11 @@ impl Overflow {
     /// More than 4 transitions (eg `.`, `#`, Gurumukhi `ੱ`): a char table
     #[inline(never)]
     fn get_from_table(&self, r: OverflowRec, ch: char) -> Option<usize> {
-        self.pools.char_table(r.char_table()).get(ch)
+        self.pools.char_table_u8(r.char_table()).get(ch)
     }
 }
 
-/// `custom_script_chars_arr` of a script: `(text, list_ref, back_ref)`
+/// `custom_script_chars_arr` of a script: `(text, kind, back_ref)`
 #[derive(Debug, Clone, Copy)]
 pub struct CustomChars {
     recs: &'static [CustomRec],
@@ -543,17 +597,28 @@ impl CustomChars {
 
     /// Item `i` (panics if out of bounds)
     #[inline]
-    pub fn at(&self, i: usize) -> (&'static str, Option<i16>, Option<i16>) {
+    pub fn at(&self, i: usize) -> (&'static str, Option<ListKind>, Option<i16>) {
         let r = self.recs[i];
         (
             self.pools.str(r.text),
-            opt_i16(r.list_ref),
+            list_kind_of(r.kind),
             opt_i16(r.back_ref),
         )
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (&'static str, Option<i16>, Option<i16>)> + '_ {
+    pub fn iter(&self) -> impl Iterator<Item = (&'static str, Option<ListKind>, Option<i16>)> + '_ {
         (0..self.len()).map(|i| self.at(i))
+    }
+}
+
+#[inline]
+fn list_kind_of(v: u8) -> Option<ListKind> {
+    match v {
+        1 => Some(ListKind::Anya),
+        2 => Some(ListKind::Vyanjana),
+        3 => Some(ListKind::Matra),
+        4 => Some(ListKind::Svara),
+        _ => None,
     }
 }
 
@@ -613,6 +678,7 @@ pub enum Rule {
 /// A custom option: the scripts it applies to and its rules
 #[derive(Debug, Clone, Copy)]
 pub struct CustomOptionInfo {
+    #[allow(dead_code)]
     pub key: &'static str,
     pub from_script_name: Option<TextList>,
     pub from_script_type: Option<CustomOptionScriptTypeEnum>,
@@ -706,13 +772,13 @@ fn section_bytes(b: &'static [u8], index: usize, size: usize) -> &'static [u8] {
         .checked_mul(size)
         .and_then(|n| off.checked_add(n))
         .and_then(|end| b.get(off..end))
-        .unwrap_or_else(|| panic!("lipi_data.bin: section {index} is out of bounds"))
+        .expect("lipi_data.bin: a section is out of bounds")
 }
 
 /// The section `index` of `b` as elements of `T`
 fn section<T: Pod>(b: &'static [u8], index: usize) -> &'static [T] {
     bytemuck::try_cast_slice(section_bytes(b, index, core::mem::size_of::<T>()))
-        .unwrap_or_else(|e| panic!("lipi_data.bin: section {index} can not be read: {e:?}"))
+        .expect("lipi_data.bin: a section can not be read")
 }
 
 /// The section `index` of `b` as elements of `T`, a `#[repr(C)]` record that holds enums:
@@ -724,17 +790,17 @@ fn section<T: Pod>(b: &'static [u8], index: usize) -> &'static [T] {
 unsafe fn checked_section<T>(
     b: &'static [u8],
     index: usize,
-    valid: impl Fn(&[u8]) -> bool,
+    valid: fn(&[u8]) -> bool,
 ) -> &'static [T] {
     let size = core::mem::size_of::<T>();
     let bytes = section_bytes(b, index, size);
     assert!(
         (bytes.as_ptr() as usize).is_multiple_of(core::mem::align_of::<T>()),
-        "lipi_data.bin: section {index} is not aligned"
+        "lipi_data.bin: a section is not aligned"
     );
     assert!(
         bytes.chunks_exact(size).all(valid),
-        "lipi_data.bin: section {index} holds an invalid record"
+        "lipi_data.bin: a section holds an invalid record"
     );
     // SAFETY: `bytes` is `'static`, aligned for `T` and holds `bytes.len() / size` elements of
     // `T`, each valid (the caller's contract, checked by `valid` above).
@@ -748,26 +814,34 @@ fn is_list_kind(v: u8) -> bool {
 
 /// Checks the file `b` and builds the views of its scripts; `pools` must be `Pools::of(b)`.
 fn load(b: &'static [u8], pools: &'static Pools) -> LipiData {
-    // SAFETY: `KramaMeta`, `ListMeta` and `CompactMapEntry` are `#[repr(C)]` records of integers
-    // (any bytes) and of `Option<ListKind>` (`0..=4`, see `schema.rs`) / `KramaKind` (`0..=2`),
-    // whose bytes are checked here (their offsets are asserted above).
-    let krama_meta: &'static [KramaMeta] =
-        unsafe { checked_section(b, sec::KRAMA_META, |r| is_list_kind(r[3])) };
-    let list_meta: &'static [ListMeta] =
-        unsafe { checked_section(b, sec::LIST_META, |r| is_list_kind(r[0])) };
-    let compact_maps: &'static [CompactMapEntry] =
-        unsafe { checked_section(b, sec::COMPACT_MAPS, |r| r[22] <= 2) };
+    // SAFETY: `CompactMapEntry` is a `#[repr(C)]` record of integers (any bytes)
+    // and of `Option<ListKind>` (`0..=4`, see `schema.rs`), whose bytes are checked here.
+    let krama_meta: &'static [KramaMeta] = section(b, sec::KRAMA_META);
+    assert!(
+        krama_meta
+            .iter()
+            .all(|m| is_list_kind(((m.0 >> 19) & 0x7) as u8)),
+        "lipi_data.bin: a section holds an invalid record"
+    );
+    let compact_maps: &'static [CompactMapEntry] = unsafe {
+        checked_section(b, sec::COMPACT_MAPS, |r| {
+            is_list_kind(r[10]) && (r[11] & 3) <= 2
+        })
+    };
     let map_text_off: &'static [u16] = section(b, sec::MAP_TEXT_OFF);
     let map_text_len: &'static [u8] = section(b, sec::MAP_TEXT_LEN);
     let map_krama: &'static [u16] = section(b, sec::MAP_KRAMA);
     let ov_recs: &'static [OverflowRec] = section(b, sec::OV_RECS);
     let customs: &'static [CustomRec] = section(b, sec::CUSTOMS);
+    assert!(
+        customs.iter().all(|r| is_list_kind(r.kind)),
+        "lipi_data.bin: a section holds an invalid record"
+    );
     let scripts: &'static [ScriptRec] = section(b, sec::SCRIPTS);
     let options: &'static [OptionRec] = section(b, sec::OPTIONS);
 
-    assert_eq!(
-        scripts.len(),
-        SCRIPTS.len(),
+    assert!(
+        scripts.len() == SCRIPTS.len(),
         "lipi_data.bin is out of sync with src/scripts.rs"
     );
     check_texts(pools, krama_meta, map_text_off, map_text_len, map_krama);
@@ -786,18 +860,22 @@ fn load(b: &'static [u8], pools: &'static Pools) -> LipiData {
         .map(|(s, (name, id))| {
             let script_name = pools.str(s.name);
             assert!(
-                script_name == *name && s.id == u32::from(*id),
+                script_name == *name && s.id == *id,
                 "lipi_data.bin is out of sync with src/scripts.rs"
             );
             let maps = s.maps.range();
             let typing_maps = s.typing_maps.range();
-            let overflow = Overflow {
-                recs: &ov_recs[s.ov_recs.range()],
+            let maps_overflow = Overflow {
+                recs: &ov_recs[s.maps_ov.range()],
                 pools,
             };
-            check_transitions(&compact_maps[maps.clone()], overflow);
-            check_transitions(&compact_maps[typing_maps.clone()], overflow);
-            let map_table = |r: core::ops::Range<usize>| MapTable {
+            let typing_overflow = Overflow {
+                recs: &ov_recs[s.typing_ov.range()],
+                pools,
+            };
+            check_transitions(&compact_maps[maps.clone()], maps_overflow);
+            check_transitions(&compact_maps[typing_maps.clone()], typing_overflow);
+            let map_table = |r: core::ops::Range<usize>, overflow: Overflow| MapTable {
                 compact: &compact_maps[r.clone()],
                 text_off: &map_text_off[r.clone()],
                 text_len: &map_text_len[r.clone()],
@@ -807,7 +885,7 @@ fn load(b: &'static [u8], pools: &'static Pools) -> LipiData {
             };
             let kramas = &krama_meta[s.kramas.range()];
             let hash = |t: Table, records: usize| {
-                let slots = &pools.u16s[t.range()];
+                let slots = &pools.u8s[t.range()];
                 // a power of two in size (`hash_lookup` masks), with an empty slot (a lookup of
                 // a text that is not there stops at one)
                 assert!(
@@ -817,52 +895,30 @@ fn load(b: &'static [u8], pools: &'static Pools) -> LipiData {
                 );
                 slots
             };
-            let below = |n: usize| move |v: u16| usize::from(v) < n;
-            // the combined tables: skip chars, map indexes and tagged krama indexes (of the
-            // script, or of Normal for typing)
-            let combined = |maps: usize, kramas: usize| {
-                move |v: u16| {
-                    v == super::SKIP_CHAR_TAG
-                        || if v & super::DIRECT_KRAMA_FLAG != 0 {
-                            usize::from(v & !super::DIRECT_KRAMA_FLAG) < kramas
-                        } else {
-                            usize::from(v) < maps
-                        }
-                }
-            };
-            pools.check_char_table(s.krama_chars, below(kramas.len()));
-            pools.check_char_table(s.map_chars, below(maps.len()));
-            pools.check_char_table(s.typing_chars, below(typing_maps.len()));
-            pools.check_char_table(s.combined_chars, combined(maps.len(), kramas.len()));
-            pools.check_char_table(
-                s.typing_combined_chars,
-                combined(typing_maps.len(), normal_kramas),
-            );
+            pools.check_char_table_u8(s.krama_chars, kramas.len());
+            pools.check_char_table_u16(s.combined_chars, maps.len(), kramas.len());
+            pools.check_char_table_u16(s.typing_combined_chars, typing_maps.len(), normal_kramas);
             let common_script_attr = CommonScriptAttr {
                 script_name,
                 script_id: *id,
-                text_to_krama_map: map_table(maps.clone()),
-                typing_text_to_krama_map: map_table(typing_maps.clone()),
+                text_to_krama_map: map_table(maps.clone(), maps_overflow),
+                typing_text_to_krama_map: map_table(typing_maps.clone(), typing_overflow),
                 custom_script_chars_arr: CustomChars {
                     recs: &customs[s.customs.range()],
                     pools,
                 },
-                krama_text_char_lookup: pools.char_table(s.krama_chars),
-                text_to_krama_char_lookup: pools.char_table(s.map_chars),
-                typing_text_to_krama_char_lookup: pools.char_table(s.typing_chars),
-                combined_char_lookup: pools.char_table(s.combined_chars),
-                typing_combined_char_lookup: pools.char_table(s.typing_combined_chars),
+                krama_text_char_lookup: pools.char_table_u8(s.krama_chars),
+                combined_char_lookup: pools.char_table_u16(s.combined_chars),
+                typing_combined_char_lookup: pools.char_table_u16(s.typing_combined_chars),
                 krama_hash: hash(s.krama_hash, kramas.len()),
                 map_hash: hash(s.map_hash, maps.len()),
                 typing_hash: hash(s.typing_hash, typing_maps.len()),
                 custom_hash: hash(s.custom_hash, s.customs.len as usize),
                 compact_map: &compact_maps[maps],
                 compact_typing_map: &compact_maps[typing_maps],
-                overflow_transitions: overflow,
                 dead_consonant_sign_index: usize::try_from(s.dead_consonant_sign).ok(),
                 krama_text_blob: pools.strs,
                 krama_meta: kramas,
-                list_meta: &list_meta[s.lists.range()],
             };
             if s.kind == 1 {
                 ScriptData::Brahmic {
@@ -880,9 +936,8 @@ fn load(b: &'static [u8], pools: &'static Pools) -> LipiData {
         })
         .collect();
 
-    assert_eq!(
-        options.len(),
-        CustomOptions::KEYS.len(),
+    assert!(
+        options.len() == CustomOptions::KEYS.len(),
         "lipi_data.bin is out of sync with src/custom_options.rs"
     );
     let custom_options = options
@@ -890,8 +945,8 @@ fn load(b: &'static [u8], pools: &'static Pools) -> LipiData {
         .zip(CustomOptions::KEYS)
         .map(|(o, key)| {
             let k = pools.str(o.key);
-            assert_eq!(
-                k, *key,
+            assert!(
+                k == *key,
                 "lipi_data.bin is out of sync with src/custom_options.rs"
             );
             let names = |r: Ref| pools.refs(r).map(|refs| TextList { refs, pools });
@@ -948,10 +1003,10 @@ fn check_texts(
         "lipi_data.bin: the texts do not end with 8 NUL bytes"
     );
     for m in krama_meta {
-        let off = m.text_offset as usize;
+        let off = m.text_offset();
         // `push_krama_meta_fast` reads 8 bytes at `off` (the text is the first `text_len`)
         assert!(
-            pools.strs.get(off..off + m.text_len as usize).is_some() && off + 8 <= pools.strs.len(),
+            pools.strs.get(off..off + m.text_len()).is_some() && off + 8 <= pools.strs.len(),
             "lipi_data.bin: a krama text is out of bounds or not on a char boundary"
         );
     }
@@ -986,12 +1041,12 @@ fn check_texts(
 /// target is an entry of `maps`, its overflow transitions are in `overflow`.
 fn check_transitions(maps: &[CompactMapEntry], overflow: Overflow) {
     let pools = overflow.pools;
-    let target = |t: u16| usize::from(t) < maps.len();
+    let target = |t: u8| usize::from(t) < maps.len();
     for e in maps {
         let ok = (e.t0_char == CompactMapEntry::NO_CHAR || target(e.t0_target))
             && (e.t1_char == CompactMapEntry::NO_CHAR || target(e.t1_target));
         assert!(ok, "lipi_data.bin: a trie transition is out of bounds");
-        if e.overflow_idx == u16::MAX {
+        if e.overflow_idx == u8::MAX {
             continue;
         }
         let r = *overflow
@@ -1009,7 +1064,7 @@ fn check_transitions(maps: &[CompactMapEntry], overflow: Overflow) {
                 "lipi_data.bin: an overflow transition is out of bounds"
             );
         } else {
-            pools.check_char_table(r.char_table(), target);
+            pools.check_char_table_u8(r.char_table(), maps.len());
         }
     }
 }
@@ -1062,7 +1117,7 @@ fn text_eq(a: &[u8], b: &[u8]) -> bool {
 /// The first index whose text (`key(index)`) is `text`, in the hash table `slots`
 #[inline]
 pub(crate) fn hash_lookup(
-    slots: &[u16],
+    slots: &[u8],
     text: &str,
     key: impl Fn(usize) -> &'static str,
 ) -> Option<usize> {
@@ -1155,7 +1210,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "format version")]
     fn another_version_is_refused() {
-        load_damaged(|b| b[8] = 3);
+        load_damaged(|b| b[8] = 99);
     }
 
     #[test]
@@ -1178,7 +1233,9 @@ mod tests {
     fn an_invalid_enum_byte_is_refused() {
         load_damaged(|b| {
             let (off, _) = section_at(b, sec::KRAMA_META);
-            b[off + 3] = 9;
+            // kind lives in bits 19..22 of KramaMeta (u32): set kind = 7 (invalid)
+            let v = u32_at(b, off) | (7 << 19);
+            b[off..off + 4].copy_from_slice(&v.to_le_bytes());
         });
     }
 
@@ -1189,8 +1246,8 @@ mod tests {
         load_damaged(|b| {
             let (_, strs_len) = section_at(b, sec::STRS);
             let (off, _) = section_at(b, sec::KRAMA_META);
-            set_u16(b, off, (strs_len - 3) as u16);
-            b[off + 2] = 0;
+            let packed = (strs_len - 3) as u32;
+            b[off..off + 4].copy_from_slice(&packed.to_le_bytes());
         });
     }
 
@@ -1209,16 +1266,16 @@ mod tests {
         // a lookup of a missing text would never stop
         load_damaged(|b| {
             let (scripts, count) = section_at(b, sec::SCRIPTS);
-            let (u16s, _) = section_at(b, sec::U16S);
+            let (u8s, _) = section_at(b, sec::U8S);
             let map_hash = (0..count)
-                .map(|i| scripts + i * 192 + 88)
+                .map(|i| scripts + i * 148 + 76)
                 .map(|at| (u32_at(b, at) as usize, u32_at(b, at + 4) as usize))
                 .find(|&(_, len)| len > 0)
                 .unwrap();
             for i in 0..map_hash.1 {
-                let at = u16s + (map_hash.0 + i) * 2;
-                if b[at..at + 2] == [0, 0] {
-                    set_u16(b, at, 1);
+                let at = u8s + map_hash.0 + i;
+                if b[at] == 0 {
+                    b[at] = 1;
                 }
             }
         });
@@ -1230,10 +1287,10 @@ mod tests {
         load_damaged(|b| {
             let (off, count) = section_at(b, sec::COMPACT_MAPS);
             let at = (0..count)
-                .map(|i| off + i * 24)
-                .find(|&at| u32_at(b, at) != CompactMapEntry::NO_CHAR)
+                .map(|i| off + i * 12)
+                .find(|&at| u16::from_le_bytes([b[at], b[at + 1]]) != CompactMapEntry::NO_CHAR)
                 .unwrap();
-            set_u16(b, at + 8, 0xfff0);
+            b[at + 4] = 0xf0;
         });
     }
 }

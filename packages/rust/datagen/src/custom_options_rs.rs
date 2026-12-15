@@ -56,6 +56,30 @@ pub fn render_custom_options_rs(
         }
     });
 
+    if fields.len() > 32 {
+        return Err(format!(
+            "CustomOptions has {} entries, exceeding the 32-bit bitmask width",
+            fields.len()
+        )
+        .into());
+    }
+
+    let from_bitmask_fields = fields.iter().enumerate().map(|(i, (field_ident, _))| {
+        let bit = proc_macro2::Literal::u32_unsuffixed(1u32 << i);
+        quote! {
+            #field_ident: (mask & #bit) != 0,
+        }
+    });
+
+    let as_bitmask_stmts = fields.iter().enumerate().map(|(i, (field_ident, _))| {
+        let bit = proc_macro2::Literal::u32_unsuffixed(1u32 << i);
+        quote! {
+            if self.#field_ident {
+                mask |= #bit;
+            }
+        }
+    });
+
     Ok(quote! {
         use alloc::string::{String, ToString};
         use derive_builder::Builder;
@@ -103,6 +127,22 @@ pub fn render_custom_options_rs(
                 Self {
                     #(#all_enabled_fields)*
                 }
+            }
+
+            /// Builds [`CustomOptions`] from a bitmask indexed by [`Self::KEYS`].
+            #[inline]
+            pub const fn from_bitmask(mask: u32) -> Self {
+                Self {
+                    #(#from_bitmask_fields)*
+                }
+            }
+
+            /// Packs enabled options into a bitmask indexed by [`Self::KEYS`].
+            #[inline]
+            pub const fn as_bitmask(&self) -> u32 {
+                let mut mask = 0u32;
+                #(#as_bitmask_stmts)*
+                mask
             }
 
             /// Sets an option by its canonical `category:option` key.

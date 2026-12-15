@@ -4,68 +4,87 @@
  * (in place: no decoding, no runtime table building, near-zero heap). Written by
  * `make-script-data`, committed into each package that embeds it.
  *
- * Everything is little-endian. The file starts with a 160-byte header:
+ * Everything is little-endian. The file starts with a 184-byte header:
  *
  * | offset | field |
  * | --- | --- |
  * | 0 | magic `LIPIDATA` (8 bytes) |
  * | 8 | format version (u32), `LIPI_DATA_VERSION` |
  * | 12 | total length in bytes (u32) |
- * | 16 | `[offset, count]` (2 x u32) of each of the 18 sections, in `SECTIONS` order |
+ * | 16 | `[offset, count]` (2 x u32) of each of the 21 sections, in `SECTIONS` order |
  *
  * Every section starts at a multiple of 8 bytes so libraries can cast slices directly in place.
  *
  * Key layout choices:
  * - `strs` ends with 8 trailing NUL bytes so hot krama emission can perform a single unaligned
  *   8-byte load for any krama text of length <= 8.
- * - `krama_meta` (8B), `list_meta` (4B), and `compact_maps` (24B) match the exact L1-cache-hot
- *   runtime structs (`KramaMeta`, `ListMeta`, `CompactMapEntry`).
+ * - `krama_meta` (4B) and `compact_maps` (12B) match the exact L1-cache-hot
+ *   runtime structs (`KramaMeta`, `CompactMapEntry`).
  * - Cold map fields (`map_text_off`, `map_text_len`, `map_krama`) are stored as Struct-of-Arrays
  *   (SoA) with single-element krama lists inlined into a `u16` (and multi-krama lists deduplicated
- *   into `refs` -> `i16s`) for high gzip/brotli compressibility.
- * - `krama_hash`, `map_hash`, and `typing_hash` only index multi-codepoint keys (single-codepoint
- *   lookups hit the direct-indexed `CharTable`s with inline primary blocks).
- * - All 128-slot `u16` blocks across all `CharTable`s and overflow tables are deduplicated in `u16s`.
+ *   into `refs` -> `i16s`). Identical map tables (notably `typing_maps` shared across Brahmic
+ *   scripts) are deduplicated along with their overflow records.
+ * - `krama_hash`, `map_hash`, and `typing_hash` store `u8` slots in `u8s`, only indexing
+ *   multi-codepoint keys (single-codepoint lookups hit the direct-indexed `CharTable`s).
+ * - `combined_chars` / `typing_combined_chars` serve both combined and map-only single-char
+ *   lookups; `krama_chars` and overflow tables store compact `u8` slots in `u8s`. Sparse
+ *   non-primary non-ASCII entries are stored as flat sorted `(cp, val)` pairs instead of
+ *   128-slot blocks, and all 128-slot blocks and extra slices are deduplicated.
  */
-import type { OutputScriptData } from './output_script_data_schema';
+import type {
+  KramaTextEntry,
+  OutputScriptData,
+  TextToKramaMapEntry,
+  TypingMapData,
+  TypingTextToKramaMapEntry
+} from './output_script_data_schema';
 import type { CustomOptions } from './_custom_options_type';
 
 export const LIPI_DATA_MAGIC = 'LIPIDATA';
 /** Raise when the layout changes: the libraries refuse another version. */
-export const LIPI_DATA_VERSION = 2;
-export const HEADER_SIZE = 160; // 16 + 18 * 8
+export const LIPI_DATA_VERSION = 4;
+export const HEADER_SIZE = 184; // 16 + 21 * 8
 /** the `Ref` that is none */
 export const NONE_REF = 0xff;
 /** an `Option<i16>` that is none */
 export const NONE_I16 = -32768;
-/** an empty char table slot */
+/** an empty u8 char table slot or overflow index */
+export const EMPTY_U8 = 0xff;
+/** an empty u16 char table slot */
 export const EMPTY_U16 = 0xffff;
 /** combined char table tag for passthrough skip chars */
 export const SKIP_CHAR_TAG = 0xfffe;
 /** combined char table flag: low 15 bits are a direct krama_text_arr index */
 export const DIRECT_KRAMA_FLAG = 0x8000;
-/** sentinel primary_block_id when a CharTable has no non-ASCII blocks */
+/** sentinel primary_block_id when a CharTable has no primary non-ASCII block */
 export const NO_BLOCK_U32 = 0xffffffff;
-/** sentinel char in CompactMapEntry.t0_char / t1_char */
-export const NO_CHAR_U32 = 0xffffffff;
-/** bitflag in OverflowRec.d marking a CharTable overflow (vs linear slice) */
+/** sentinel char in CompactMapEntry.t0_char / t1_char (UTF-16 surrogate: never a valid Rust char) */
+export const NO_CHAR_U16 = 0xd800;
+/** bitflag in OverflowRec.d marking a CharTableU8 overflow (vs linear slice) */
 export const OVERFLOW_TABLE_FLAG = 0x80000000;
 
-export const KRAMA_FLAG_HALANT = 1 << 0;
-export const KRAMA_FLAG_NUQTA = 1 << 1;
+export const KRAMA_FLAG_HALANT = 1 << 29;
+export const KRAMA_FLAG_NUQTA = 1 << 30;
 
-export const COMPACT_FLAG_HAS_NEXT = 1 << 0;
-export const COMPACT_FLAG_HAS_TRANS = 1 << 1;
+export const COMPACT_FLAG_HAS_NEXT = 1 << 2;
+export const COMPACT_FLAG_HAS_TRANS = 1 << 3;
+
+/** Minimum entries in the most-populated non-ASCII block to warrant a 128-slot primary block */
+const PRIMARY_BLOCK_MIN_POP = 5;
 
 const ALWAYS_SKIP_CHARS = [' ', '\n', '\r', '\t', ',', '!', '@', '?', '%'] as const;
 
 export const SECTIONS = [
   'strs',
   'i16s',
+  'u8s',
   'u16s',
+  'extra_u16_chars',
+  'extra_u16_vals',
+  'extra_u8_chars',
+  'extra_u8_vals',
   'refs',
   'krama_meta',
-  'list_meta',
   'compact_maps',
   'map_text_off',
   'map_text_len',
@@ -74,7 +93,6 @@ export const SECTIONS = [
   'ov_chars',
   'ov_targets',
   'customs',
-  'blocks',
   'scripts',
   'options',
   'rules'
@@ -85,54 +103,67 @@ export type Section = (typeof SECTIONS)[number];
 export const ELEMENT_SIZE: Record<Section, number> = {
   strs: 1,
   i16s: 2,
+  u8s: 1,
   u16s: 2,
+  extra_u16_chars: 4,
+  extra_u16_vals: 2,
+  extra_u8_chars: 4,
+  extra_u8_vals: 1,
   refs: 4,
-  // text_offset u16, text_len u8, kind u8 (0 none 1 anya 2 vyanjana 3 matra 4 svara),
-  // matra_krama_idx i16, flags u16
-  krama_meta: 8,
-  // kind u8, pad u8, matra_krama_idx i16
-  list_meta: 4,
-  // t0_char u32, t1_char u32, t0_target u16, t1_target u16, overflow_idx u16,
-  // single_krama i16, fallback_list_ref i16, fallback_krama_idx i16, custom_back_ref i16,
-  // krama_kind u8, flags u8 (bit0 has_next, bit1 has_trans, bits2..7 char_len)
-  compact_maps: 24,
+  // packed u32: bits0..14 text_offset, bits14..19 text_len, bits19..22 kind (0..=4),
+  // bits22..29 (matra_krama_idx + 1), bit29 halant, bit30 nuqta
+  krama_meta: 4,
+  // t0_char u16, t1_char u16, t0_target u8, t1_target u8, overflow_idx u8,
+  // single_krama i8, fallback_krama_idx i8, custom_back_ref i8, fallback_list_kind u8,
+  // flags u8 (bits0..2 krama_kind, bit2 has_next, bit3 has_trans, bits4..8 char_len)
+  compact_maps: 12,
   map_text_off: 2,
   map_text_len: 1,
   // 0xffff: none; 0x0000..0x00ff: a list of one krama k (-1..=254) inline as k + 1;
   // 0x8000|idx: any other list, `refs[idx]` (a list in `i16s`)
   map_krama: 2,
-  // a u32, b u32, c u32, d u32 (bit 31 of d: 0 = linear slice, 1 = CharTable)
+  // a u32, b u32, c u32, d u32 (bit 31 of d: 0 = linear slice, 1 = CharTableU8)
   ov_recs: 16,
   ov_chars: 4,
-  ov_targets: 2,
-  // text Ref, list_ref i16, back_ref i16
+  ov_targets: 1,
+  // text Ref (0), kind u8 (4), _pad u8 (5), back_ref i16 (6)
   customs: 8,
-  // id u32, values u32 (offset in u16s)
-  blocks: 8,
-  // name Ref, id u32, kind u32 (1 brahmic 2 other), schwa_property u32, halant Ref, nuqta Ref,
-  // schwa_character Ref, dead_consonant_sign i32 (-1 none), then `[offset, count]` (2 x u32) of
-  // its records: kramas (krama_meta), maps and typing_maps (compact_maps and the map_* columns),
-  // ov_recs, customs, lists (list_meta), then `[offset, size]` in `u16s` of the hash tables
-  // krama_hash, map_hash, typing_hash, custom_hash (at 80..112), then 5 char tables (16 bytes
-  // each: ascii u32, primary_block_id u32, primary_block u32, extra_blocks Ref): krama_chars,
-  // map_chars, typing_chars, combined_chars, typing_combined_chars (at 112..192)
-  scripts: 192,
-  // key Ref, from_script_name Ref (a list of texts in `refs`), from_script_type u32 (0 none,
-  // 1 brahmic, 2 other, 3 all), to_script_name Ref, to_script_type u32, check_in u32 (1 input,
-  // 2 output), rules Ref (in `rules`)
+  // name Ref (0), id u8 (4), kind u8 (5), schwa_property u8 (6), dead_consonant_sign i8 (7),
+  // halant Ref (8), nuqta Ref (12), schwa_character Ref (16),
+  // Tables (8B each): kramas (20), maps (28), typing_maps (36), maps_ov (44), typing_ov (52),
+  // customs (60), krama_hash (68), map_hash (76), typing_hash (84), custom_hash (92),
+  // CharTables (16B each): krama_chars (100, u8), combined_chars (116, u16),
+  // typing_combined_chars (132, u16)
+  scripts: 148,
+  // key Ref, from_script_name Ref, from_script_type u32, to_script_name Ref, to_script_type u32,
+  // check_in u32, rules Ref
   options: 28,
-  // kind u32 (0 replace_prev_krama_keys, 1 direct_replace), use_replace u32 (0 none, 1 false,
-  // 2 true), check_in u32 (0 none, 1 input, 2 output), prev Ref, following Ref, replace_with
-  // Ref (lists in `i16s`), to_replace Ref (a list in `refs` of lists in `i16s`), replace_text Ref
+  // kind u32, use_replace u32, check_in u32, prev Ref, following Ref, replace_with Ref,
+  // to_replace Ref, replace_text Ref
   rules: 32
 };
 
-const LIST_KINDS = { anya: 1, vyanjana: 2, mAtrA: 3, svara: 4 } as const;
+function kramaEntryText(entry: KramaTextEntry): string {
+  return typeof entry === 'string' ? entry : entry[0];
+}
+function kramaEntryKind(entry: KramaTextEntry): number {
+  return typeof entry === 'string' ? 0 : entry[1];
+}
+function kramaEntryMatraIdx(entry: KramaTextEntry): number {
+  return typeof entry === 'string' ? -1 : (entry[2] ?? -1);
+}
+function expandKrama(v: number | number[] | null | undefined): number[] | null {
+  if (v == null) return null;
+  return typeof v === 'number' ? [v] : v;
+}
 
-/** `v`, checked to fit a `u16` (a `DataView` would wrap it) */
-function u16(v: number, what: string): number {
-  if (!Number.isInteger(v) || v < 0 || v > 0xffff)
-    throw new Error(`${what} does not fit a u16: ${v}`);
+function u8(v: number, what: string): number {
+  if (!Number.isInteger(v) || v < 0 || v > 0xff) throw new Error(`${what} does not fit a u8: ${v}`);
+  return v;
+}
+function i8(v: number, what: string): number {
+  if (!Number.isInteger(v) || v < -128 || v > 127)
+    throw new Error(`${what} does not fit an i8: ${v}`);
   return v;
 }
 const SCRIPT_TYPES = { brahmic: 1, other: 2, all: 3 } as const;
@@ -180,18 +211,28 @@ type CharTableEncoded = {
   ascii: number;
   primaryBlockId: number;
   primaryBlock: number;
-  extraBlocks: number;
+  extra: number;
 };
 
 class Writer {
   strs: number[] = [];
   strIndex = new Map<string, [number, number]>();
   i16s: number[] = [];
+  i16ListIndex = new Map<string, number>();
+  u8s: number[] = [];
+  u8SliceIndex = new Map<string, number>();
   u16s: number[] = [];
-  /** equal 128-slot tables are stored once: their offsets in `u16s` */
-  slotIndex = new Map<string, number>();
+  u16SlotIndex = new Map<string, number>();
+  extra_u16_chars: number[] = [];
+  extra_u16_vals: number[] = [];
+  extraU16Index = new Map<string, number>();
+  extra_u8_chars: number[] = [];
+  extra_u8_vals: number[] = [];
+  extraU8Index = new Map<string, number>();
   refs: number[] = [];
   multiKramaIndex = new Map<string, number>();
+  mapTableIndex = new Map<string, [[number, number], [number, number]]>();
+  ovLinearIndex = new Map<string, number>();
 
   // SoA cold map columns
   map_text_off: number[] = [];
@@ -203,23 +244,13 @@ class Writer {
   ov_targets: number[] = [];
 
   records: Record<
-    | 'krama_meta'
-    | 'list_meta'
-    | 'compact_maps'
-    | 'ov_recs'
-    | 'customs'
-    | 'blocks'
-    | 'scripts'
-    | 'options'
-    | 'rules',
+    'krama_meta' | 'compact_maps' | 'ov_recs' | 'customs' | 'scripts' | 'options' | 'rules',
     DataView[]
   > = {
     krama_meta: [],
-    list_meta: [],
     compact_maps: [],
     ov_recs: [],
     customs: [],
-    blocks: [],
     scripts: [],
     options: [],
     rules: []
@@ -247,12 +278,17 @@ class Writer {
   }
   i16List(items: readonly number[] | null | undefined): number {
     if (items == null) return NONE_REF;
+    const key = items.join(',');
+    const known = this.i16ListIndex.get(key);
+    if (known !== undefined) return known;
     const off = this.i16s.length;
     for (const v of items) {
       if (!Number.isInteger(v) || v < -32767 || v > 32767) throw new Error(`not an i16: ${v}`);
       this.i16s.push(v);
     }
-    return ref(off, items.length);
+    const r = ref(off, items.length);
+    this.i16ListIndex.set(key, r);
+    return r;
   }
   strList(items: readonly string[] | null | undefined): number {
     if (items == null) return NONE_REF;
@@ -263,8 +299,6 @@ class Writer {
   /** Compact `u16` encoding of a map entry's `krama` list */
   encodeMapKrama(items: readonly number[] | null | undefined): number {
     if (items == null) return EMPTY_U16;
-    // one krama of -1..=254 inline (the readers' table of single kramas has 256 entries), any
-    // other list in `refs`
     if (items.length === 1 && items[0] >= -1 && items[0] <= 254) return items[0] + 1;
     const key = items.join(',');
     let idx = this.multiKramaIndex.get(key);
@@ -277,15 +311,55 @@ class Writer {
     if (idx >= 0x7fff) throw new Error('too many multi-krama lists');
     return 0x8000 | idx;
   }
-  /** 128 `u16` slots, stored once */
-  slots128(values: readonly number[]): number {
+  /** A slice of `u8`s in `u8s`, stored once */
+  u8Slice(values: readonly number[]): number {
     const key = values.join(',');
-    const known = this.slotIndex.get(key);
+    const known = this.u8SliceIndex.get(key);
+    if (known !== undefined) return known;
+    const off = this.u8s.length;
+    for (const v of values) this.u8s.push(u8(v, 'u8 slice element'));
+    this.u8SliceIndex.set(key, off);
+    return off;
+  }
+  /** 128 `u16` slots, stored once */
+  slots128U16(values: readonly number[]): number {
+    const key = values.join(',');
+    const known = this.u16SlotIndex.get(key);
     if (known !== undefined) return known;
     const off = this.u16s.length;
     this.u16s.push(...values);
-    this.slotIndex.set(key, off);
+    this.u16SlotIndex.set(key, off);
     return off;
+  }
+  /** Deduplicated sorted extra `(cp, u16)` pairs */
+  extraU16(pairs: readonly [number, number][]): number {
+    if (pairs.length === 0) return NONE_REF;
+    const key = pairs.map(([cp, v]) => `${cp}:${v}`).join(',');
+    const known = this.extraU16Index.get(key);
+    if (known !== undefined) return known;
+    const off = this.extra_u16_chars.length;
+    for (const [cp, v] of pairs) {
+      this.extra_u16_chars.push(cp);
+      this.extra_u16_vals.push(v);
+    }
+    const r = ref(off, pairs.length);
+    this.extraU16Index.set(key, r);
+    return r;
+  }
+  /** Deduplicated sorted extra `(cp, u8)` pairs */
+  extraU8(pairs: readonly [number, number][]): number {
+    if (pairs.length === 0) return NONE_REF;
+    const key = pairs.map(([cp, v]) => `${cp}:${v}`).join(',');
+    const known = this.extraU8Index.get(key);
+    if (known !== undefined) return known;
+    const off = this.extra_u8_chars.length;
+    for (const [cp, v] of pairs) {
+      this.extra_u8_chars.push(cp);
+      this.extra_u8_vals.push(u8(v, 'extra_u8_val'));
+    }
+    const r = ref(off, pairs.length);
+    this.extraU8Index.set(key, r);
+    return r;
   }
   record(section: keyof Writer['records']): DataView {
     const view = new DataView(new ArrayBuffer(ELEMENT_SIZE[section]));
@@ -294,11 +368,11 @@ class Writer {
   }
 
   /**
-   * text -> first index, as a hash table in `u16s`: `[off, len]`.
+   * text -> first index, as a hash table of `u8` slots in `u8s`: `[off, len]`.
    * When `multiOnly` is true, single-codepoint texts are omitted (they hit `CharTable`).
    */
   hashTable(texts: readonly string[], multiOnly: boolean): [number, number] {
-    if (texts.length >= EMPTY_U16 - 1) throw new Error('too many texts for u16 slots');
+    if (texts.length >= EMPTY_U8) throw new Error('too many texts for u8 hash slots');
     const filtered: [number, string][] = [];
     const seen = new Set<string>();
     texts.forEach((text, i) => {
@@ -316,20 +390,20 @@ class Writer {
       while (slots[slot] !== 0) slot = (slot + 1) & (size - 1);
       slots[slot] = i + 1;
     }
-    const off = this.u16s.length;
-    this.u16s.push(...slots);
+    const off = this.u8Slice(slots);
     return [off, size];
   }
 
   /**
    * codepoint -> value `u16` (first entry wins), in the layout `CharIndexTable` reads:
-   * ASCII 128 slots, most-populated non-ASCII block as `primaryBlock`, remaining in `extraBlocks`.
+   * ASCII 128 slots, most-populated non-ASCII block (>= PRIMARY_BLOCK_MIN_POP) as `primaryBlock`,
+   * remaining non-ASCII entries as sorted `(cp, val)` pairs in `extra_u16_*`.
    */
-  charTableFromEntries(entries: Iterable<[number, number]>): CharTableEncoded {
+  charTableU16(entries: Iterable<[number, number]>): CharTableEncoded {
     const ascii: number[] = Array.from({ length: 128 }, () => EMPTY_U16);
     const blocks: { id: number; values: number[]; population: number }[] = [];
     for (const [cp, val] of entries) {
-      if (val < 0 || val >= EMPTY_U16) throw new Error(`charTable value out of range: ${val}`);
+      if (val < 0 || val >= EMPTY_U16) throw new Error(`charTableU16 value out of range: ${val}`);
       if (cp < 128) {
         if (ascii[cp] === EMPTY_U16) ascii[cp] = val;
         continue;
@@ -340,46 +414,102 @@ class Writer {
         block = { id, values: Array.from({ length: 128 }, () => EMPTY_U16), population: 0 };
         blocks.push(block);
       }
-      block.population++;
-      if (block.values[cp & 127] === EMPTY_U16) block.values[cp & 127] = val;
+      if (block.values[cp & 127] === EMPTY_U16) {
+        block.values[cp & 127] = val;
+        block.population++;
+      }
     }
-    // Most populated block first (stable: equal ones keep insertion order)
     const sorted = blocks
       .map((b, i) => ({ b, i }))
       .sort((x, y) => y.b.population - x.b.population || x.i - y.i);
-    const asciiOff = this.slots128(ascii);
-    const emptyBlock = this.slots128(Array.from({ length: 128 }, () => EMPTY_U16));
+    const asciiOff = this.slots128U16(ascii);
+    const emptyBlock = this.slots128U16(Array.from({ length: 128 }, () => EMPTY_U16));
     let primaryBlockId = NO_BLOCK_U32;
     let primaryBlock = emptyBlock;
     let extraStart = 0;
-    if (sorted.length > 0) {
+    if (sorted.length > 0 && sorted[0].b.population >= PRIMARY_BLOCK_MIN_POP) {
       primaryBlockId = sorted[0].b.id;
-      primaryBlock = this.slots128(sorted[0].b.values);
+      primaryBlock = this.slots128U16(sorted[0].b.values);
       extraStart = 1;
     }
-    const extraBlocksOff = this.records.blocks.length;
+    const extraPairs: [number, number][] = [];
     for (let i = extraStart; i < sorted.length; i++) {
       const b = sorted[i].b;
-      const view = this.record('blocks');
-      view.setUint32(0, b.id, true);
-      view.setUint32(4, this.slots128(b.values), true);
+      for (let slot = 0; slot < 128; slot++) {
+        const v = b.values[slot];
+        if (v !== EMPTY_U16) extraPairs.push([(b.id << 7) | slot, v]);
+      }
     }
-    const extraCount = sorted.length - extraStart;
+    extraPairs.sort((a, b) => a[0] - b[0]);
     return {
       ascii: asciiOff,
       primaryBlockId,
       primaryBlock,
-      extraBlocks: extraCount > 0 ? ref(extraBlocksOff, extraCount) : NONE_REF
+      extra: this.extraU16(extraPairs)
     };
   }
 
-  charTable(texts: readonly string[]): CharTableEncoded {
+  /**
+   * codepoint -> value `u8` (first entry wins, `0xff` empty), in the layout `CharIndexTableU8`
+   * reads (`u8s` + `extra_u8_*`).
+   */
+  charTableU8(entries: Iterable<[number, number]>): CharTableEncoded {
+    const ascii: number[] = Array.from({ length: 128 }, () => EMPTY_U8);
+    const blocks: { id: number; values: number[]; population: number }[] = [];
+    for (const [cp, val] of entries) {
+      if (val < 0 || val >= EMPTY_U8) throw new Error(`charTableU8 value out of range: ${val}`);
+      if (cp < 128) {
+        if (ascii[cp] === EMPTY_U8) ascii[cp] = val;
+        continue;
+      }
+      const id = cp >> 7;
+      let block = blocks.find((b) => b.id === id);
+      if (!block) {
+        block = { id, values: Array.from({ length: 128 }, () => EMPTY_U8), population: 0 };
+        blocks.push(block);
+      }
+      if (block.values[cp & 127] === EMPTY_U8) {
+        block.values[cp & 127] = val;
+        block.population++;
+      }
+    }
+    const sorted = blocks
+      .map((b, i) => ({ b, i }))
+      .sort((x, y) => y.b.population - x.b.population || x.i - y.i);
+    const asciiOff = this.u8Slice(ascii);
+    const emptyBlock = this.u8Slice(Array.from({ length: 128 }, () => EMPTY_U8));
+    let primaryBlockId = NO_BLOCK_U32;
+    let primaryBlock = emptyBlock;
+    let extraStart = 0;
+    if (sorted.length > 0 && sorted[0].b.population >= PRIMARY_BLOCK_MIN_POP) {
+      primaryBlockId = sorted[0].b.id;
+      primaryBlock = this.u8Slice(sorted[0].b.values);
+      extraStart = 1;
+    }
+    const extraPairs: [number, number][] = [];
+    for (let i = extraStart; i < sorted.length; i++) {
+      const b = sorted[i].b;
+      for (let slot = 0; slot < 128; slot++) {
+        const v = b.values[slot];
+        if (v !== EMPTY_U8) extraPairs.push([(b.id << 7) | slot, v]);
+      }
+    }
+    extraPairs.sort((a, b) => a[0] - b[0]);
+    return {
+      ascii: asciiOff,
+      primaryBlockId,
+      primaryBlock,
+      extra: this.extraU8(extraPairs)
+    };
+  }
+
+  charTableU8Texts(texts: readonly string[]): CharTableEncoded {
     const entries: [number, number][] = [];
     texts.forEach((text, i) => {
       const cp = singleCodepoint(text);
       if (cp !== null) entries.push([cp, i]);
     });
-    return this.charTableFromEntries(entries);
+    return this.charTableU8(entries);
   }
 
   /** Write an `OverflowRec` for `rest` (`trans_buf[2..]`), returning its global record index */
@@ -387,23 +517,28 @@ class Writer {
     const idx = this.records.ov_recs.length;
     const v = this.record('ov_recs');
     if (rest.length <= 4) {
-      const off = this.ov_chars.length;
-      for (const [ch, target] of rest) {
-        this.ov_chars.push(ch);
-        this.ov_targets.push(u16(target, 'an overflow target'));
+      const key = rest.map(([ch, target]) => `${ch}:${target}`).join(',');
+      let off = this.ovLinearIndex.get(key);
+      if (off === undefined) {
+        off = this.ov_chars.length;
+        for (const [ch, target] of rest) {
+          this.ov_chars.push(ch);
+          this.ov_targets.push(u8(target, 'an overflow target'));
+        }
+        this.ovLinearIndex.set(key, off);
       }
       v.setUint32(0, off, true);
       v.setUint32(4, rest.length, true);
       v.setUint32(8, 0, true);
       v.setUint32(12, 0, true); // bit 31 = 0 (linear slice)
     } else {
-      const ct = this.charTableFromEntries(rest);
-      if ((ct.extraBlocks & OVERFLOW_TABLE_FLAG) !== 0)
-        throw new Error('overflow extraBlocks Ref collides with table flag');
+      const ct = this.charTableU8(rest);
+      if ((ct.extra & OVERFLOW_TABLE_FLAG) !== 0)
+        throw new Error('overflow extra Ref collides with table flag');
       v.setUint32(0, ct.ascii, true);
       v.setUint32(4, ct.primaryBlockId, true);
       v.setUint32(8, ct.primaryBlock, true);
-      v.setUint32(12, (ct.extraBlocks | OVERFLOW_TABLE_FLAG) >>> 0, true);
+      v.setUint32(12, (ct.extra | OVERFLOW_TABLE_FLAG) >>> 0, true);
     }
     return idx;
   }
@@ -420,7 +555,7 @@ function setCharTable(view: DataView, at: number, ct: CharTableEncoded) {
   view.setUint32(at, ct.ascii, true);
   view.setUint32(at + 4, ct.primaryBlockId, true);
   view.setUint32(at + 8, ct.primaryBlock, true);
-  view.setUint32(at + 12, ct.extraBlocks, true);
+  view.setUint32(at + 12, ct.extra, true);
 }
 const optI16 = (v: number | null | undefined) => (v == null ? NONE_I16 : v);
 
@@ -436,42 +571,70 @@ function firstIndexMap(texts: readonly string[]): Map<string, number> {
 function deadConsonantSignIndex(data: OutputScriptData): number {
   if (data.script_type !== 'brahmic') return -1;
   const halant = data.halant;
-  const listItem = (kramaIndex: number | undefined) => {
-    if (kramaIndex === undefined || kramaIndex < 0) return undefined;
-    const li = data.krama_text_arr[kramaIndex]?.[1];
-    return li == null ? undefined : data.list[li];
+  const kindOf = (kramaIndex: number | undefined) => {
+    if (kramaIndex === undefined || kramaIndex < 0) return 0;
+    const entry = data.krama_text_arr[kramaIndex];
+    return entry === undefined ? 0 : kramaEntryKind(entry);
   };
-  return data.text_to_krama_map.findIndex(([text, map]) => {
-    const krama = map.krama;
+  return data.text_to_krama_map.findIndex(([text, rawKrama]) => {
+    const krama = expandKrama(rawKrama);
     if (!krama || krama.length !== 1) return false;
-    if (listItem(krama[0])?.type === 'vyanjana') return false;
+    if (kindOf(krama[0]) === 2) return false; // 2 = vyanjana
     if (!text.endsWith(halant)) return false;
     const consonant = text.slice(0, text.length - halant.length);
     if (singleCodepoint(consonant) === null) return false;
-    const ki = data.krama_text_arr.findIndex(([t]) => t === consonant);
-    return listItem(ki === -1 ? undefined : ki)?.type === 'vyanjana';
+    const ki = data.krama_text_arr.findIndex((entry) => kramaEntryText(entry) === consonant);
+    return kindOf(ki === -1 ? undefined : ki) === 2;
   });
 }
 
 function writeMaps(
   w: Writer,
-  entries: OutputScriptData['text_to_krama_map'] | OutputScriptData['typing_text_to_krama_map'],
-  kramaLookup: Map<string, number>,
-  ovBase: number
-): [number, number] {
-  const off = w.records.compact_maps.length;
+  entries: readonly (TextToKramaMapEntry | TypingTextToKramaMapEntry)[],
+  kramaLookup: Map<string, number>
+): [[number, number], [number, number]] {
+  if (entries.length === 0)
+    return [
+      [0, 0],
+      [0, 0]
+    ];
+  if (entries.length >= EMPTY_U8)
+    throw new Error(`too many map entries for u8 targets: ${entries.length}`);
+
   const mapLookup = firstIndexMap(entries.map(([t]) => t));
 
-  for (const [text, map] of entries) {
+  // Build canonical rows first so identical tables (notably shared typing_maps) deduplicate completely.
+  type PendingRow = {
+    to: number;
+    tl: number;
+    mk: number;
+    t0Char: number;
+    t1Char: number;
+    t0Target: number;
+    t1Target: number;
+    ovRest: [number, number][] | null;
+    singleKrama: number;
+    fallbackKramaIdx: number;
+    customBackRef: number;
+    fallbackListKind: number;
+    flags: number;
+  };
+  const pending: PendingRow[] = [];
+  const keyParts: string[] = [];
+
+  for (const entry of entries) {
+    const text = entry[0];
+    const krama = expandKrama(entry[1]);
+    const nextStr = entry[2] ?? null;
+    const fallbackListKind = entry[3] ?? 0;
+    const customBackRef = (entry.length > 4 ? entry[4] : null) ?? -1;
+
     const [to, tl] = w.strParts(text);
-    w.map_text_off.push(to);
-    w.map_text_len.push(tl);
-    w.map_krama.push(w.encodeMapKrama(map.krama));
+    const mk = w.encodeMapKrama(krama);
 
     const charLen = [...text].length;
-    if (charLen > 63) throw new Error(`map key too long for 6-bit char_len: ${text}`);
-    const hasNext = map.next != null && map.next.length > 0;
-    const krama = map.krama;
+    if (charLen > 15) throw new Error(`map key too long for 4-bit char_len: ${text}`);
+    const hasNext = nextStr !== null && nextStr.length > 0;
     const singleKrama = krama != null && krama.length === 1 && krama[0] >= 0 ? krama[0] : -1;
     let kramaKind = 0; // 0=None, 1=HasOutput, 2=PrefixOnly
     if (krama != null) {
@@ -480,42 +643,91 @@ function writeMaps(
     }
     const fallbackKramaIdx = kramaKind === 0 ? (kramaLookup.get(text) ?? -1) : -1;
 
-    const transBuf: [number, number][] = [];
-    for (const nextS of map.next ?? []) {
-      const ch = singleCodepoint(nextS);
-      if (ch !== null) {
+    const bmpTrans: [number, number][] = [];
+    const extraTrans: [number, number][] = [];
+    if (nextStr) {
+      for (const nextS of nextStr) {
+        const ch = nextS.codePointAt(0)!;
         const nextIdx = mapLookup.get(text + nextS);
-        if (nextIdx !== undefined) transBuf.push([ch, nextIdx]);
+        if (nextIdx !== undefined) {
+          if (ch <= 0xffff && ch !== NO_CHAR_U16 && bmpTrans.length < 2) {
+            bmpTrans.push([ch, nextIdx]);
+          } else {
+            extraTrans.push([ch, nextIdx]);
+          }
+        }
       }
     }
 
-    const t0Char = transBuf.length > 0 ? transBuf[0][0] : NO_CHAR_U32;
-    const t0Target = transBuf.length > 0 ? transBuf[0][1] : 0;
-    const t1Char = transBuf.length > 1 ? transBuf[1][0] : NO_CHAR_U32;
-    const t1Target = transBuf.length > 1 ? transBuf[1][1] : 0;
-    const overflowIdx = transBuf.length > 2 ? w.overflowRec(transBuf.slice(2)) - ovBase : EMPTY_U16;
-    if (overflowIdx >= EMPTY_U16 && transBuf.length > 2)
-      throw new Error('overflow_idx does not fit in u16');
+    const t0Char = bmpTrans.length > 0 ? bmpTrans[0][0] : NO_CHAR_U16;
+    const t0Target = bmpTrans.length > 0 ? bmpTrans[0][1] : 0;
+    const t1Char = bmpTrans.length > 1 ? bmpTrans[1][0] : NO_CHAR_U16;
+    const t1Target = bmpTrans.length > 1 ? bmpTrans[1][1] : 0;
+    const ovRest = extraTrans.length > 0 ? extraTrans : null;
+    const hasTrans = bmpTrans.length > 0 || extraTrans.length > 0;
 
-    let flags = (charLen << 2) & 0xfc;
+    let flags = (charLen << 4) | (kramaKind & 3);
     if (hasNext) flags |= COMPACT_FLAG_HAS_NEXT;
-    if (transBuf.length > 0) flags |= COMPACT_FLAG_HAS_TRANS;
+    if (hasTrans) flags |= COMPACT_FLAG_HAS_TRANS;
+
+    pending.push({
+      to,
+      tl,
+      mk,
+      t0Char,
+      t1Char,
+      t0Target,
+      t1Target,
+      ovRest,
+      singleKrama,
+      fallbackKramaIdx,
+      customBackRef,
+      fallbackListKind,
+      flags
+    });
+    const ovKey = ovRest ? ovRest.map(([c, t]) => `${c}:${t}`).join('.') : '';
+    keyParts.push(
+      `${to},${tl},${mk},${t0Char},${t1Char},${t0Target},${t1Target},${ovKey},${singleKrama},${fallbackKramaIdx},${customBackRef},${fallbackListKind},${flags}`
+    );
+  }
+
+  const tableKey = keyParts.join(';');
+  const known = w.mapTableIndex.get(tableKey);
+  if (known !== undefined) return known;
+
+  const off = w.records.compact_maps.length;
+  const ovBase = w.records.ov_recs.length;
+
+  for (const row of pending) {
+    w.map_text_off.push(row.to);
+    w.map_text_len.push(row.tl);
+    w.map_krama.push(row.mk);
+
+    const overflowIdx = row.ovRest ? w.overflowRec(row.ovRest) - ovBase : EMPTY_U8;
+    if (row.ovRest && overflowIdx >= EMPTY_U8) throw new Error('overflow_idx does not fit in u8');
 
     const v = w.record('compact_maps');
-    v.setUint32(0, t0Char, true);
-    v.setUint32(4, t1Char, true);
-    v.setUint16(8, u16(t0Target, 't0_target'), true);
-    v.setUint16(10, u16(t1Target, 't1_target'), true);
-    v.setUint16(12, overflowIdx, true);
-    v.setInt16(14, singleKrama, true);
-    v.setInt16(16, map.fallback_list_ref ?? -1, true);
-    v.setInt16(18, fallbackKramaIdx, true);
-    v.setInt16(20, 'custom_back_ref' in map ? (map.custom_back_ref ?? -1) : -1, true);
-    v.setUint8(22, kramaKind);
-    v.setUint8(23, flags);
+    v.setUint16(0, row.t0Char, true);
+    v.setUint16(2, row.t1Char, true);
+    v.setUint8(4, u8(row.t0Target, 't0_target'));
+    v.setUint8(5, u8(row.t1Target, 't1_target'));
+    v.setUint8(6, overflowIdx);
+    v.setInt8(7, i8(row.singleKrama, 'single_krama'));
+    v.setInt8(8, i8(row.fallbackKramaIdx, 'fallback_krama_idx'));
+    v.setInt8(9, i8(row.customBackRef, 'custom_back_ref'));
+    v.setUint8(10, row.fallbackListKind);
+    v.setUint8(11, row.flags);
   }
-  return [off, entries.length];
+
+  const res: [[number, number], [number, number]] = [
+    [off, entries.length],
+    [ovBase, w.records.ov_recs.length - ovBase]
+  ];
+  w.mapTableIndex.set(tableKey, res);
+  return res;
 }
+
+const ALWAYS_SKIP_SET = new Set<string>(ALWAYS_SKIP_CHARS);
 
 function combinedCharEntries(
   mapTexts: readonly string[],
@@ -523,11 +735,13 @@ function combinedCharEntries(
 ): [number, number][] {
   const entries: [number, number][] = [];
   for (const ch of ALWAYS_SKIP_CHARS) entries.push([ch.codePointAt(0)!, SKIP_CHAR_TAG]);
-  // map indexes below 0x8000, krama indexes tagged with DIRECT_KRAMA_FLAG below 0x7ffe (so
-  // neither is EMPTY_U16 or SKIP_CHAR_TAG)
   if (mapTexts.length > 0x8000 || kramaTexts.length > 0x7ffe)
     throw new Error('too many entries for a combined char table');
   mapTexts.forEach((t, i) => {
+    // Combined tables also serve map-only single-char lookups (`v < DIRECT_KRAMA_FLAG`),
+    // so skip chars must not shadow any single-codepoint map key.
+    if (ALWAYS_SKIP_SET.has(t))
+      throw new Error(`ALWAYS_SKIP_CHARS collides with map key: ${JSON.stringify(t)}`);
     const cp = singleCodepoint(t);
     if (cp !== null) entries.push([cp, i]);
   });
@@ -539,96 +753,88 @@ function combinedCharEntries(
   return entries;
 }
 
-/** script record (192 bytes):
- * 0 name Ref, 4 id u32, 8 kind u32 (1 brahmic 2 other), 12 schwa_property u32,
- * 16 halant Ref, 20 nuqta Ref, 24 schwa_character Ref, 28 dead_consonant_sign i32 (-1 none),
- * 32 kramas Table, 40 maps Table, 48 typing_maps Table, 56 ov_recs Table, 64 customs Table, 72 lists Table,
- * 80 krama_hash Table, 88 map_hash Table, 96 typing_hash Table, 104 custom_hash Table,
- * 112 krama_chars CharTableRec (16B), 128 map_chars (16B), 144 typing_chars (16B),
- * 160 combined_chars (16B), 176 typing_combined_chars (16B) */
+/** script record (148 bytes):
+ * 0 name Ref, 4 id u8, 5 kind u8 (1 brahmic 2 other), 6 schwa_property u8, 7 dead_consonant_sign i8 (-1 none),
+ * 8 halant Ref, 12 nuqta Ref, 16 schwa_character Ref,
+ * 20 kramas Table, 28 maps Table, 36 typing_maps Table, 44 maps_ov Table, 52 typing_ov Table,
+ * 60 customs Table,
+ * 68 krama_hash Table, 76 map_hash Table, 84 typing_hash Table, 92 custom_hash Table (in u8s),
+ * 100 krama_chars CharTableRec (u8), 116 combined_chars CharTableRec (u16),
+ * 132 typing_combined_chars CharTableRec (u16) */
 function writeScript(
   w: Writer,
   data: OutputScriptData,
+  typingMap: TypingMapData,
   normalKramaTexts: readonly string[],
   normalKramaLookup: Map<string, number>
 ) {
-  const listsOff = w.records.list_meta.length;
-  const listMetas: { kind: number; matraIdx: number }[] = [];
-  for (const item of data.list) {
-    const kind = LIST_KINDS[item.type as keyof typeof LIST_KINDS];
-    const matraIdx =
-      'mAtrA_krama_ref' in item && item.mAtrA_krama_ref.length > 0 ? item.mAtrA_krama_ref[0] : -1;
-    listMetas.push({ kind, matraIdx });
-    const lv = w.record('list_meta');
-    lv.setUint8(0, kind);
-    lv.setUint8(1, 0);
-    lv.setInt16(2, matraIdx, true);
-  }
-
   const halantStr = data.script_type === 'brahmic' ? data.halant : null;
   const nuqtaStr = data.script_type === 'brahmic' ? (data.nuqta ?? null) : null;
 
   const kramasOff = w.records.krama_meta.length;
-  for (const [text, listRef] of data.krama_text_arr) {
+  for (const entry of data.krama_text_arr) {
+    const text = kramaEntryText(entry);
+    const kind = kramaEntryKind(entry);
+    const matraIdx = kramaEntryMatraIdx(entry);
     const [to, tl] = w.strParts(text);
-    const lm = listRef != null && listRef >= 0 ? listMetas[listRef] : undefined;
-    let flags = 0;
-    if (halantStr !== null && text === halantStr) flags |= KRAMA_FLAG_HALANT;
-    if (nuqtaStr !== null && text === nuqtaStr) flags |= KRAMA_FLAG_NUQTA;
+    if (to >= 1 << 14) throw new Error(`krama text_offset does not fit 14 bits: ${to}`);
+    if (tl >= 1 << 5) throw new Error(`krama text_len does not fit 5 bits: ${tl}`);
+    const matraEncoded = matraIdx + 1;
+    if (matraEncoded < 0 || matraEncoded >= 1 << 7)
+      throw new Error(`krama matra_krama_idx does not fit 7 bits: ${matraEncoded - 1}`);
+    let packed = (to | (tl << 14) | (kind << 19) | (matraEncoded << 22)) >>> 0;
+    if (halantStr !== null && text === halantStr) packed = (packed | KRAMA_FLAG_HALANT) >>> 0;
+    if (nuqtaStr !== null && text === nuqtaStr) packed = (packed | KRAMA_FLAG_NUQTA) >>> 0;
     const kv = w.record('krama_meta');
-    kv.setUint16(0, to, true);
-    kv.setUint8(2, tl);
-    kv.setUint8(3, lm ? lm.kind : 0);
-    kv.setInt16(4, lm ? lm.matraIdx : -1, true);
-    kv.setUint16(6, flags, true);
+    kv.setUint32(0, packed, true);
   }
 
-  const kramaTexts = data.krama_text_arr.map(([t]) => t);
+  const kramaTexts = data.krama_text_arr.map(kramaEntryText);
   const mapTexts = data.text_to_krama_map.map(([t]) => t);
-  const typingTexts = data.typing_text_to_krama_map.map(([t]) => t);
+  const typingTexts = typingMap.map(([t]) => t);
   const customTexts = data.custom_script_chars_arr.map(([t]) => t);
   const kramaLookup = firstIndexMap(kramaTexts);
 
-  const ovBase = w.records.ov_recs.length;
-  const maps = writeMaps(w, data.text_to_krama_map, kramaLookup, ovBase);
-  const typingMaps = writeMaps(w, data.typing_text_to_krama_map, normalKramaLookup, ovBase);
-  const ovCount = w.records.ov_recs.length - ovBase;
+  const [maps, mapsOv] = writeMaps(w, data.text_to_krama_map, kramaLookup);
+  const [typingMaps, typingOv] = writeMaps(w, typingMap, normalKramaLookup);
 
   const customsOff = w.records.customs.length;
-  for (const [text, listRef, backRef] of data.custom_script_chars_arr) {
+  for (const entry of data.custom_script_chars_arr) {
+    const text = entry[0];
+    const backRef = entry[1];
+    const kind = entry[2] ?? 0;
     const cv = w.record('customs');
     setRef(cv, 0, w.str(text));
-    cv.setInt16(4, optI16(listRef), true);
+    cv.setUint8(4, u8(kind, 'custom_script_char kind'));
+    cv.setUint8(5, 0);
     cv.setInt16(6, optI16(backRef), true);
   }
 
   const v = w.record('scripts');
   setRef(v, 0, w.str(data.script_name));
-  v.setUint32(4, data.script_id, true);
-  v.setUint32(8, data.script_type === 'brahmic' ? 1 : 2, true);
-  v.setUint32(12, data.script_type === 'brahmic' && data.schwa_property ? 1 : 0, true);
-  setRef(v, 16, w.optStr(halantStr));
-  setRef(v, 20, w.optStr(nuqtaStr));
-  setRef(v, 24, w.optStr(data.script_type === 'other' ? data.schwa_character : null));
-  v.setInt32(28, deadConsonantSignIndex(data), true);
+  v.setUint8(4, u8(data.script_id, 'script_id'));
+  v.setUint8(5, data.script_type === 'brahmic' ? 1 : 2);
+  v.setUint8(6, data.script_type === 'brahmic' && data.schwa_property ? 1 : 0);
+  v.setInt8(7, i8(deadConsonantSignIndex(data), 'dead_consonant_sign'));
+  setRef(v, 8, w.optStr(halantStr));
+  setRef(v, 12, w.optStr(nuqtaStr));
+  setRef(v, 16, w.optStr(data.script_type === 'other' ? data.schwa_character : null));
 
-  setTable(v, 32, [kramasOff, data.krama_text_arr.length]);
-  setTable(v, 40, maps);
-  setTable(v, 48, typingMaps);
-  setTable(v, 56, [ovBase, ovCount]);
-  setTable(v, 64, [customsOff, data.custom_script_chars_arr.length]);
-  setTable(v, 72, [listsOff, data.list.length]);
+  setTable(v, 20, [kramasOff, data.krama_text_arr.length]);
+  setTable(v, 28, maps);
+  setTable(v, 36, typingMaps);
+  setTable(v, 44, mapsOv);
+  setTable(v, 52, typingOv);
+  setTable(v, 60, [customsOff, data.custom_script_chars_arr.length]);
 
-  setTable(v, 80, w.hashTable(kramaTexts, true));
-  setTable(v, 88, w.hashTable(mapTexts, true));
-  setTable(v, 96, w.hashTable(typingTexts, true));
-  setTable(v, 104, w.hashTable(customTexts, false));
+  setTable(v, 68, w.hashTable(kramaTexts, true));
+  setTable(v, 76, w.hashTable(mapTexts, true));
+  setTable(v, 84, w.hashTable(typingTexts, true));
+  setTable(v, 92, w.hashTable(customTexts, false));
 
-  setCharTable(v, 112, w.charTable(kramaTexts));
-  setCharTable(v, 128, w.charTable(mapTexts));
-  setCharTable(v, 144, w.charTable(typingTexts));
-  setCharTable(v, 160, w.charTableFromEntries(combinedCharEntries(mapTexts, kramaTexts)));
-  setCharTable(v, 176, w.charTableFromEntries(combinedCharEntries(typingTexts, normalKramaTexts)));
+  setCharTable(v, 100, w.charTableU8Texts(kramaTexts));
+  setCharTable(v, 116, w.charTableU16(combinedCharEntries(mapTexts, kramaTexts)));
+  setCharTable(v, 132, w.charTableU16(combinedCharEntries(typingTexts, normalKramaTexts)));
 }
 
 type Rule = CustomOptions[string]['rules'][number] & { use_replace?: boolean };
@@ -675,15 +881,22 @@ function writeOption(w: Writer, key: string, option: CustomOptions[string]) {
  */
 export function encodeLipiData(
   scripts: readonly OutputScriptData[],
+  typingMaps: Readonly<Record<string, TypingMapData>>,
   customOptions: CustomOptions
 ): Uint8Array {
   const normalScript = scripts.find((s) => s.script_name === 'Normal');
   if (!normalScript) throw new Error('Normal script missing from script data');
-  const normalKramaTexts = normalScript.krama_text_arr.map(([t]) => t);
+  const normalKramaTexts = normalScript.krama_text_arr.map(kramaEntryText);
   const normalKramaLookup = firstIndexMap(normalKramaTexts);
 
   const w = new Writer();
-  for (const s of scripts) writeScript(w, s, normalKramaTexts, normalKramaLookup);
+  for (const s of scripts) {
+    const typingMap = s.typing_map_ref ? typingMaps[s.typing_map_ref] : [];
+    if (!typingMap) {
+      throw new Error(`Missing typing map "${s.typing_map_ref}" for script "${s.script_name}"`);
+    }
+    writeScript(w, s, typingMap, normalKramaTexts, normalKramaLookup);
+  }
   for (const [key, option] of Object.entries(customOptions)) writeOption(w, key, option);
 
   // Append 8 trailing NUL bytes to `strs` so hot krama emission can safely do a single
@@ -709,19 +922,22 @@ export function encodeLipiData(
   const bytes: Record<Section, Uint8Array> = {
     strs: Uint8Array.from(w.strs),
     i16s: typed(w.i16s, 2, (v, i, x) => v.setInt16(i * 2, x, true)),
+    u8s: Uint8Array.from(w.u8s),
     u16s: typed(w.u16s, 2, (v, i, x) => v.setUint16(i * 2, x, true)),
+    extra_u16_chars: typed(w.extra_u16_chars, 4, (v, i, x) => v.setUint32(i * 4, x, true)),
+    extra_u16_vals: typed(w.extra_u16_vals, 2, (v, i, x) => v.setUint16(i * 2, x, true)),
+    extra_u8_chars: typed(w.extra_u8_chars, 4, (v, i, x) => v.setUint32(i * 4, x, true)),
+    extra_u8_vals: Uint8Array.from(w.extra_u8_vals),
     refs: typed(w.refs, 4, (v, i, x) => setRef(v, i * 4, x)),
     krama_meta: viewsBytes(w.records.krama_meta, ELEMENT_SIZE.krama_meta),
-    list_meta: viewsBytes(w.records.list_meta, ELEMENT_SIZE.list_meta),
     compact_maps: viewsBytes(w.records.compact_maps, ELEMENT_SIZE.compact_maps),
     map_text_off: typed(w.map_text_off, 2, (v, i, x) => v.setUint16(i * 2, x, true)),
     map_text_len: Uint8Array.from(w.map_text_len),
     map_krama: typed(w.map_krama, 2, (v, i, x) => v.setUint16(i * 2, x, true)),
     ov_recs: viewsBytes(w.records.ov_recs, ELEMENT_SIZE.ov_recs),
     ov_chars: typed(w.ov_chars, 4, (v, i, x) => v.setUint32(i * 4, x, true)),
-    ov_targets: typed(w.ov_targets, 2, (v, i, x) => v.setUint16(i * 2, x, true)),
+    ov_targets: Uint8Array.from(w.ov_targets),
     customs: viewsBytes(w.records.customs, ELEMENT_SIZE.customs),
-    blocks: viewsBytes(w.records.blocks, ELEMENT_SIZE.blocks),
     scripts: viewsBytes(w.records.scripts, ELEMENT_SIZE.scripts),
     options: viewsBytes(w.records.options, ELEMENT_SIZE.options),
     rules: viewsBytes(w.records.rules, ELEMENT_SIZE.rules)
@@ -730,10 +946,14 @@ export function encodeLipiData(
   const counts: Record<Section, number> = {
     strs: w.strs.length,
     i16s: w.i16s.length,
+    u8s: w.u8s.length,
     u16s: w.u16s.length,
+    extra_u16_chars: w.extra_u16_chars.length,
+    extra_u16_vals: w.extra_u16_vals.length,
+    extra_u8_chars: w.extra_u8_chars.length,
+    extra_u8_vals: w.extra_u8_vals.length,
     refs: w.refs.length,
     krama_meta: w.records.krama_meta.length,
-    list_meta: w.records.list_meta.length,
     compact_maps: w.records.compact_maps.length,
     map_text_off: w.map_text_off.length,
     map_text_len: w.map_text_len.length,
@@ -742,7 +962,6 @@ export function encodeLipiData(
     ov_chars: w.ov_chars.length,
     ov_targets: w.ov_targets.length,
     customs: w.records.customs.length,
-    blocks: w.records.blocks.length,
     scripts: w.records.scripts.length,
     options: w.records.options.length,
     rules: w.records.rules.length

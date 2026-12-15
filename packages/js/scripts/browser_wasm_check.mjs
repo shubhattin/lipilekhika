@@ -125,6 +125,7 @@ const UMD_HTML = HTML(`<script src="./lipilekhika.umd.js"></script>
 <script>
 ${report(
   `
+    await lipilekhika.preloadAllScriptData();
     const typed = await (${TYPE_TEXT})(lipilekhika.typing.createTypingContext);
     if (typed !== ${JSON.stringify(EXPECTED)}) throw new Error('typing: ' + JSON.stringify(typed));`,
   `lipilekhika.transliterate(${JSON.stringify(TEXT)}, 'Normal', 'Devanagari')`
@@ -774,7 +775,8 @@ async function umdInVm(app, version) {
   if (typed !== EXPECTED) {
     throw new Error(`typing: ${JSON.stringify(typed)} (fetched ${fetched.join(', ')})`);
   }
-  return `transliterate and typing, script data from lipilekhika@${version} on the CDN (${fetched.length} files)`;
+  await lib.preloadAllScriptData();
+  return `transliterate, typing and preloadAllScriptData, script data from lipilekhika@${version} on the CDN (${fetched.length} files)`;
 }
 
 /** Answers the UMD's CDN requests from the installed package (offline) */

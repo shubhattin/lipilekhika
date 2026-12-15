@@ -1,6 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { getAllOptions, getSchwaStatusForScript, transliterate } from './index';
+import {
+  SCRIPT_LIST,
+  getAllOptions,
+  getSchwaStatusForScript,
+  preloadAllScriptData,
+  preloadScriptData,
+  transliterate
+} from './index';
 import { getScriptTypingDataMap } from './typing';
+import { getScriptDataSync } from './utils/get_script_data';
 
 describe('Custom options are validated like in the Rust based bindings', () => {
   it('rejects an unknown option key', async () => {
@@ -77,5 +85,28 @@ describe('Typing data map', () => {
         expect(item[0], JSON.stringify(item)).not.toBe('');
       expect(keysOf(script_specific_krama_map, 'q')).toEqual(['qq']);
     }
+  });
+});
+
+describe('preloadScriptData & preloadAllScriptData', () => {
+  it('preloadScriptData warms both script data and its shared typing map', async () => {
+    const dev = await preloadScriptData('Devanagari');
+    expect(dev.typing_loaded).toBe(true);
+    expect(dev.typing_text_to_krama_map.length).toBeGreaterThan(0);
+  });
+
+  it('preloadAllScriptData loads all script data and shared typing maps upfront', async () => {
+    // Concurrent callers share in-flight promises cleanly
+    await Promise.all([preloadAllScriptData(), preloadAllScriptData()]);
+    for (const script of SCRIPT_LIST) {
+      const data = getScriptDataSync(script);
+      expect(data, script).toBeDefined();
+      expect(data!.typing_loaded, script).toBe(true);
+      if (data!.typing_runtime !== null) {
+        expect(data!.typing_combined_char_table, script).not.toBeNull();
+      }
+    }
+    // Idempotent on repeat calls
+    await preloadAllScriptData();
   });
 });

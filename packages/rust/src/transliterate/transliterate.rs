@@ -40,8 +40,8 @@ use super::helpers::{
 use super::matcher::only_read_in_longer_text;
 use crate::custom_options::CustomOptions;
 use crate::script_data::{
-    CheckInEnum, DIRECT_KRAMA_FLAG, KRAMA_FLAG_HALANT, KRAMA_FLAG_NUQTA, KramaKind, ListKind,
-    ListMeta, MapTable, Rule, SKIP_CHAR_TAG, ScriptData, TextToKramaMap,
+    CheckInEnum, DIRECT_KRAMA_FLAG, KramaKind, ListKind, ListMeta, MapTable, Rule, SKIP_CHAR_TAG,
+    ScriptData, TextToKramaMap,
 };
 use crate::scripts::ScriptListEnum;
 use alloc::borrow::Cow;
@@ -195,9 +195,9 @@ where
         if only_read_in_longer_text(from_script_data, self.cursor, text_index) {
             return false;
         }
-        let (custom_text, list_ref_opt, back_ref_opt) =
+        let (custom_text, kind_opt, back_ref_opt) =
             from_script_data.custom_script_chars_arr.at(custom_idx);
-        let list_meta = list_ref_opt.map_or(ListMeta::EMPTY, |i| from_script_data.list_meta_of(i));
+        let list_meta = kind_opt.map_or(ListMeta::EMPTY, ListMeta::of_kind);
         self.prev_context_cleanup((Some(custom_text), list_meta), false);
 
         let typing_map = from_script_data.typing_text_to_krama_map;
@@ -233,12 +233,9 @@ where
         let from_script_data = self.from_script_data;
         // pick a brahmic list item (from-script) if available
         if !self.use_typing_chars
-            && let Some(i) = map.fallback_list_ref
+            && let Some(kind) = map.fallback_list_kind
         {
-            let meta = from_script_data.list_meta_of(i);
-            if meta.kind.is_some() {
-                return meta;
-            }
+            return ListMeta::of_kind(kind);
         }
         if krama.is_empty() {
             return ListMeta::EMPTY;
@@ -277,8 +274,8 @@ where
         krama: &[i16],
     ) -> bool {
         let to_script_data = self.to_script_data;
-        let item: ListMeta = if let Some(f) = map.fallback_list_ref {
-            to_script_data.list_meta_of(f)
+        let item: ListMeta = if let Some(kind) = map.fallback_list_kind {
+            ListMeta::of_kind(kind)
         } else {
             krama
                 .first()
@@ -443,9 +440,7 @@ where
             let custom_item = to_script_data
                 .custom_script_chars_arr
                 .at(custom_back_ref as usize);
-            let list_meta = custom_item
-                .1
-                .map_or(ListMeta::EMPTY, |li| to_script_data.list_meta_of(li));
+            let list_meta = custom_item.1.map_or(ListMeta::EMPTY, ListMeta::of_kind);
             // cleanup first, so a pending halant goes before the custom character
             // (kqq -> क्q, k.qSha -> क्‍ष)
             // custom characters are never svara/mAtrA, so cleanup never emits them itself
@@ -538,7 +533,7 @@ where
 
         let idx = match text_to_krama_item {
             None => from_script_data.krama_index_of_char(ch),
-            Some((_, map)) if map.krama_kind == KramaKind::None => {
+            Some((_, map)) if map.krama_kind() == KramaKind::None => {
                 (map.fallback_krama_idx >= 0).then_some(map.fallback_krama_idx as usize)
             }
             Some(_) => from_script_data.krama_index_of_text(char_to_search),
@@ -579,10 +574,15 @@ where
 /// (Tamil anusvAra ம்), operating directly on `&str` without a cursor buffer.
 #[inline(never)]
 fn sign_has_base_str(script_data: &ScriptData, text: &str, byte_pos: usize) -> bool {
-    let mut prefix = &text[..byte_pos];
+    let Some(mut prefix) = text.get(..byte_pos) else {
+        return false;
+    };
     while let Some(c) = prefix.chars().next_back() {
         if is_vedic_svara_tail(Some(c)) {
-            prefix = &prefix[..prefix.len() - c.len_utf8()];
+            let Some(next) = prefix.get(..prefix.len() - c.len_utf8()) else {
+                return false;
+            };
+            prefix = next;
         } else {
             break;
         }
@@ -592,14 +592,14 @@ fn sign_has_base_str(script_data: &ScriptData, text: &str, byte_pos: usize) -> b
     };
     let krama_index = script_data.krama_index_of_char(prev).or_else(|| {
         let prev_start = prefix.len() - prev.len_utf8();
-        let prev2 = prefix[..prev_start].chars().next_back()?;
+        let prev2 = prefix.get(..prev_start)?.chars().next_back()?;
         let start = prev_start - prev2.len_utf8();
-        let map_index = script_data.text_to_krama_map_index(&prefix[start..], false)?;
+        let map_index = script_data.text_to_krama_map_index(prefix.get(start..)?, false)?;
         usize::try_from(*script_data.text_to_krama_map.krama(map_index)?.last()?).ok()
     });
     krama_index
         .and_then(|i| script_data.krama_meta.get(i))
-        .and_then(|m| m.kind)
+        .and_then(|m| m.kind())
         .is_some_and(|k| k.is_vyanjana() || k.is_svara() || k.is_matra())
 }
 
@@ -628,7 +628,7 @@ fn transliterate_brahmic_to_brahmic_fast(
     let from_combined = &from_script_data.combined_char_lookup;
     let from_map = &from_script_data.text_to_krama_map;
     let from_compact = &from_script_data.compact_map;
-    let from_overflow = &from_script_data.overflow_transitions;
+    let from_overflow = &from_map.overflow;
     let dead_consonant_sign_index = from_script_data.dead_consonant_sign_index;
     let to_blob = &to_script_data.krama_text_blob;
     let to_meta = &to_script_data.krama_meta;
@@ -703,7 +703,7 @@ fn transliterate_brahmic_to_brahmic_fast(
             }
         } else {
             let matched_text = from_map.text(match_index);
-            match entry.krama_kind {
+            match entry.krama_kind() {
                 KramaKind::HasOutput => {
                     if let Some(krama) = from_map.krama(match_index) {
                         for &k in krama {
@@ -756,7 +756,7 @@ fn nfd_split_before_marked_letter_str(
         return None;
     }
     let last = matched_text.chars().next_back()?;
-    let head = &matched_text[..matched_text.len() - last.len_utf8()];
+    let head = matched_text.get(..matched_text.len() - last.len_utf8())?;
     let head_index = lookup_data.text_to_krama_map_index(head, use_typing_map)?;
     if !is_fully_read_krama(text_to_krama_map.krama(head_index)) {
         return None;
@@ -845,12 +845,12 @@ pub(crate) fn transliterate_other_to_brahmic_fast<
     } else {
         &from_script_data.compact_map
     };
-    let overflow = &lookup_data.overflow_transitions;
     let text_to_krama_map = if TYPING_MODE {
         &to_script_data.typing_text_to_krama_map
     } else {
         &from_script_data.text_to_krama_map
     };
+    let overflow = &text_to_krama_map.overflow;
     let to_blob = &to_script_data.krama_text_blob;
     let to_meta = &to_script_data.krama_meta;
 
@@ -1024,7 +1024,7 @@ pub(crate) fn transliterate_other_to_brahmic_fast<
                 if check_vowel_retraction && (last_valid_vowel.is_some() || has_trans) {
                     if entry.single_krama >= 0 {
                         let is_single_vowel = to_script_data
-                            .krama_kind(entry.single_krama)
+                            .krama_kind(i16::from(entry.single_krama))
                             .is_some_and(|t| t.is_svara() || t.is_matra());
                         if is_single_vowel {
                             last_valid_vowel = Some((match_index, scan_pos));
@@ -1086,9 +1086,7 @@ pub(crate) fn transliterate_other_to_brahmic_fast<
             let custom_item = to_script_data
                 .custom_script_chars_arr
                 .at(entry.custom_back_ref as usize);
-            let list_meta = custom_item
-                .1
-                .map_or(ListMeta::EMPTY, |li| to_script_data.list_meta_of(li));
+            let list_meta = custom_item.1.map_or(ListMeta::EMPTY, ListMeta::of_kind);
             let is_halant = match_slice == halant;
             let is_nuqta = nuqta == Some(match_slice);
             cleanup_and_update::<TYPING_MODE>(
@@ -1110,12 +1108,10 @@ pub(crate) fn transliterate_other_to_brahmic_fast<
         if entry.single_krama >= 0 {
             let k = entry.single_krama as usize;
             let km = to_meta.get(k).copied().unwrap_or_default();
-            let meta = if entry.fallback_list_ref >= 0 {
-                to_script_data.list_meta_of(entry.fallback_list_ref)
-            } else {
-                km.list_meta()
-            };
-            let is_halant = (km.flags & KRAMA_FLAG_HALANT) != 0;
+            let meta = entry
+                .fallback_list_kind
+                .map_or_else(|| km.list_meta(), ListMeta::of_kind);
+            let is_halant = km.is_halant();
             let item_text = if is_halant { halant } else { match_slice };
             if !cleanup_and_update::<TYPING_MODE>(
                 &mut prev_context,
@@ -1134,16 +1130,17 @@ pub(crate) fn transliterate_other_to_brahmic_fast<
             continue;
         }
 
-        match entry.krama_kind {
+        match entry.krama_kind() {
             KramaKind::HasOutput => {
                 let krama = text_to_krama_map.krama(match_index).unwrap_or_default();
-                let meta = if entry.fallback_list_ref >= 0 {
-                    to_script_data.list_meta_of(entry.fallback_list_ref)
-                } else {
-                    krama
-                        .first()
-                        .map_or(ListMeta::EMPTY, |&k| to_script_data.krama_list_meta(k))
-                };
+                let meta = entry.fallback_list_kind.map_or_else(
+                    || {
+                        krama
+                            .first()
+                            .map_or(ListMeta::EMPTY, |&k| to_script_data.krama_list_meta(k))
+                    },
+                    ListMeta::of_kind,
+                );
                 let is_halant = krama.len() == 1 && to_script_data.krama_is_halant(krama[0]);
                 let item_text = if is_halant { halant } else { match_slice };
                 if !cleanup_and_update::<TYPING_MODE>(
@@ -1278,7 +1275,7 @@ fn split_om_inside_word_str(
         .filter(|&end| end > 0)
         .find_map(|end| {
             lookup_data
-                .text_to_krama_map_index(&matched_text[..end], use_typing_map)
+                .text_to_krama_map_index(matched_text.get(..end)?, use_typing_map)
                 .filter(|&index| is_fully_read_krama(text_to_krama_map.krama(index)))
         })
 }
@@ -1331,12 +1328,12 @@ pub(crate) fn transliterate_other_to_other_fast<
     } else {
         &from_script_data.compact_map
     };
-    let overflow = &lookup_data.overflow_transitions;
     let text_to_krama_map = if TYPING_MODE {
         &to_script_data.typing_text_to_krama_map
     } else {
         &from_script_data.text_to_krama_map
     };
+    let overflow = &text_to_krama_map.overflow;
     let to_blob = &to_script_data.krama_text_blob;
     let to_meta = &to_script_data.krama_meta;
 
@@ -1460,7 +1457,7 @@ pub(crate) fn transliterate_other_to_other_fast<
         }
 
         if om_only_at_word_start
-            && entry.single_krama == OM_KRAMA_INDEX
+            && i16::from(entry.single_krama) == OM_KRAMA_INDEX
             && byte_pos > 0
             && let Some(part_index) = split_om_inside_word_str(
                 lookup_data,
@@ -1487,9 +1484,7 @@ pub(crate) fn transliterate_other_to_other_fast<
             let custom_item = to_script_data
                 .custom_script_chars_arr
                 .at(entry.custom_back_ref as usize);
-            let list_meta = custom_item
-                .1
-                .map_or(ListMeta::EMPTY, |li| to_script_data.list_meta_of(li));
+            let list_meta = custom_item.1.map_or(ListMeta::EMPTY, ListMeta::of_kind);
             typing_update(&mut prev_context, match_slice, list_meta, entry.has_next());
             push_str_small(&mut out, custom_item.0);
             continue;
@@ -1510,7 +1505,7 @@ pub(crate) fn transliterate_other_to_other_fast<
             continue;
         }
 
-        match entry.krama_kind {
+        match entry.krama_kind() {
             KramaKind::HasOutput => {
                 if TYPING_MODE {
                     typing_update(
@@ -1606,7 +1601,7 @@ fn transliterate_brahmic_to_other_fast(
     let from_combined = &from_script_data.combined_char_lookup;
     let from_map = &from_script_data.text_to_krama_map;
     let from_compact = &from_script_data.compact_map;
-    let from_overflow = &from_script_data.overflow_transitions;
+    let from_overflow = &from_map.overflow;
     let from_meta = &from_script_data.krama_meta;
     let to_blob = &to_script_data.krama_text_blob;
     let to_meta = &to_script_data.krama_meta;
@@ -1673,9 +1668,9 @@ fn transliterate_brahmic_to_other_fast(
                     &mut out,
                     schwa_character,
                     Some(ch_slice),
-                    fm.kind,
-                    (fm.flags & KRAMA_FLAG_HALANT) != 0,
-                    (fm.flags & KRAMA_FLAG_NUQTA) != 0,
+                    fm.kind(),
+                    fm.is_halant(),
+                    fm.is_nuqta(),
                 );
                 if let Some(&tm) = to_meta.get(krama_idx) {
                     push_krama_meta_fast(&mut out, to_blob, tm);
@@ -1740,9 +1735,9 @@ fn transliterate_brahmic_to_other_fast(
                     &mut out,
                     schwa_character,
                     Some(ch_slice),
-                    fm.kind,
-                    (fm.flags & KRAMA_FLAG_HALANT) != 0,
-                    (fm.flags & KRAMA_FLAG_NUQTA) != 0,
+                    fm.kind(),
+                    fm.is_halant(),
+                    fm.is_nuqta(),
                 );
                 push_krama_index_fast(&mut out, to_script_data, krama_idx);
             } else if ch != ZWJ && ch != ZWNJ {
@@ -1767,12 +1762,9 @@ fn transliterate_brahmic_to_other_fast(
         if map.single_krama >= 0 {
             let k = map.single_krama as usize;
             let fm = from_meta.get(k).copied().unwrap_or_default();
-            let kind = map
-                .fallback_list_ref
-                .and_then(|i| from_script_data.list_meta_of(i).kind)
-                .or(fm.kind);
-            let is_halant = (fm.flags & KRAMA_FLAG_HALANT) != 0 || matched_text == halant;
-            let is_nuqta = (fm.flags & KRAMA_FLAG_NUQTA) != 0 || nuqta == Some(matched_text);
+            let kind = map.fallback_list_kind.or(fm.kind());
+            let is_halant = fm.is_halant() || matched_text == halant;
+            let is_nuqta = fm.is_nuqta() || nuqta == Some(matched_text);
             cleanup_and_push(
                 &mut prev_context,
                 &mut out,
@@ -1792,8 +1784,7 @@ fn transliterate_brahmic_to_other_fast(
             KramaKind::HasOutput => {
                 let krama = map.krama.unwrap_or_default();
                 let kind = map
-                    .fallback_list_ref
-                    .and_then(|i| from_script_data.list_meta_of(i).kind)
+                    .fallback_list_kind
                     .or_else(|| krama.first().and_then(|&k| from_script_data.krama_kind(k)));
                 let is_halant = (krama.len() == 1 && from_script_data.krama_is_halant(krama[0]))
                     || matched_text == halant;
@@ -1835,9 +1826,9 @@ fn transliterate_brahmic_to_other_fast(
                         &mut out,
                         schwa_character,
                         Some(matched_text),
-                        fm.kind,
-                        (fm.flags & KRAMA_FLAG_HALANT) != 0,
-                        (fm.flags & KRAMA_FLAG_NUQTA) != 0,
+                        fm.kind(),
+                        fm.is_halant(),
+                        fm.is_nuqta(),
                     );
                     push_krama_index_fast(&mut out, to_script_data, krama_idx);
                 } else if !char_eq_str(ZWJ, matched_text) && !char_eq_str(ZWNJ, matched_text) {

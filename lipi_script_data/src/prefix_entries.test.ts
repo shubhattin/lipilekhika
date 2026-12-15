@@ -28,11 +28,12 @@ describe('Prefix entries of other scripts', () => {
       const data = getScriptData(script);
       if (data.script_type !== 'other') return;
       const joined = data.text_to_krama_map
-        .filter(([, { krama }]) =>
-          (krama ?? []).some(
-            (k, i) => i > 0 && isVyanjanaKramaKey(krama![i - 1]) && isVyanjanaKramaKey(k)
-          )
-        )
+        .filter(([, krama]) => {
+          if (!Array.isArray(krama)) return false;
+          return krama.some(
+            (k, i) => i > 0 && isVyanjanaKramaKey(krama[i - 1]) && isVyanjanaKramaKey(k)
+          );
+        })
         .map(([text]) => text);
       expect(joined).toEqual([]);
     });

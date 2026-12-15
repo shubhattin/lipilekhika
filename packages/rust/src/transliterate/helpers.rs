@@ -1,5 +1,5 @@
 use crate::ScriptListEnum;
-use crate::script_data::{KRAMA_FLAG_HALANT, KramaMeta, ListKind, ListMeta, ScriptData};
+use crate::script_data::{KramaMeta, ListKind, ListMeta, ScriptData};
 use alloc::borrow::{Cow, ToOwned};
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -28,8 +28,8 @@ impl ScriptData {
     pub fn krama_text_of_index(&self, idx: usize) -> &str {
         match self.krama_meta.get(idx) {
             Some(meta) => {
-                let start = meta.text_offset as usize;
-                let end = start + meta.text_len as usize;
+                let start = meta.text_offset();
+                let end = start + meta.text_len();
                 // SAFETY: `krama_meta` and `krama_text_blob` come from one `lipi_data.bin`, whose
                 // load checked every krama text to be in bounds and on char boundaries.
                 unsafe { self.krama_text_blob.get_unchecked(start..end) }
@@ -64,7 +64,7 @@ impl ScriptData {
         if idx < 0 {
             None
         } else {
-            self.krama_meta.get(idx as usize).and_then(|m| m.kind)
+            self.krama_meta.get(idx as usize).and_then(|m| m.kind())
         }
     }
 
@@ -75,19 +75,7 @@ impl ScriptData {
         } else {
             self.krama_meta
                 .get(idx as usize)
-                .is_some_and(|m| (m.flags & KRAMA_FLAG_HALANT) != 0)
-        }
-    }
-
-    #[inline(always)]
-    pub fn list_meta_of(&self, list_ref: i16) -> ListMeta {
-        if list_ref < 0 {
-            ListMeta::EMPTY
-        } else {
-            self.list_meta
-                .get(list_ref as usize)
-                .copied()
-                .unwrap_or(ListMeta::EMPTY)
+                .is_some_and(|m| m.is_halant())
         }
     }
 }
@@ -175,7 +163,7 @@ pub(crate) fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
 /// matras) with a single `u64` load + store when spare capacity permits, falling back otherwise.
 #[inline(always)]
 pub(crate) fn push_krama_meta_fast(buf: &mut String, blob: &str, meta: KramaMeta) {
-    let len = meta.text_len as usize;
+    let len = meta.text_len();
     if len <= 8 && buf.capacity() - buf.len() >= 8 {
         // SAFETY:
         // - the load of `lipi_data.bin` checked `text_offset + 8 <= blob.len()` for every
@@ -183,7 +171,7 @@ pub(crate) fn push_krama_meta_fast(buf: &mut String, blob: &str, meta: KramaMeta
         // - `buf.capacity() - buf.len() >= 8`, so writing 8 bytes at `dst` is in-bounds.
         // - `set_len(old_len + len)` exposes only the exact `len` valid UTF-8 bytes.
         unsafe {
-            let src = blob.as_ptr().add(meta.text_offset as usize);
+            let src = blob.as_ptr().add(meta.text_offset());
             let vec = buf.as_mut_vec();
             let old_len = vec.len();
             let dst = vec.as_mut_ptr().add(old_len);
@@ -196,7 +184,7 @@ pub(crate) fn push_krama_meta_fast(buf: &mut String, blob: &str, meta: KramaMeta
     if len == 0 {
         return;
     }
-    let start = meta.text_offset as usize;
+    let start = meta.text_offset();
     // SAFETY: checked at load: `start..start + len` is in bounds and on char boundaries.
     let s = unsafe { blob.get_unchecked(start..start + len) };
     push_str_fallback(buf, s);
@@ -232,20 +220,29 @@ pub(crate) fn push_str_small(buf: &mut String, s: &str) {
         let old_len = vec.len();
         let src = s.as_ptr();
         let dst = vec.as_mut_ptr().add(old_len);
-        if len >= 8 {
-            let head = core::ptr::read_unaligned(src as *const u64);
-            let tail = core::ptr::read_unaligned(src.add(len - 8) as *const u64);
-            core::ptr::write_unaligned(dst as *mut u64, head);
-            core::ptr::write_unaligned(dst.add(len - 8) as *mut u64, tail);
-        } else if len >= 4 {
-            let head = core::ptr::read_unaligned(src as *const u32);
-            let tail = core::ptr::read_unaligned(src.add(len - 4) as *const u32);
-            core::ptr::write_unaligned(dst as *mut u32, head);
-            core::ptr::write_unaligned(dst.add(len - 4) as *mut u32, tail);
-        } else {
-            *dst = *src;
-            *dst.add(len / 2) = *src.add(len / 2);
-            *dst.add(len - 1) = *src.add(len - 1);
+        #[cfg(target_arch = "wasm32")]
+        {
+            // On wasm32 with bulk-memory, `copy_nonoverlapping` lowers to a single `memory.copy`
+            // instruction instead of a 3-way overlapping load/store ladder inlined at every site.
+            core::ptr::copy_nonoverlapping(src, dst, len);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if len >= 8 {
+                let head = core::ptr::read_unaligned(src as *const u64);
+                let tail = core::ptr::read_unaligned(src.add(len - 8) as *const u64);
+                core::ptr::write_unaligned(dst as *mut u64, head);
+                core::ptr::write_unaligned(dst.add(len - 8) as *mut u64, tail);
+            } else if len >= 4 {
+                let head = core::ptr::read_unaligned(src as *const u32);
+                let tail = core::ptr::read_unaligned(src.add(len - 4) as *const u32);
+                core::ptr::write_unaligned(dst as *mut u32, head);
+                core::ptr::write_unaligned(dst.add(len - 4) as *mut u32, tail);
+            } else {
+                *dst = *src;
+                *dst.add(len / 2) = *src.add(len / 2);
+                *dst.add(len - 1) = *src.add(len - 1);
+            }
         }
         vec.set_len(old_len + len);
     }
@@ -334,7 +331,7 @@ impl ResultStringBuilder {
             return None;
         }
         let i = self.offsets.len() - 1;
-        Some(&self.buf[self.piece_range(i)])
+        self.buf.get(self.piece_range(i))
     }
     pub fn last_char(&self) -> Option<char> {
         self.buf.chars().next_back()
@@ -370,11 +367,7 @@ impl ResultStringBuilder {
         }
     }
 
-    pub fn with_last_char_moved_after<S: AsRef<str>, T: AsRef<str>>(
-        &mut self,
-        before_pieces: &[S],
-        after_pieces: &[T],
-    ) {
+    pub fn with_last_char_moved_after(&mut self, before_pieces: &[&str], after_pieces: &[&str]) {
         let ch = self.pop_last_char();
         match ch {
             None => {
@@ -407,7 +400,7 @@ impl ResultStringBuilder {
         }
 
         let idx = i as usize;
-        Some(&self.buf[self.piece_range(idx)])
+        self.buf.get(self.piece_range(idx))
     }
 
     pub fn rewrite_at(&mut self, index: isize, new_piece: &str) {
@@ -432,7 +425,17 @@ impl ResultStringBuilder {
         let new_len = new_piece.len();
         let diff = new_len as isize - old_len as isize;
 
-        self.buf.replace_range(range, new_piece);
+        debug_assert!(
+            self.buf.is_char_boundary(range.start) && self.buf.is_char_boundary(range.end),
+            "piece_range must fall on UTF-8 char boundaries"
+        );
+        // SAFETY: `range` comes from `piece_range` (valid UTF-8 char boundaries in `self.buf`)
+        // and `new_piece.as_bytes()` is valid UTF-8.
+        unsafe {
+            self.buf
+                .as_mut_vec()
+                .splice(range, new_piece.as_bytes().iter().copied());
+        }
 
         // Adjust offsets for all pieces after the rewritten one
         for off in self.offsets.iter_mut().skip(idx + 1) {
@@ -720,9 +723,9 @@ pub fn is_vedic_svara_tail(ch: Option<char>) -> bool {
 }
 
 impl ResultStringBuilder {
-    pub fn emit_pieces_with_reorder<S: AsRef<str>>(
+    pub fn emit_pieces_with_reorder(
         &mut self,
-        pieces: &[S],
+        pieces: &[&str],
         halant: &str,
         should_reorder: bool,
     ) {
@@ -734,19 +737,19 @@ impl ResultStringBuilder {
             return;
         }
 
-        let first_piece = pieces.first().map(|s| s.as_ref()).unwrap_or("");
+        let first_piece = pieces.first().copied().unwrap_or("");
         if first_piece.starts_with(halant) {
             let rest_first = first_piece.strip_prefix(halant).unwrap_or("");
             let mut after_pieces: Vec<&str> = Vec::new();
             if !rest_first.is_empty() {
                 after_pieces.push(rest_first);
             }
-            for p in pieces.iter().skip(1) {
-                after_pieces.push(p.as_ref());
+            for &p in pieces.iter().skip(1) {
+                after_pieces.push(p);
             }
             self.with_last_char_moved_after(&[halant], &after_pieces);
         } else {
-            self.with_last_char_moved_after(pieces, &[] as &[&str]);
+            self.with_last_char_moved_after(pieces, &[]);
         }
     }
 }
@@ -888,7 +891,7 @@ impl ScriptData {
     pub fn is_matra_char(&self, c: char) -> bool {
         self.krama_index_of_char(c)
             .and_then(|i| self.krama_meta.get(i))
-            .and_then(|m| m.kind)
+            .and_then(|m| m.kind())
             .is_some_and(ListKind::is_matra)
     }
 }

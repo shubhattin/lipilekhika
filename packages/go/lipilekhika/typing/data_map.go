@@ -46,11 +46,8 @@ type KramaDataItem struct {
 	Type ListType
 }
 
-func listTypeOf(data *scriptdata.ScriptData, listRef *int16) ListType {
-	if listRef == nil || *listRef < 0 || int(*listRef) >= len(data.List) {
-		return ListTypeAnya
-	}
-	switch data.List[*listRef].Kind() {
+func listTypeOfKind(kind scriptdata.ListKind) ListType {
+	switch kind {
 	case scriptdata.ListKindVyanjana:
 		return ListTypeVyanjana
 	case scriptdata.ListKindMatra:
@@ -71,9 +68,9 @@ func GetScriptKramaData(script string) ([]KramaDataItem, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := make([]KramaDataItem, len(data.KramaTextArr))
-	for i, item := range data.KramaTextArr {
-		out[i] = KramaDataItem{Text: item.Text, Type: listTypeOf(data, item.ListArrRef)}
+	out := make([]KramaDataItem, len(data.KramaMeta))
+	for i, item := range data.KramaMeta {
+		out[i] = KramaDataItem{Text: item.Text, Type: listTypeOfKind(item.Kind)}
 	}
 	return out, nil
 }
@@ -90,20 +87,22 @@ func GetScriptInputTexts(script string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := make([]string, 0, len(data.TextToKramaMapArr))
-	for _, entry := range data.TextToKramaMapArr {
-		if entry.Text == "" || len(entry.Value.Krama) == 0 {
+	out := make([]string, 0, data.TextToKramaMap.Len())
+	for i := 0; i < data.TextToKramaMap.Len(); i++ {
+		text := data.TextToKramaMap.Text(i)
+		krama := data.TextToKramaMap.Krama(i)
+		if text == "" || len(krama) == 0 {
 			continue
 		}
 		valid := true
-		for _, k := range entry.Value.Krama {
+		for _, k := range krama {
 			if k < 0 {
 				valid = false
 				break
 			}
 		}
 		if valid {
-			out = append(out, entry.Text)
+			out = append(out, text)
 		}
 	}
 	return out, nil
@@ -123,13 +122,13 @@ func GetScriptTypingDataMap(script string) (ScriptTypingDataMap, error) {
 		return ScriptTypingDataMap{}, err
 	}
 
-	commonKramaMap := make([]TypingDataMapItem, len(data.KramaTextArr))
-	for i, item := range data.KramaTextArr {
-		commonKramaMap[i] = TypingDataMapItem{Text: item.Text, Type: listTypeOf(data, item.ListArrRef)}
+	commonKramaMap := make([]TypingDataMapItem, len(data.KramaMeta))
+	for i, item := range data.KramaMeta {
+		commonKramaMap[i] = TypingDataMapItem{Text: item.Text, Type: listTypeOfKind(item.Kind)}
 	}
 	scriptSpecificKramaMap := make([]TypingDataMapItem, len(data.CustomScriptCharsArr))
 	for i, item := range data.CustomScriptCharsArr {
-		scriptSpecificKramaMap[i] = TypingDataMapItem{Text: item.Text, Type: listTypeOf(data, item.FirstRef)}
+		scriptSpecificKramaMap[i] = TypingDataMapItem{Text: item.Text, Type: listTypeOfKind(item.Kind)}
 	}
 
 	// A key without a krama in the typing map is read from the Normal krama (Step 2 of the
@@ -140,7 +139,7 @@ func GetScriptTypingDataMap(script string) (ScriptTypingDataMap, error) {
 	}
 	var normalKramaIndex []textIndex
 	normalIndexOf := map[string]int{}
-	for i, item := range normalData.KramaTextArr {
+	for i, item := range normalData.KramaMeta {
 		if item.Text == "" {
 			continue
 		}
@@ -153,42 +152,45 @@ func GetScriptTypingDataMap(script string) (ScriptTypingDataMap, error) {
 	typingMapTexts := map[string]struct{}{}
 	var multiKramaKeys []TypingDataMapItem
 
-	for _, entry := range data.TypingTextToKramaMapArr {
-		key, item := entry.Text, entry.Value
+	typingMap := data.TypingTextToKramaMap
+	for i := 0; i < typingMap.Len(); i++ {
+		key := typingMap.Text(i)
+		entry := typingMap.Compact[i]
+		krama := typingMap.Krama(i)
 		typingMapTexts[key] = struct{}{}
 		if key == "" {
 			continue
 		}
 
-		if item.CustomBackRef == nil && len(item.Krama) == 0 {
+		if entry.CustomBackRef < 0 && len(krama) == 0 {
 			// a prefix of longer keys which is a character too (`sh` -> श, the start of `shh`)
-			if i, ok := normalIndexOf[key]; ok && i < len(commonKramaMap) {
-				commonKramaMap[i].Mappings = append(commonKramaMap[i].Mappings, key)
+			if idx, ok := normalIndexOf[key]; ok && idx < len(commonKramaMap) {
+				commonKramaMap[idx].Mappings = append(commonKramaMap[idx].Mappings, key)
 			}
 			continue
 		}
 
-		if item.CustomBackRef != nil {
-			if i := int(*item.CustomBackRef); i >= 0 && i < len(scriptSpecificKramaMap) {
-				scriptSpecificKramaMap[i].Mappings = append(scriptSpecificKramaMap[i].Mappings, key)
+		if entry.CustomBackRef >= 0 {
+			if idx := int(entry.CustomBackRef); idx < len(scriptSpecificKramaMap) {
+				scriptSpecificKramaMap[idx].Mappings = append(scriptSpecificKramaMap[idx].Mappings, key)
 			}
 			continue
 		}
 
-		if len(item.Krama) == 1 {
-			if i := int(item.Krama[0]); i >= 0 && i < len(commonKramaMap) {
-				commonKramaMap[i].Mappings = append(commonKramaMap[i].Mappings, key)
+		if len(krama) == 1 {
+			if idx := int(krama[0]); idx >= 0 && idx < len(commonKramaMap) {
+				commonKramaMap[idx].Mappings = append(commonKramaMap[idx].Mappings, key)
 			}
 			continue
 		}
 
 		// A key of several krama (`x` -> क्ष). An intermediate typing state (`AU` of `AUM`)
 		// is not a key of its own
-		if len(item.Next) != 0 {
+		if entry.HasNext() {
 			continue
 		}
 		allValid := true
-		for _, k := range item.Krama {
+		for _, k := range krama {
 			if k < 0 {
 				allValid = false
 				break
@@ -198,14 +200,14 @@ func GetScriptTypingDataMap(script string) (ScriptTypingDataMap, error) {
 			continue
 		}
 		var text strings.Builder
-		for _, k := range item.Krama {
-			if int(k) < len(data.KramaTextArr) {
-				text.WriteString(data.KramaTextArr[k].Text)
+		for _, k := range krama {
+			if int(k) < len(data.KramaMeta) {
+				text.WriteString(data.KramaMeta[k].Text)
 			}
 		}
 		listType := ListTypeAnya
-		if last := int(item.Krama[len(item.Krama)-1]); last < len(data.KramaTextArr) {
-			listType = listTypeOf(data, data.KramaTextArr[last].ListArrRef)
+		if last := int(krama[len(krama)-1]); last < len(data.KramaMeta) {
+			listType = listTypeOfKind(data.KramaMeta[last].Kind)
 		}
 		multiKramaKeys = append(multiKramaKeys, TypingDataMapItem{Text: text.String(), Type: listType, Mappings: []string{key}})
 	}
