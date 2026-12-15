@@ -4,7 +4,7 @@
 
 <!-- TODO before release: document `getScriptInputTexts(script)` in the README and on the docs site (Realtime Typing page) -->
 <!-- TODO before release: remove the "next release" notes (README, docs site getting-started/javascript.mdx) -->
-<!-- TODO before release: this is 2.0.0 (breaking): bump `version` in package.json to 2.0.0 and remove the "2.0" notes of the docs site (getting-started/javascript.mdx, browser_typing_tool.mdx, wasm.mdx, reference/realtime_typing.mdx) -->
+<!-- TODO before release: this is 2.0.0 (breaking): remove the "2.0" notes of the docs site (getting-started/javascript.mdx, browser_typing_tool.mdx, wasm.mdx, reference/realtime_typing.mdx) -->
 
 ### 2.0.0: embedded script data, synchronous pure JS API (breaking)
 
