@@ -32,14 +32,21 @@ Lipi Lekhika offers a typesafe, tree-shakable package for JavaScript/TypeScript.
 
 ## Usage
 
-For transliteration use the `transliterate` function. Pass `text` as `string | string[]`; the result is a `Promise<string>` or `Promise<string[]>` with the same shape.
+For transliteration use the `transliterate` function. Pass `text` as `string | string[]`; the result is a `string` or `string[]` with the same shape, returned synchronously.
 
 ```ts
 import { transliterate } from 'lipilekhika';
 
-const result = await transliterate('na jAyatE mriyatE vA', 'Normal', 'Devanagari');
+const result = transliterate('na jAyatE mriyatE vA', 'Normal', 'Devanagari');
 console.log(result); // न जायते म्रियते वा
 ```
+
+The data of all scripts is part of the package (ESM, CommonJS and UMD alike): nothing is fetched or loaded, the data of a script is read on its first use.
+
+{/* TODO before release: remove "(the next release)" */}
+<Aside type="note" title="Upgrading from 1.x">
+  From **2.0** (the next release), `transliterate`, `getAllOptions`, `getSchwaStatusForScript` and the typing data functions are synchronous: in 1.x they return a promise. `await` on them still works in 2.0, `.then(...)` does not. `preloadScriptData` / `preloadAllScriptData` are removed, there is nothing to load. See the [changelog](https://github.com/shubhattin/lipilekhika/blob/main/packages/js/CHANGELOG.md) for the migration notes.
+</Aside>
 
 - For commonjs you can use the `require('lipilekhika')` syntax.
 - The Script/Language names are type safe so you will get editor support for autocompletion for names(including aliases).
@@ -73,9 +80,8 @@ The package also exports the following constants and utilities:
 - **`SCRIPT_LIST`** — Array of all supported script names
 - **`LANG_LIST`** — Array of all supported language names mapped to scripts
 - **`ALL_LANG_SCRIPT_LIST`** — Combined list of all supported scripts and languages
-- **`preloadScriptData(name)`** — Function to preload script data (useful for browsers to avoid fetch latency)
-- **`preloadAllScriptData()`** — Function to preload all supported script data and shared typing maps in parallel upfront {/* TODO before release: remove this note */} _(available from the next release, after 1.1.0)_
-- **`getAllOptions(from, to)`** — Returns available custom transliteration options for a specific script pair
+- **`getAllOptions(from, to)`** — Returns the available custom transliteration options for a specific script pair (`string[]`)
+- **`getSchwaStatusForScript(script)`** — Whether a Brahmic script writes the inherent vowel (schwa) after a consonant (`boolean`), `null` for the other scripts
 
 **TypeScript Types:**
 
@@ -98,7 +104,7 @@ You can also use the package directly in the browser using the ESM and UMD Packa
 ```html
 <script type="module">
   import { transliterate } from 'https://cdn.jsdelivr.net/npm/lipilekhika/dist/esm/index.mjs';
-  transliterate('na jAyatE mriyatE vA', 'Normal', 'Devanagari').then((text) => console.log(text));
+  console.log(transliterate('na jAyatE mriyatE vA', 'Normal', 'Devanagari'));
 </script>
 ```
 
@@ -107,11 +113,11 @@ You can also use the package directly in the browser using the ESM and UMD Packa
 ```html
 <script src="https://cdn.jsdelivr.net/npm/lipilekhika"></script>
 <script>
-  lipilekhika
-    .transliterate('na jAyatE mriyatE vA', 'Normal', 'Devanagari')
-    .then((text) => console.log(text));
+  console.log(lipilekhika.transliterate('na jAyatE mriyatE vA', 'Normal', 'Devanagari'));
 </script>
 ```
+
+The UMD build is a single standalone file with the data of all scripts: it makes no other request, so it works offline and needs no `connect-src` in a Content Security Policy.
 
 <Aside type="caution">
   The links above point to the latest version of the package. You should use it with a specific
@@ -157,7 +163,8 @@ await preloadNode();
 const result = await transliterate_node('na jAyatE mriyatE vA', 'Normal', 'Devanagari');
 console.log(result); // न जायते म्रियते वा
 
-// Typing context (same API as the TS version)
+// Typing context (same API as the TS version). It loads the native binding
+// asynchronously, so await `ready` before the first key
 const ctx = createTypingContext('Telugu');
 await ctx.ready;
 const diff = ctx.takeKeyInput('k');

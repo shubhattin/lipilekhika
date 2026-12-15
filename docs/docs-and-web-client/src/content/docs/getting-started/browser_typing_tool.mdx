@@ -44,14 +44,14 @@ Only supported for `textarea` and `input` elements.
 </Steps>
 
 <Aside>
-   The script data of a context is loaded in the background. Keys typed before it is loaded are
-   first shown as typed (`ka`), and transliterated as soon as it is there (`क`), as they were
-   edited meanwhile (eg. a Backspace). Pasted text is left as it is.
-   To avoid this, create the context early and `await ctx.ready` (or `preloadScriptData`) before
-   the user can type, eg. when the page or the script selector loads.
+   A typing context is ready as soon as it is created: the script data is part of the package, so
+   every key is transliterated from the first one, with nothing to load or await.
+   `handleTypingBeforeInputEvent` handles each key synchronously, within its event.
 
-   With a React controlled input (`value`), also handle `onChange` as in the example below:
-   the keys typed before the script data is loaded are inserted by the browser.
+   {/* TODO before release: remove "(the next release)" */}
+   This is from **2.0** (the next release). In 1.x the script data of a context is loaded in the
+   background: create the context early and `await ctx.ready` before the user can type. In 2.0
+   `ctx.ready` is deprecated (an already resolved promise).
 </Aside>
 
 <LinkCard
@@ -99,16 +99,7 @@ const ctx = useMemo(() => createTypingContext(script), [script]);
 ```
 
 <Aside>
-   In some cases, if you create the `ctx` context using `useMemo`, it may be lazily evaluated.
-   This can delay the prefetching of script data needed for typing.
-   To avoid this, you can eagerly await `ctx.ready` to ensure the script data is loaded in advance.
-   ```tsx
-   useEffect(() => {
-     ctx.ready;
-   }, [ctx]);
-   ```
-
-   Also you are using [React Compiler](https://react.dev/learn/react-compiler) you drop the `useMemo`.
+   If you are using [React Compiler](https://react.dev/learn/react-compiler) you can drop the `useMemo`.
 </Aside>
 
 ### Vue
@@ -129,13 +120,6 @@ const ctx = computed(() => createTypingContext(script.value));
 ></input>
 ```
 
-In Vue you can eagerly await using 
-```ts
-watchEffect(() => {
-  ctx.value.ready;
-});
-```
-
 ### Svelte
 
 - [Code Example](https://github.com/shubhattin/lipilekhika/blob/main/docs/docs-and-web-client/src/components/typing_examples/SvelteComp.svelte)
@@ -152,13 +136,6 @@ const ctx = $derived(createTypingContext(script));
   onblur={() => ctx.clearContext()}
   onkeydown={(e) => clearTypingContextOnKeyDown(e, ctx)}
 ></textarea>
-```
-
-In Svelte you can eagerly await using 
-```ts
-$effect(() => {
-  ctx.ready;
-});
 ```
 
 ### Solid
@@ -178,13 +155,6 @@ const ctx = createMemo(() => createTypingContext(script()));
   onBlur={() => ctx().clearContext()}
   onKeyDown={(e) => clearTypingContextOnKeyDown(e, ctx())}
 ></textarea>
-```
-
-In Solid you can eagerly await using 
-```ts
-createEffect(() => {
-  ctx().ready;
-});
 ```
 
 ### Browser UMD and ESM Usage

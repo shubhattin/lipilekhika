@@ -6,7 +6,6 @@ const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[
 
 const typeKeys = async (keys: string[], script: Parameters<typeof createTypingContext>[0]) => {
   const ctx = createTypingContext(script);
-  await ctx.ready;
   let result = '';
   const diffs: TypingDiff[] = [];
   for (const key of keys) {
@@ -62,7 +61,6 @@ describe('Typing context auto clear and empty key', () => {
     let now_ms = 1_000_000;
     vi.spyOn(performance, 'now').mockImplementation(() => now_ms);
     const ctx = createTypingContext('Devanagari', options);
-    await ctx.ready;
     let result = '';
     const diffs: TypingDiff[] = [];
     for (const step of steps) {
@@ -126,7 +124,6 @@ describe('Typing a long text without a context break', () => {
 
   it('takes linear time', async () => {
     const ctx = createTypingContext('Devanagari');
-    await ctx.ready;
     typeRun(ctx, 500); // warm up
     // compared with a 5x shorter run, so that it does not depend on the machine speed
     // (or coverage): linear ~5x, it was ~25x
@@ -141,7 +138,6 @@ describe('Typing a long text without a context break', () => {
   // halant (क्क), so the context was never committed
   it('takes linear time for a run of consonants with includeInherentVowel', async () => {
     const ctx = createTypingContext('Devanagari', { includeInherentVowel: true });
-    await ctx.ready;
     const typeKeys = (keys: number) => {
       ctx.clearContext();
       let result = '';
@@ -162,10 +158,10 @@ describe('Typing a long text without a context break', () => {
 });
 
 describe('getScriptInputTexts', () => {
-  it('includes the other spellings of a script', async () => {
-    const itrans = await getScriptInputTexts('ITRANS');
+  it('includes the other spellings of a script', () => {
+    const itrans = getScriptInputTexts('ITRANS');
     for (const text of ['RRi', 'R^i', 'Ch', 'chh', 'x', 'GY']) expect(itrans).toContain(text);
     expect(itrans).not.toContain('');
-    expect(await getScriptInputTexts('Normal')).toContain('chh');
+    expect(getScriptInputTexts('Normal')).toContain('chh');
   });
 });

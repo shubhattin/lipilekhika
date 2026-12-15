@@ -25,13 +25,12 @@ export const typing_test_data_schema = z.object({
 });
 
 type Options = Parameters<typeof createTypingContext>[1];
-export async function emulateTyping(
+export function emulateTyping(
   text: string,
   typing_lang: script_and_lang_list_type,
   options?: Options
 ) {
   const ctx = createTypingContext(typing_lang, options);
-  await ctx.ready;
   let result = '';
   for (const char of text) {
     const { diff_add_text, to_delete_chars_count } = ctx.takeKeyInput(char);

@@ -140,8 +140,10 @@ export async function isNativeAvailable(): Promise<boolean> {
  * Creates a stateful isolated context for character-by-character input typing,
  * backed by the native Node N-API binding.
  *
- * This mirrors the public API of `createTypingContext` from `typing.ts`, including
- * the `ready` promise and synchronous `takeKeyInput` calls after initialization.
+ * This mirrors the public API of `createTypingContext` from `lipilekhika/typing`, with one
+ * difference: the native binding is loaded asynchronously the first time, so await `ready`
+ * before the first `takeKeyInput` (the pure JS context is ready as soon as it is created, its
+ * `ready` is deprecated). `takeKeyInput` is synchronous.
  *
  * @param typing_lang - The script/language to type in
  * @param options - The options for the typing context
@@ -292,8 +294,9 @@ export async function transliterate_node<T extends TransliterateInput>(
 
   const nativeMod = loadedNativeMod ?? (await loadNativeOrFallback());
   if (!nativeMod) {
-    // loaded only when used: the pure JS engine and its script data are not part of what
-    // `lipilekhika/node` loads (or a bundler / file tracer pulls in) otherwise
+    // loaded only when used: the pure JS engine and its embedded script data are not part of
+    // what `lipilekhika/node` loads (or a bundler / file tracer pulls in) otherwise. The pure JS
+    // `transliterate` itself is synchronous.
     jsTransliterate ??= (await import('./index_main')).transliterate;
     return jsTransliterate(text, normalized_from, normalized_to, trans_options);
   }

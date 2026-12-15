@@ -43,8 +43,8 @@ describe('Canonically equivalent (NFD / NFC) forms are read the same', () => {
           const variant = text.normalize(form);
           if (variant === text) continue;
           for (const before of ['', consonant]) {
-            const expected = await transliterate(before + text, script, target);
-            const actual = await transliterate(before + variant, script, target);
+            const expected = transliterate(before + text, script, target);
+            const actual = transliterate(before + variant, script, target);
             if (actual !== expected)
               mismatches.push(
                 `${form} of ${JSON.stringify(before + text)}: ${actual} (expected ${expected})`
