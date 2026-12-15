@@ -18,17 +18,17 @@ Shipped package builds are shown (LLVM PGO for N-API and Python release binaries
 | Implementation | Time | Throughput | Notes |
 |---|---:|---:|---|
 | **Rust (10 threads)** | **2.8 ms** | ~858 MB/s | Criterion mean |
-| **Go (10 goroutines)** | **6.3 ms** | ~382 MB/s | `testing.B` avg, 7.96 MB / 22.1k allocs |
+| **Go (10 goroutines)** | **6.2 ms** | ~389 MB/s | `testing.B` avg, 7.96 MB / 22.1k allocs |
 | **Rust (1 thread)** | **11.2 ms** | ~215 MB/s | Criterion mean (`10.9 ms` with PGO) |
 | **N-API, Node.js** *(Rust, PGO)* | **17.6 ms** | ~137 MB/s | mitata avg, 6.52 MB p75 |
 | **Python** *(Rust/PyO3, PGO)* | **18.4 ms** | ~131 MB/s | pytest-benchmark mean |
 | **Kotlin** *(Rust/JNI, JVM)* | **18.6 ms** | ~130 MB/s | JUnit avg (10 passes, min `17.7 ms`) |
 | **N-API, Bun** *(Rust, PGO)* | **21.0 ms** | ~115 MB/s | mitata avg, 3.62 MB p75 |
-| **Go (1 thread)** | **23.4 ms** | ~103 MB/s | 8.0 MB allocated per pass |
-| **WASM, Node.js** *(Rust, `-O3`)* | **26.1 ms** | ~93 MB/s | mitata avg, 5.04 MB p75 |
-| **WASM, Bun** *(Rust, `-O3`)* | **27.3 ms** | ~88 MB/s | mitata avg, 5.19 MB p75 |
-| **JavaScript, Bun** | **39.3 ms** | ~61 MB/s | mitata avg, 4.70 MB p75 |
-| **JavaScript, Node.js** | **40.4 ms** | ~60 MB/s | mitata avg, 1.73 MB p75 |
+| **Go (1 thread)** | **24.1 ms** | ~100 MB/s | 7.96 MB / 22.1k allocs per pass |
+| **WASM, Node.js** *(Rust, `-O3`)* | **26.3 ms** | ~92 MB/s | mitata avg, 5.01 MB p75 |
+| **WASM, Bun** *(Rust, `-O3`)* | **28.2 ms** | ~85 MB/s | mitata avg, 4.85 MB p75 |
+| **JavaScript, Bun** | **39.8 ms** | ~61 MB/s | mitata avg, 3.68 MB p75 |
+| **JavaScript, Node.js** | **40.9 ms** | ~59 MB/s | mitata avg, 1.57 MB p75 |
 
 ### Key-by-Key Typing (4,010 `Normal` cases, ~750k keystrokes)
 
@@ -36,12 +36,12 @@ Shipped package builds are shown (LLVM PGO for N-API and Python release binaries
 |---|---:|---|
 | **Rust** | **25.6 ms** | Criterion mean (~34 ns/keystroke; `22.6 ms` with PGO) |
 | **Kotlin** *(Rust/JNI, JVM)* | **118.8 ms** | JUnit avg (10 passes, min `111.2 ms`) |
-| **Go** | **133.2 ms** | `testing.B` avg |
+| **Go** | **132.5 ms** | `testing.B` avg |
 | **Python** *(Rust/PyO3, PGO)* | **136.3 ms** | pytest-benchmark mean |
-| **N-API, Node.js** *(Rust, PGO)* | **142.7 ms** | mitata avg, **2.38×** faster than pure JS Node |
-| **N-API, Bun** *(Rust, PGO)* | **172.0 ms** | mitata avg, **1.93×** faster than pure JS Bun |
-| **JavaScript, Bun** | **332.1 ms** | mitata avg |
-| **JavaScript, Node.js** | **338.9 ms** | mitata avg, 15.6 MB of GC allocations per pass |
+| **N-API, Node.js** *(Rust, PGO)* | **142.7 ms** | mitata avg, **2.41×** faster than pure JS Node |
+| **N-API, Bun** *(Rust, PGO)* | **172.0 ms** | mitata avg, **1.94×** faster than pure JS Bun |
+| **JavaScript, Bun** | **334.5 ms** | mitata avg |
+| **JavaScript, Node.js** | **343.9 ms** | mitata avg, 16.0 MB of GC allocations per pass |
 
 *Dart (FFI) wraps the same Rust core (not measured in these tables).*
 
@@ -58,11 +58,11 @@ Shipped package builds are shown (LLVM PGO for N-API and Python release binaries
 | Python (pytest-benchmark, PGO) | 18.40 ms | 17.54 ms | 18.12–18.62 ms *(med)* | — | IQR 0.85–0.94 ms (~50 rounds) |
 | Kotlin, JVM/JNI (JUnit, 10 passes) | 18.57 ms | 17.69 ms | — | — | Stack-buffered UTF-16 JNI |
 | N-API, Bun (mitata, PGO) | 21.04 ms | 20.32 ms | 21.41 ms | 22.02 ms | 3.62 MB p75 |
-| Go (`testing.B`, 5 runs) | 23.43 ms | 23.16 ms | 23.58 ms | 23.78 ms *(max)* | 7.96 MB, 22,107 allocs |
-| WASM, Node.js (mitata, `-O3`) | 26.05 ms | 25.51 ms | 26.18 ms | 26.67 ms | 5.04 MB p75 |
-| WASM, Bun (mitata, `-O3`) | 27.33 ms | 26.32 ms | 27.52 ms | 28.69 ms | 5.19 MB p75 |
-| JS, Bun (mitata) | 39.29 ms | 35.73 ms | 40.37 ms | 42.16 ms | 4.70 MB p75 |
-| JS, Node.js (mitata) | 40.36 ms | 40.02 ms | 40.40 ms | 40.74 ms | 1.73 MB p75 |
+| Go (`testing.B`, 3 runs) | 24.14 ms | 23.85 ms | 24.20 ms *(med)* | 24.38 ms *(max)* | 7.96 MB, 22,107 allocs |
+| WASM, Node.js (mitata, `-O3`) | 26.25 ms | 25.36 ms | 26.65 ms | 27.80 ms | 5.01 MB p75 |
+| WASM, Bun (mitata, `-O3`) | 28.17 ms | 27.35 ms | 28.47 ms | 29.04 ms | 4.85 MB p75 |
+| JS, Bun (mitata) | 39.76 ms | 37.31 ms | 40.35 ms | 42.20 ms | 3.68 MB p75 |
+| JS, Node.js (mitata) | 40.93 ms | 39.64 ms | 41.75 ms | 42.09 ms | 1.57 MB p75 |
 
 ### Typing (`typing_emulation_normal_to_others` & `typing_cases`)
 
@@ -70,12 +70,12 @@ Shipped package builds are shown (LLVM PGO for N-API and Python release binaries
 |---|---|---|---|
 | Rust (Criterion) | 25.64 ms *(25.58–25.72 ms CI)* | 53.6 µs *(53.59–53.65 µs CI)* | Checkpointed resume, reused scratch buffer |
 | Kotlin, JVM/JNI (JUnit) | 118.8 ms *(min 111.2 ms)* | — | Packed `jlong` counts + `jchar` input |
-| Go (`testing.B`) | 133.2 ms *(133.5 / 133.9 ms)* | 219 µs *(219 / 220 µs)* | 24.2 MB, 1.54M allocs |
+| Go (`testing.B`) | 132.5 ms *(132.0–133.3 ms)* | 219 µs *(217–223 µs)* | 24.2 MB, 1.54M allocs |
 | Python (pytest-benchmark, PGO) | 136.3 ms *(med 135.0–137.2 ms, min 134.7 ms)* | 266 µs *(med 265 µs)* | IQR 0.40–2.76 ms |
 | N-API, Node.js (mitata, PGO) | 142.7 ms *(142.1 / 143.5 ms)* | 437 µs *(397 µs / 2.60 ms)* | 5.15 MB p75 |
 | N-API, Bun (mitata, PGO) | 172.0 ms *(174.0 / 175.0 ms)* | 473 µs *(477 / 796 µs)* | 12.39 MB p75 |
-| JS, Bun (mitata) | 332.1 ms *(344.4 / 348.7 ms)* | 686 µs *(701 / 982 µs)* | 13.67 MB p75 |
-| JS, Node.js (mitata) | 338.9 ms *(338.7 / 345.5 ms)* | 904 µs *(777 µs / 3.00 ms)* | 15.63 MB p75 |
+| JS, Bun (mitata) | 334.5 ms *(352.3 / 352.7 ms)* | 706 µs *(713 µs / 1.40 ms)* | 10.03 MB p75 |
+| JS, Node.js (mitata) | 343.9 ms *(348.7 / 361.2 ms)* | 916 µs *(791 µs / 3.29 ms)* | 16.00 MB p75 |
 
 ---
 
@@ -110,18 +110,19 @@ The Rust core reads its script data **in place**. `lipi_data.bin` holds every lo
 | Heap allocations on the first call (`namaste`, Normal → Devanagari) | 5 (17 KB) |
 | Live heap after loading every script | 19 KB |
 | First call, native (cold process, includes validating the whole file) | ~0.1 ms |
-| WASM in Node.js: instantiate (`initSync`) / first call | ~1 ms / ~5 ms |
-| WASM linear memory after every script pair | 1.3 MB |
+| WASM in Node.js: instantiate (`initSync`) / first call | ~0.6 ms / ~4 ms |
+| WASM linear memory after every script pair | 1.2 MB |
 
 The validation checks the header, section bounds, UTF-8, enum bytes, every index and every hash table. The engine's unchecked reads rely on it.
 
 ### Go and JS
 
-Go and JS build their derived tables **once per script on first load** and cache them for the lifetime of the process:
-
-- **Total added RAM (all 24 scripts loaded):** ~216 KB in Go, ~158 KB in JS (or ~12–15 KB for a typical 2-script pair in JS, since scripts load lazily on demand).
-- **One-time init cost (all 24 scripts):** ~8 ms in Go, ~20 ms in JS (~0.8 ms/script).
-- **Why not pre-serialize in JS too?** Shipping the tables would grow the npm bundle by several times. The tables are cheap to compute from L1-resident data in microseconds, and JS keeps its own SoA TypedArray in-memory layout. Rust and Go both embed the prebuilt `lipi_data.bin` directly.
+- **Go** embeds the same `lipi_data.bin` v4 (`84 KB` / `81.8 KiB`) directly as a `string` (`//go:embed`, zero GC pointers) and validates/decodes it once via `sync.Once` without `encoding/gob` or `reflect`:
+  - **First call (cold process, all 24 scripts loaded):** `0.13–0.19 ms` (**~16× faster** than `2.4–3.6 ms` with `.gob`), `177 KB` heap delta (**−93%** vs `2.60 MB`), `103` allocations (**−99.5%** vs `19,909`).
+- **JS** loads compact tuple-encoded JSON lazily per script (`62 KB` raw total across all 24 scripts + 7 deduplicated shared typing maps) and builds its SoA TypedArray tables once per script:
+  - **Total added RAM (all 24 scripts loaded):** ~158 KB in JS (~12–15 KB for a typical 2-script pair, since scripts load lazily on demand).
+  - **One-time init cost (all 24 scripts):** ~20 ms in JS (~0.8 ms/script).
+  - **Why not pre-serialize in JS too?** Shipping the tables would grow the npm bundle by several times. The tables are cheap to compute from L1-resident data in microseconds, and JS keeps its own SoA TypedArray in-memory layout. Rust and Go both embed the prebuilt `lipi_data.bin` directly.
 
 ### Package Size
 
@@ -129,18 +130,21 @@ Gzip is `gzip -9`, brotli `brotli -q 11`, the WASM built by `packages/js/wasm/ge
 
 | Artifact | Raw | Gzip | Brotli |
 |---|---:|---:|---:|
-| `lipi_data.bin` (embedded in every Rust build) | 231 KB | 36 KB | 25 KB |
-| **WASM** (`lipilekhika.wasm`) | 370 KB | **96 KB** | **75 KB** |
-| ↳ code section | 126 KB | 50 KB | |
-| ↳ data section (mostly `lipi_data.bin`) | 240 KB | 46 KB | |
-| WASM as base64 in the npm package (`bind-*.js`) | 493 KB | 128 KB | 102 KB |
-| npm package (tarball / unpacked) | 3.5 MB unpacked | 928 KB tarball | |
-| N-API `.node` (linux-x64, stripped, PGO) | 1,014 KB | 411 KB | |
+| `lipi_data.bin` (embedded in Rust & Go builds) | **84 KB** | **29 KB** | **21 KB** |
+| **WASM** (`lipilekhika.wasm`) | **192 KB** | **76 KB** | **60 KB** |
+| ↳ code section | 100 KB | 41 KB | 34 KB |
+| ↳ data section (mostly `lipi_data.bin`) | 92 KB | 34 KB | 25 KB |
+| WASM as base64 in the npm package (`bind-*.js`) | **257 KB** | **99 KB** | **81 KB** |
+| JS script data (24 scripts + 7 shared typing maps) | **62 KB** | **23 KB** *(12 KB merged)* | **19 KB** *(9 KB merged)* |
+| UMD bundle (`lipilekhika.umd.js`, code only) | 52 KB | 17 KB | 15 KB |
+| npm package (tarball / unpacked) | **2.2 MB** unpacked | **809 KB** tarball | |
+| N-API `.node` (linux-x64, stripped) | **915 KB** | **376 KB** | 307 KB |
 | Python extension `.so` (linux-x64, stripped, PGO) | 1,023 KB | | |
-| Native binary (stripped, minimal program) | 649 KB | | |
+| Native Rust binary (stripped, minimal program) | 649 KB | | |
+| Native Go binary (stripped, minimal program) | **1.81 MB** | | |
 
-- **The data compresses far better than the code.** The 240 KB data section is mostly sparse 128-slot `u16` blocks and fixed-size records and gzips about 5:1. The machine code gzips about 2.5:1. Prebuilt tables cost raw bytes, but little download.
-- **Prefer the `.wasm` file to the base64 copy where you can.** It is 96 KB gzipped instead of 128 KB, cached on its own and compiled while it downloads. `lipilekhika/wasm` picks it automatically in browsers, Workers and Edge (see the WASM docs).
+- **Compacting `lipi_data.bin` v4 cut raw WASM nearly in half (`370 → 192 KB`, −48%) and gzip by 21% (`96 → 76 KB`).** Deduplicating shared typing maps, using SoA map columns, inline single-krama indices, 12-byte compact trie records, and dropping `list_meta` shrunk `lipi_data.bin` from `231 KB` to `84 KB` (−64%) while also cutting the WASM code section from `126 KB` to `100 KB`.
+- **Prefer the `.wasm` file to the base64 copy where you can.** It is 76 KB gzipped instead of 99 KB, cached on its own and compiled while it downloads. `lipilekhika/wasm` picks it automatically in browsers, Workers and Edge (see the WASM docs).
 
 ---
 
@@ -171,7 +175,7 @@ Typing used to transliterate the whole pending word again on every key, so a wor
 | Brahmic-first char lookup + `0xE0` 3-byte UTF-8 decode | ✅ | ❌ | ❌ | Rust looks in the script's primary block before the ASCII table, and decodes the 3-byte Indic range (all `0xE0 …`) in one branch |
 | `Other → Other` streaming fast path | ✅ | ❌ | ❌ | Rust-only for now (IAST/ITRANS/HK/SLP1/Normal pairs and `TypingToOther`) |
 | Checkpointed incremental typing + 8-byte diff | ✅ | ❌ | ❌ | Rust-only for now; see [Incremental Typing](#incremental-typing-rust) |
-| Inline 2-slot `CompactTrie` | ✅ (24 B AoS) | ✅ (24 B AoS) | ✅ (SoA TypedArrays) | JS uses Structure-of-Arrays TypedArrays for zero GC pointer scanning |
+| Inline 2-slot `CompactTrie` | ✅ (12 B AoS) | ✅ (16 B AoS) | ✅ (SoA TypedArrays) | JS uses Structure-of-Arrays TypedArrays for zero GC pointer scanning |
 | Flat `KramaMeta` + 3-byte shift-register context | ✅ | ✅ | ✅ | Portable across all 3 |
 | Zero-cursor streaming fast paths + direct typing path | ✅ | ✅ | ✅ | Portable (UTF-8 in Rust/Go, UTF-16 `charCodeAt` + surrogate check in JS) |
 | Prebuilt tables in `lipi_data.bin` (no JSON/gob decoding) | ✅ | ✅ | ❌ | Rust casts the file's sections in place after validating them once; Go decodes the same embedded `lipi_data.bin` directly with zero-copy strings; JS loads compact JSON lazily and builds its SoA tables per script |
@@ -227,5 +231,6 @@ Shipped native **N-API** (`release_js.yml`, all 9 targets) and **Python** (`rele
 | Zero-copy script data ([#248](https://github.com/shubhattin/lipilekhika/pull/248)) | 11.7 ms | 47.2 ms | 36.4 ms | Rust reads `lipi_data.bin` in place: first call ~2.4 → ~0.1 ms, 24,960 → 5 allocs, WASM gzip 108 → 96 KB |
 | Binding FFI fast paths + LLVM PGO ([#249](https://github.com/shubhattin/lipilekhika/pull/249)) | 11.9 ms *(11.3 PGO)* | 40.4 ms | **17.5 ms** | N-API UTF-16/Latin-1 & codepoint typing (2.08× translit, 1.97× typing), WASM scratch buffer + `-O3` (`35 → 26 ms`), Kotlin JNI UTF-16/script-ID (`18.8 ms`), PyO3 & LLVM PGO release builds |
 | Checkpointed typing + `Other → Other` path ([#252](https://github.com/shubhattin/lipilekhika/pull/252)) | **11.2 ms** *(10.9 PGO)* | 40.4 ms | 17.6 ms | Rust typing `57.3 → 25.6 ms` (2.2×, `O(1)` work per key), Brahmic-first char lookup, `0xE0` UTF-8 fast path, `Other → Other` streaming loop; ideas brought over from the Zig port |
+| Compact `lipi_data.bin` v4 + WASM/Go size pass ([#255](https://github.com/shubhattin/lipilekhika/pull/255)) | **11.2 ms** | 40.9 ms | 17.6 ms | `lipi_data.bin` `231 → 84 KB` (−64%), WASM `370 → 192 KB` raw / `96 → 76 KB` gz, Go migrated from `.gob` to `lipi_data.bin` (cold start ~16× faster, −93% heap, −22% binary size), compact JS schema (`62 KB` total, tarball `928 → 809 KB`), `preloadAllScriptData()` |
 
 *(Earlier corpus had 8,879 cases vs 9,778 today after adding IAST/ITRANS/HK/SLP1.)*
