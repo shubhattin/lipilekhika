@@ -59,14 +59,17 @@ const EXPECTED = 'नमस्कार';
 /** The check of each entry (the module is `m`), the same code for `import` and `require` */
 const ENTRIES = {
   lipilekhika: `
-    check('transliterate', await m.transliterate(TEXT, 'Normal', 'Devanagari'));
-    check('transliterate (array)', (await m.transliterate([TEXT], 'Normal', 'Devanagari'))[0]);
+    // the pure JS API is synchronous (the script data is embedded)
+    check('transliterate', m.transliterate(TEXT, 'Normal', 'Devanagari'));
+    check('transliterate (array)', m.transliterate([TEXT], 'Normal', 'Devanagari')[0]);
+    checkEq('getSchwaStatusForScript', m.getSchwaStatusForScript('Devanagari'), false);
+    checkEq('getAllOptions', Array.isArray(m.getAllOptions('Normal', 'Devanagari')), true);
     check('transliterate_wasm', await m.transliterate_wasm(TEXT, 'Normal', 'Devanagari'));
     checkEq('transliterate_wasm (brahmi)', await m.transliterate_wasm('गङ्गा', 'Devanagari', 'Brahmi'), '𑀕𑀗𑁆𑀕𑀸');
     checkEq('transliterate_wasm (surrogate)', await m.transliterate_wasm('ka\\ud800kha', 'Normal', 'Devanagari'), 'क\\ufffdख');
     checkEq('transliterate_wasm (options)', await m.transliterate_wasm('गङ्गा', 'Devanagari', 'Gujarati', { 'brahmic_to_brahmic:replace_pancham_varga_varna_with_anusvAra': true }), 'ગંગા');
-    await m.preloadAllScriptData();
-    if (!m.SCRIPT_LIST.includes('Devanagari')) throw new Error('SCRIPT_LIST');`,
+    if (!m.SCRIPT_LIST.includes('Devanagari')) throw new Error('SCRIPT_LIST');
+    for (const script of m.SCRIPT_LIST) m.transliterate(TEXT, 'Normal', script);`,
   'lipilekhika/node': `
     checkEq('isNativeAvailable', await m.isNativeAvailable(), true);
     checkEq('setNativeFallback', typeof m.setNativeFallback, 'function');
@@ -78,7 +81,9 @@ const ENTRIES = {
     checkEq('transliterate_node (options)', await m.transliterate_node('गङ्गा', 'Devanagari', 'Gujarati', { 'brahmic_to_brahmic:replace_pancham_varga_varna_with_anusvAra': true }), 'ગંગા');
     check('typing (N-API)', await type(m.createTypingContext));`,
   'lipilekhika/typing': `
-    check('typing', await type(m.createTypingContext));`,
+    check('typing', await type(m.createTypingContext));
+    check('typing (sync, no ready)', typeSync(m.createTypingContext('Devanagari')));
+    checkEq('getScriptKramaData', Array.isArray(m.getScriptKramaData('Devanagari')), true);`,
   'lipilekhika/wasm': `
     check('transliterate_wasm', await m.transliterate_wasm(TEXT, 'Normal', 'Devanagari'));
     checkEq('transliterate_wasm (array)', (await m.transliterate_wasm([TEXT, 'गङ्गा'], 'Devanagari', 'Gujarati')).join('|'), TEXT + '|ગઙ્ગા');`,
@@ -108,15 +113,18 @@ const checkEq = (label, actual, expected) => {
   }
 };
 const check = (label, actual) => checkEq(label, actual, EXPECTED);
-const type = async (createTypingContext) => {
-  const ctx = createTypingContext('Devanagari');
-  await ctx.ready;
+const typeSync = (ctx) => {
   let text = '';
   for (const key of TEXT) {
     const diff = ctx.takeKeyInput(key);
     text = text.slice(0, text.length - diff.to_delete_chars_count) + diff.diff_add_text;
   }
   return text;
+};
+const type = async (createTypingContext) => {
+  const ctx = createTypingContext('Devanagari');
+  await ctx.ready;
+  return typeSync(ctx);
 };
 async function main() {${ENTRIES[entry]}
 }
@@ -141,17 +149,26 @@ import {
   preloadNode,
   type NativeFallback
 } from 'lipilekhika/node';
-import { createTypingContext, type TypingDiff } from 'lipilekhika/typing';
+import {
+  createTypingContext,
+  getScriptKramaData,
+  getScriptTypingDataMap,
+  type TypingDiff
+} from 'lipilekhika/typing';
 import { transliterate_wasm as transliterate_wasm_entry } from 'lipilekhika/wasm';
 import { initWasm, type WasmSource } from 'lipilekhika/wasm/slim';
 
 export async function use(source: WasmSource) {
   const script: ScriptListType = 'Devanagari';
-  const a: string = await transliterate('ka', 'Normal', script);
+  // the pure JS API is synchronous
+  const a: string = transliterate('ka', 'Normal', script);
+  const many: string[] = transliterate(['ka'], 'Normal', script);
   const b: string[] = await transliterate_wasm(['ka'], 'Normal', script);
   const c: string = await transliterate_node('ka', 'Normal', script);
   const d: string = await transliterate_wasm_entry('ka', 'Normal', script);
-  const options: string[] = await getAllOptions('Normal', script);
+  const options: string[] = getAllOptions('Normal', script);
+  const krama: [string, string][] = getScriptKramaData(script);
+  const typingMap = getScriptTypingDataMap(script).common_krama_map;
   const fallback: NativeFallback = 'js';
   setNativeFallback(fallback);
   await preloadNode();
@@ -159,7 +176,7 @@ export async function use(source: WasmSource) {
   await initWasm(source);
   const diff: TypingDiff = createTypingContext(script).takeKeyInput('k');
   const nativeDiff: TypingDiff = createNodeTypingContext(script).takeKeyInput('k');
-  return [a, b, c, d, options, native, diff, nativeDiff];
+  return [a, many, b, c, d, options, krama, typingMap, native, diff, nativeDiff];
 }
 `;
 /** Consumers of `lipilekhika/node` traced with `@vercel/nft`, as a server bundle has them */

@@ -25,7 +25,7 @@ describe('Emulate Typing', () => {
           const testFn = test.todo ? it.skip : it;
           testFn(`${test.index} - ${test.to}`, async () => {
             const input = test.input;
-            const result = await emulateTyping(input, test.to as script_and_lang_list_type);
+            const result = emulateTyping(input, test.to as script_and_lang_list_type);
             const errorMessage =
               `Emulate Typing failed:\n` +
               `  From: ${test.from}\n` +
@@ -62,7 +62,7 @@ describe('Typing Mode', () => {
       for (const test of testData) {
         const testFn = test.todo ? it.skip : it;
         testFn(`${test.index} - ${test.script}`, async () => {
-          const result = await emulateTyping(
+          const result = emulateTyping(
             test.text,
             test.script as script_and_lang_list_type,
             test.options ?? undefined
@@ -71,12 +71,12 @@ describe('Typing Mode', () => {
         });
         if (test.preserve_check) {
           testFn(`${test.index} - ${test.script} - preserve check`, async () => {
-            const result1 = await emulateTyping(
+            const result1 = emulateTyping(
               test.text,
               test.script as script_and_lang_list_type,
               test.options ?? undefined
             );
-            const result = await transliterate(
+            const result = transliterate(
               result1,
               test.script as script_and_lang_list_type,
               'Normal',

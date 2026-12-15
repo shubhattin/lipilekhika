@@ -4,10 +4,48 @@
 
 <!-- TODO before release: document `getScriptInputTexts(script)` in the README and on the docs site (Realtime Typing page) -->
 <!-- TODO before release: remove the "next release" notes (README, docs site getting-started/javascript.mdx) -->
+<!-- TODO before release: this is 2.0.0 (breaking): bump `version` in package.json to 2.0.0 and remove the "2.0" notes of the docs site (getting-started/javascript.mdx, browser_typing_tool.mdx, wasm.mdx, reference/realtime_typing.mdx) -->
 
-- New `preloadAllScriptData()`: preloads all supported script data and shared typing maps in parallel upfront to eliminate lazy-loading latency for subsequent transliteration and typing calls
-- Smaller WASM bundle and JS script data: `lipilekhika.wasm` reduced from `365 KB` → `188 KB` raw (`96.6 KB` → `74.0 KB` gzip, −48% raw / −23% gzip) via compact `lipi_data.bin` v4 (`225.8 → 81.8 KiB`) and WASM code-size optimizations; compact JS script data schema with deduplicated lazy-loaded shared typing maps (~62 KB raw total across all 24 scripts + 7 typing maps, npm tarball `~928 → ~809 KB`), with identical runtime performance
-- **Breaking:** the internal `ScriptData` object shape returned by `preloadScriptData` changed to the compact tuple schema (`list` removed; `krama_text_arr`, `text_to_krama_map`, and `custom_script_chars_arr` use compact tuple entries). Call `preloadScriptData` / `preloadAllScriptData` only to warm caches rather than reading internal fields
+### 2.0.0: embedded script data, synchronous pure JS API (breaking)
+
+The data of all scripts is now part of the package, in every build (ESM, CommonJS and UMD), and the pure JS API is synchronous. It was loaded per script on first use: a dynamic import of a JSON chunk per script in ESM / CommonJS, and a `fetch` from jsDelivr per script (and per shared typing map) in the UMD build.
+
+- **Breaking:** `transliterate`, `getAllOptions` and `getSchwaStatusForScript` (`lipilekhika`, also on the UMD global), and `getScriptKramaData`, `getScriptInputTexts` and `getScriptTypingDataMap` (`lipilekhika/typing`) return their result instead of a promise: `transliterate(text, from, to, options?)` returns `string` / `string[]`, `getAllOptions` `CustomOptionList[]`, `getSchwaStatusForScript` `boolean | null`. Errors (an invalid script name, text or option) are thrown, not returned as a rejected promise
+- **Breaking:** `preloadScriptData` and `preloadAllScriptData` are removed: there is nothing to load. (`preloadAllScriptData` was never released; `preloadScriptData` returned the internal script data)
+- **Breaking:** `handleTypingBeforeInputEvent` and the deprecated `handleTypingInputEvent` return `void` (they returned a promise): each key is transliterated within its event, with no microtask in between
+- `createTypingContext` (`lipilekhika/typing`) prepares the script data, the typing map, the rules and the lookup tables when it is created: `takeKeyInput` works right away. `ctx.ready` is deprecated, an already resolved promise, kept so that `await ctx.ready` (and code shared with the N-API context of `lipilekhika/node`, which still loads its binding asynchronously) keeps working
+- Browser typing helpers: removed the handling of keys typed before the script data was loaded (they were inserted by the browser and transliterated later), as no key can be typed before the context is ready now. The `onChange` a React controlled input needed for it is no longer needed
+- UMD (`dist/lipilekhika.umd.js`): standalone and works offline, no request to jsDelivr (`dist/umd_json/` is no longer in the package). `51.2` → `110.2 KiB` raw, `16.6` → `28.0 KiB` gzip, `14.8` → `22.0 KiB` brotli, with the data of all 24 scripts and 7 shared typing maps
+- ESM / CommonJS: one module with the data of all scripts instead of a chunk per script and typing map (npm tarball `143` → `50` files, `789.7` → `767.0 KiB`). `lipilekhika` (`dist/esm/index.mjs` and its static imports) `58.1` → `129.2 KiB` raw, `13.9` → `21.6 KiB` brotli. `lipilekhika/node` does not include it (only its opt-in JS fallback imports it), nor do the WASM entries
+- The data of each script is a JSON string parsed on its first use, and its lookup tables are built then: a script that is not used costs no startup time or memory. Cold start (Node.js 26): importing the package `+0.2 ms`, the first `transliterate` `5.9` → `4.9 ms`, the first typing key `1.8` → `0.75 ms`
+- Slightly faster pure JS transliteration and typing without the promise per call (mitata, Node.js 26): all transliteration cases `39.5` → `38.1 ms` (−3.6%), typing emulation `336.9` → `325.2 ms` (−3.5%), typing cases `0.87` → `0.79 ms` (−9%)
+- Unchanged and still asynchronous: `transliterate_wasm`, `preloadWasm` (`lipilekhika`, `lipilekhika/wasm`), `initWasm` (`lipilekhika/wasm/slim`) and `lipilekhika/node` (`transliterate_node`, `preloadNode`, `isNativeAvailable`, its `createTypingContext` with `ready`)
+
+#### Migrating from 1.x
+
+```ts
+// 1.x
+const out = await transliterate('namaste', 'Normal', 'Devanagari');
+transliterate('rAma', 'Normal', 'Telugu').then((text) => show(text));
+await preloadScriptData('Devanagari');
+const ctx = createTypingContext('Telugu');
+await ctx.ready;
+
+// 2.0
+const out = transliterate('namaste', 'Normal', 'Devanagari'); // `await` still works, it is not needed
+show(transliterate('rAma', 'Normal', 'Telugu')); // `.then` does not work: there is no promise
+// preloadScriptData: remove the call
+const ctx = createTypingContext('Telugu'); // ready, `ctx.ready` is not needed
+```
+
+- `await` on the now synchronous functions keeps working, `.then(...)` / `.catch(...)` on them does not (there is no promise): use the value, and `try` / `catch` for errors
+- Remove the calls of `preloadScriptData` / `preloadAllScriptData`
+- `await ctx.ready` can stay (deprecated) or be removed
+- The UMD build needs no network access: a Content Security Policy no longer needs `connect-src https://cdn.jsdelivr.net` for it
+
+### Other changes
+
+- Smaller WASM bundle and JS script data: `lipilekhika.wasm` reduced from `365 KB` → `188 KB` raw (`96.6 KB` → `74.0 KB` gzip, −48% raw / −23% gzip) via compact `lipi_data.bin` v4 (`225.8 → 81.8 KiB`) and WASM code-size optimizations; compact JS script data schema with deduplicated shared typing maps (~62 KB raw total across all 24 scripts + 7 typing maps), with identical runtime performance
 - New `getScriptInputTexts(script)`: every text a script reads, with the other spellings of its letters (ITRANS `R^i` for `RRi`)
 - Faster pure JS transliteration (~4.2× on Node.js, 198 → 47.2 ms; ~2.7× on Bun, 130 → 48.9 ms) and typing (~5.0× on Node.js, 1715 → 343 ms; ~3.8× on Bun, 1254 → 328 ms) with 70–88% lower GC allocations, plus faster Rust-backed WASM (~1.5–1.9×) and N-API (~1.5×) bindings ([#247](https://github.com/shubhattin/lipilekhika/pull/247))
 - Faster `lipilekhika/node` (N-API) and `lipilekhika/wasm` bindings via UTF-16/Latin-1 stack-buffered N-API transcoding, integer script-ID dispatch, codepoint typing, reused WASM scratch buffers with `wasm-opt -O3`, and LLVM PGO release binaries: N-API Node transliteration `36.4 → 17.5 ms` (~2.1×), typing `326 → 166 ms` (~2.0×); WASM Node `35.0 → 26.0 ms` (~1.35×, ~4.8× less GC); N-API Bun `30.2 → 21.1 ms` translit / `350 → 194 ms` typing ([#249](https://github.com/shubhattin/lipilekhika/pull/249))

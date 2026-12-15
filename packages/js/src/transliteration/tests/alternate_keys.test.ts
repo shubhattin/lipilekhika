@@ -48,15 +48,15 @@ describe('Alternate krama keys', () => {
           const plain_form = data.krama_texts[kramaLabelIndex(plain_key)];
           const has_distinct_form = alt_form !== plain_form;
 
-          const alt_out = await transliterate(alt_text, FROM, script);
-          const plain_out = await transliterate(plain_text, FROM, script);
+          const alt_out = transliterate(alt_text, FROM, script);
+          const plain_out = transliterate(plain_text, FROM, script);
           if (has_distinct_form) {
             expect(alt_out, `${alt_text} has its own form in ${script}`).not.toBe(plain_out);
-            expect(await transliterate(alt_out, script, FROM)).toBe(alt_text);
+            expect(transliterate(alt_out, script, FROM)).toBe(alt_text);
           } else {
             expect(alt_out, `${alt_text} falls back to ${plain_text} in ${script}`).toBe(plain_out);
           }
-          expect(await transliterate(plain_out, script, FROM)).not.toBe(alt_text);
+          expect(transliterate(plain_out, script, FROM)).not.toBe(alt_text);
         });
       }
     });
@@ -90,12 +90,12 @@ describe('Alternate mAtrA typing keys', () => {
           const data = await getScriptData(script);
           const alt_form = data.krama_texts[kramaLabelIndex(alt_key)];
           const plain_form = data.krama_texts[kramaLabelIndex(plain_key)];
-          const alt_out = await emulateTyping(alt_typing_key, script);
+          const alt_out = emulateTyping(alt_typing_key, script);
           if (alt_form !== plain_form) {
             expect(alt_out, `${alt_typing_key} types ${alt_form} in ${script}`).toBe(alt_form);
           } else {
             expect(alt_out, `${alt_typing_key} is typed as ${plain_typing_key} in ${script}`).toBe(
-              await emulateTyping(plain_typing_key, script)
+              emulateTyping(plain_typing_key, script)
             );
           }
         });
@@ -109,7 +109,7 @@ describe('Typing data map', () => {
   it('has no empty texts in the common krama map', async () => {
     for (const script of SCRIPT_LIST) {
       if (script === 'Normal') continue;
-      const { common_krama_map } = await getScriptTypingDataMap(script);
+      const { common_krama_map } = getScriptTypingDataMap(script);
       expect(
         common_krama_map.filter(([text]) => text === ''),
         script
@@ -131,7 +131,7 @@ describe('Typing data map lists every typable key', () => {
       Romanized: ['kṣ', 'anya']
     };
     for (const [script, [text, type]] of Object.entries(expected)) {
-      const { common_krama_map } = await getScriptTypingDataMap(script as 'Devanagari');
+      const { common_krama_map } = getScriptTypingDataMap(script as 'Devanagari');
       const item = common_krama_map.find(([, , keys]) => keys.includes('x'));
       expect(item, script).toEqual([text, type, ['x']]);
     }
@@ -140,11 +140,9 @@ describe('Typing data map lists every typable key', () => {
   it('lists every key which types a text', async () => {
     for (const script of SCRIPT_LIST) {
       if (script === 'Normal') continue;
-      const [map, data] = await Promise.all([
-        getScriptTypingDataMap(script),
-        getScriptData(script)
-      ]);
-      await ensureTypingMapLoaded(data);
+      const map = getScriptTypingDataMap(script);
+      const data = getScriptData(script);
+      ensureTypingMapLoaded(data);
       const listed = new Set(
         [...map.common_krama_map, ...map.script_specific_krama_map].flatMap(([, , keys]) => keys)
       );

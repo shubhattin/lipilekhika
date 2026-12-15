@@ -55,18 +55,12 @@ import RootLayout from '$components/typing_examples/ExampleRootLayout.astro';
     let selectedScript = 'Devanagari';
     select.value = selectedScript;
 
-    let ctx;
-    Promise.all([
-      lipilekhika.preloadScriptData(selectedScript),
-      lipilekhika.preloadScriptData('Normal')
-    ]).then(() => {
-      ctx = lipilekhika.typing.createTypingContext(selectedScript);
-    });
+    // ready as soon as it is created: the UMD build has the data of all scripts
+    let ctx = lipilekhika.typing.createTypingContext(selectedScript);
 
-    async function resetContexts(nextScript) {
+    function resetContexts(nextScript) {
       selectedScript = nextScript;
       ctx.clearContext();
-      await lipilekhika.preloadScriptData(selectedScript);
       ctx = lipilekhika.typing.createTypingContext(selectedScript);
     }
 
@@ -75,8 +69,8 @@ import RootLayout from '$components/typing_examples/ExampleRootLayout.astro';
       if (typeof next === 'string' && next.length > 0) resetContexts(next);
     });
 
-    textarea.addEventListener('beforeinput', async (e) => {
-      await lipilekhika.typing.handleTypingBeforeInputEvent(ctx, e, (newValue) => {
+    textarea.addEventListener('beforeinput', (e) => {
+      lipilekhika.typing.handleTypingBeforeInputEvent(ctx, e, (newValue) => {
         textarea.value = newValue;
       });
     });

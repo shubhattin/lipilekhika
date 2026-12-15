@@ -12,9 +12,6 @@
     "verbatimModuleSyntax": true,
     "moduleDetection": "force",
     "noEmit": true,
-    "paths": {
-      "@lipilekhika/script-data-source": ["./src/utils/get_script_data/get_esm.ts"]
-    },
     /* Linting */
     "strict": true,
     "noUnusedLocals": true,

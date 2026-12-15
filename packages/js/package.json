@@ -144,7 +144,6 @@
     "oxfmt": "^0.65.0",
     "oxlint": "^1.80.0",
     "typescript": "^7.0.2",
-    "unplugin-macros": "^0.18.7",
     "vite": "^8",
     "vitest": "^4.1.4",
     "yaml": "^2.8.3",

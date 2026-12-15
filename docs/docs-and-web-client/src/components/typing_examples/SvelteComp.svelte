@@ -13,12 +13,6 @@
   let script = $state<ScriptListType>('Devanagari');
 
   let ctx = $derived(createTypingContext(script));
-
-  // Eagerly access contexts to trigger background preloading
-  // to avoid lazy evaluation of `$derived`
-  $effect(() => {
-    ctx.ready;
-  });
 </script>
 
 <div class="mx-auto max-w-[700px] p-8 font-sans">

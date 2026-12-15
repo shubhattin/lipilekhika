@@ -10,8 +10,7 @@ import {
 } from './utils/get_script_data';
 import {
   resolve_transliteration_rules,
-  transliterate_text_core,
-  type CustomOptionType
+  transliterate_text_core
 } from './transliteration/transliterate';
 import { transliterate_other_to_brahmic_fast } from './transliteration/fast_paths';
 import type { ScriptLangType } from './types';
@@ -80,25 +79,8 @@ const prevCodePointIndex = (text: string, i: number) =>
 /** A monotonic clock in milliseconds; the wall clock where there is no `performance` global */
 const nowMs = () => globalThis.performance?.now() ?? Date.now();
 
-/** Whether each typing context's `ready` has resolved, keyed by the promise */
-const ready_states = new WeakMap<Promise<void>, { done: boolean }>();
-
-/** Starts tracking whether `ready` has resolved (once per promise) */
-function trackReady(ready: Promise<void>) {
-  let state = ready_states.get(ready);
-  if (!state) {
-    const tracked = { done: false };
-    state = tracked;
-    ready_states.set(ready, tracked);
-    ready.then(
-      () => {
-        tracked.done = true;
-      },
-      () => {}
-    );
-  }
-  return state;
-}
+/** `ready` of every typing context (deprecated): the script data is part of the package */
+const READY: Promise<void> = Promise.resolve();
 
 export type TypingDiff = {
   /**
@@ -119,7 +101,8 @@ export type TypingDiff = {
  * Creates a stateful isolated context for character by character input typing.
  * This is the main function which returns the `diff`, different realtime schems can be implemented using this.
  *
- * **Note** :- Script Data is loaded in background but it would still be good to await `ready` before using the context.
+ * The context is ready as soon as it is created: the script data is part of the package, so
+ * `takeKeyInput` can be called right away (no `await ctx.ready` needed).
  * @param typing_lang - The script/language to type in
  * @param options - The options for the typing context
  * @returns A closed over context object with the following methods:
@@ -146,35 +129,22 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
   /** `nowMs()` of the last key: a monotonic clock, like `Instant` in the Rust context */
   let last_time_ms: number | null = null;
 
-  let from_script_data: Awaited<ReturnType<typeof getScriptData>> | null = null;
-  let to_script_data: Awaited<ReturnType<typeof getScriptData>> | null = null;
-  let trans_options: CustomOptionType = {};
-  let custom_rules: ReturnType<typeof resolve_transliteration_rules>['custom_rules'] = [];
-  let use_fast_brahmic_typing = false;
-
-  /** Resolves script data + rules once, so per-key typing stays synchronous. */
-  const ready: Promise<void> = (async () => {
-    const [fromData, toData] = await Promise.all([
-      getScriptData('Normal'),
-      getScriptData(normalized_typing_lang)
-    ]);
-    if (!toData.typing_loaded) {
-      await ensureTypingMapLoaded(toData);
-    }
-    from_script_data = fromData;
-    to_script_data = toData;
-    const resolved = resolve_transliteration_rules(fromData, toData);
-    trans_options = resolved.trans_options;
-    custom_rules = resolved.custom_rules;
-    use_fast_brahmic_typing =
-      custom_rules.length === 0 &&
-      normalized_typing_lang !== 'Tamil-Extended' &&
-      toData.script_type === 'brahmic';
-    if (use_fast_brahmic_typing) {
-      ensureTypingLookups(toData, fromData);
-    }
-  })();
-  trackReady(ready);
+  // The script data, the typing map, the rules and the lookup tables are prepared here, once, so
+  // that every key is only the transliteration of the context.
+  const from_script_data = getScriptData('Normal');
+  const to_script_data = getScriptData(normalized_typing_lang);
+  ensureTypingMapLoaded(to_script_data);
+  const { trans_options, custom_rules } = resolve_transliteration_rules(
+    from_script_data,
+    to_script_data
+  );
+  const use_fast_brahmic_typing =
+    custom_rules.length === 0 &&
+    normalized_typing_lang !== 'Tamil-Extended' &&
+    to_script_data.script_type === 'brahmic';
+  if (use_fast_brahmic_typing) {
+    ensureTypingLookups(to_script_data, from_script_data);
+  }
 
   /** Cleares all internal states and contexts */
   function clearContext() {
@@ -195,8 +165,8 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
     if (use_fast_brahmic_typing) {
       return transliterate_other_to_brahmic_fast(
         input,
-        from_script_data!,
-        to_script_data!,
+        from_script_data,
+        to_script_data,
         use_native_numerals,
         include_inherent_vowel && at_text_end,
         true
@@ -205,9 +175,9 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
     return transliterate_text_core(
       input,
       'Normal',
-      normalized_typing_lang!,
-      from_script_data!,
-      to_script_data!,
+      normalized_typing_lang,
+      from_script_data,
+      to_script_data,
       trans_options,
       custom_rules,
       {
@@ -254,18 +224,12 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
     // no split point found, try again after some more keys
     next_trim_length = curr_input_length + CONTEXT_KEEP_LENGTH;
   }
-  // having `takeKeyInput` as async function resulted in some latency issues
-  // so we have reorganized the code be synchronous
-
   /**
    * Accepts character by character input and returns the diff
    * @param key  The key to take input for
    * @returns The diff of the previous and current output
    */
   function takeKeyInput(key: string): TypingDiff {
-    if (!from_script_data || !to_script_data) {
-      throw new Error('Typing context not ready. Await `ctx.ready` before calling takeKeyInput.');
-    }
     // one code point, so that a key outside the BMP (a surrogate pair) is not split
     let first_code_point = key?.codePointAt(0);
     if (first_code_point === undefined) {
@@ -324,8 +288,13 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
   }
 
   return {
-    /** Await once, then use `takeKeyInput` for best typing latency. */
-    ready,
+    /**
+     * An already resolved promise: the context is ready as soon as it is created.
+     * @deprecated Not needed, `takeKeyInput` can be called right away. Kept so that code written
+     * for 1.x (`await ctx.ready`) and for the N-API context of `lipilekhika/node`, which still
+     * loads its native binding asynchronously, keeps working.
+     */
+    ready: READY,
     clearContext,
     takeKeyInput,
     /** @throws TypeError if the value is not a boolean */
@@ -447,195 +416,6 @@ function resetTypingContext(typingContext: ReturnType<typeof createTypingContext
   typingContext.clearContext();
 }
 
-type TextInputElement = HTMLInputElement | HTMLTextAreaElement;
-
-/**
- * Text typed into an element before the script data of a context is loaded. The keys are not
- * intercepted: the browser inserts them where they are typed, so a click while waiting can never
- * put a key in the wrong place. Meanwhile the field holds Latin text which the user can edit, and
- * once the data is there each stretch of it typed while waiting is transliterated
- * (`flushPendingText`).
- *
- * `expected` is the value of the element as last seen, plus the keys the browser was about to
- * insert. `typed` marks each of its UTF-16 code units typed while waiting. Before each key and
- * before transliterating, the element is compared with `expected` (`syncPendingText`): text
- * deleted since is dropped, and text from anywhere else (a paste, Enter, the app setting the
- * value) is marked as not typed. So only text which is still exactly what was typed is
- * transliterated.
- */
-type PendingText = {
-  expected: string;
-  typed: boolean[];
-  onValueChange?: (updatedValue: string) => void;
-};
-type PendingTexts = {
-  /** The element of the last key: its text at the caret continues as the context */
-  last: TextInputElement;
-  elements: Map<TextInputElement, PendingText>;
-};
-const pending_texts = new WeakMap<object, PendingTexts>();
-
-const flags = (length: number, value: boolean) => Array.from({ length }, () => value);
-
-/** Updates `pending` to the current value of `element` (see `PendingText`) */
-function syncPendingText(pending: PendingText, element: TextInputElement) {
-  const before = pending.expected;
-  const after = element.value;
-  if (before === after) return;
-  // the changed part: what is left between the common start and the common end
-  const maxCommon = Math.min(before.length, after.length);
-  let prefix = 0;
-  while (prefix < maxCommon && before[prefix] === after[prefix]) prefix++;
-  let suffix = 0;
-  while (
-    suffix < maxCommon - prefix &&
-    before[before.length - 1 - suffix] === after[after.length - 1 - suffix]
-  )
-    suffix++;
-  // not `splice(...)` with the inserted part spread: that can be too many arguments
-  pending.typed = pending.typed
-    .slice(0, prefix)
-    .concat(
-      flags(after.length - prefix - suffix, false),
-      pending.typed.slice(before.length - suffix)
-    );
-  pending.expected = after;
-}
-
-/** Records a key which the browser is about to insert at the caret (not prevented) */
-function recordPendingKey(
-  typingContext: object,
-  element: TextInputElement,
-  key: string,
-  onValueChange?: (updatedValue: string) => void
-) {
-  let pendingTexts = pending_texts.get(typingContext);
-  if (!pendingTexts) {
-    pendingTexts = { last: element, elements: new Map() };
-    pending_texts.set(typingContext, pendingTexts);
-  }
-  pendingTexts.last = element;
-  let pending = pendingTexts.elements.get(element);
-  if (!pending) {
-    pending = {
-      expected: element.value,
-      typed: flags(element.value.length, false)
-    };
-    pendingTexts.elements.set(element, pending);
-  }
-  syncPendingText(pending, element);
-  // the browser replaces the selection (if any) with the key. If `maxlength` makes it drop the
-  // key, the next sync sees that.
-  const start = element.selectionStart ?? 0;
-  const end = Math.max(start, element.selectionEnd ?? start);
-  pending.expected = pending.expected.slice(0, start) + key + pending.expected.slice(end);
-  pending.typed = pending.typed
-    .slice(0, start)
-    .concat(flags(key.length, true), pending.typed.slice(end));
-  if (onValueChange) pending.onValueChange = onValueChange;
-}
-
-/** Whether keys typed into `element` before the script data was loaded are not converted yet */
-function hasPendingText(typingContext: object, element: TextInputElement) {
-  return pending_texts.get(typingContext)?.elements.has(element) ?? false;
-}
-
-/**
- * Transliterates the text recorded by `recordPendingKey`, once the script data is loaded. Each
- * stretch of text typed while waiting is typed in a new context. In the element typed in last,
- * the stretch the caret is right after is typed last and continues as the context, so that the
- * next key carries on from it.
- */
-function flushPendingText(typingContext: ReturnType<typeof createTypingContext>) {
-  const pendingTexts = pending_texts.get(typingContext);
-  if (!pendingTexts) return;
-  pending_texts.delete(typingContext);
-  const { last, elements } = pendingTexts;
-  for (const [element, pending] of elements) {
-    if (element !== last) flushElement(typingContext, element, pending, false);
-  }
-  // last, so that the context is left with its text
-  const lastPending = elements.get(last);
-  const continued =
-    lastPending !== undefined && flushElement(typingContext, last, lastPending, true);
-  if (continued) setTypingAnchor(typingContext, last);
-  else resetTypingContext(typingContext);
-}
-
-/** @returns whether the context continues at the caret of `element` */
-function flushElement(
-  typingContext: ReturnType<typeof createTypingContext>,
-  element: TextInputElement,
-  pending: PendingText,
-  isLast: boolean
-) {
-  syncPendingText(pending, element);
-  const { expected, typed } = pending;
-  let selStart = element.selectionStart ?? 0;
-  let selEnd = element.selectionEnd ?? selStart;
-
-  const stretches: { start: number; end: number; out: string }[] = [];
-  for (let i = 0; i < typed.length; i++) {
-    if (!typed[i]) continue;
-    const start = i;
-    while (i < typed.length && typed[i]) i++;
-    stretches.push({ start, end: i, out: '' });
-  }
-  if (stretches.length === 0) return false;
-
-  const typeStretch = (raw: string) => {
-    typingContext.clearContext();
-    let out = '';
-    for (const key of raw) {
-      const { to_delete_chars_count, diff_add_text } = typingContext.takeKeyInput(key);
-      out = out.slice(0, Math.max(0, out.length - to_delete_chars_count)) + diff_add_text;
-    }
-    return out;
-  };
-  const caretStretch =
-    isLast && selStart === selEnd ? stretches.find((s) => s.end === selStart) : undefined;
-  for (const s of stretches)
-    if (s !== caretStretch) s.out = typeStretch(expected.slice(s.start, s.end));
-  // typed last: the context is left with it
-  if (caretStretch)
-    caretStretch.out = typeStretch(expected.slice(caretStretch.start, caretStretch.end));
-
-  // `maxlength`: like a key which would make the text too long, a stretch which would is left as
-  // typed. Decided on the final length: the stretches which do not make the text longer first.
-  const maxLength = element.maxLength;
-  const limited = typeof maxLength === 'number' && maxLength >= 0;
-  let length = expected.length;
-  const converted = new Set<(typeof stretches)[number]>();
-  const delta = (s: (typeof stretches)[number]) => s.out.length - (s.end - s.start);
-  for (const s of stretches) {
-    if (delta(s) <= 0) {
-      converted.add(s);
-      length += delta(s);
-    }
-  }
-  for (const s of stretches) {
-    if (delta(s) > 0 && (!limited || length + delta(s) <= maxLength)) {
-      converted.add(s);
-      length += delta(s);
-    }
-  }
-  if (converted.size === 0) return false;
-
-  // from the last stretch to the first, so that the offsets of the ones before stay valid
-  const mapPos = (pos: number, s: (typeof stretches)[number]) =>
-    pos >= s.end ? pos + delta(s) : pos > s.start ? s.start + s.out.length : pos;
-  for (let i = stretches.length - 1; i >= 0; i--) {
-    const s = stretches[i];
-    if (!converted.has(s)) continue;
-    element.setRangeText(s.out, s.start, s.end);
-    selStart = mapPos(selStart, s);
-    selEnd = mapPos(selEnd, s);
-  }
-  element.setSelectionRange(selStart, selEnd);
-  pending.onValueChange?.(element.value);
-  return caretStretch !== undefined && converted.has(caretStretch);
-}
-
 /**
  * `input` types like `email` and `number` have no selection API: `selectionStart` is `null` and
  * `setRangeText` throws. Keys typed into them are left to the browser.
@@ -681,12 +461,12 @@ function keyboardEventFromTypingEvent(event: unknown): KeyboardEvent | null {
  * @param onValueChange - Optional callback function invoked when the value changes
  * @param enabled_ - Optional flag to enable/disable transliteration (defaults to true)
  */
-export async function handleTypingInputEvent(
+export function handleTypingInputEvent(
   typingContext: ReturnType<typeof createTypingContext>,
   event: unknown,
   onValueChange?: (updatedValue: string) => void,
   enabled_?: boolean
-) {
+): void {
   const enabled = enabled_ ?? true;
   if (!enabled) {
     // the text typed now is not part of the context
@@ -726,13 +506,6 @@ export async function handleTypingInputEvent(
     return;
   }
 
-  // A key typed before the script data was loaded, recorded by `handleTypingBeforeInputEvent`
-  // (when both handlers are used): it is transliterated with the rest of that text.
-  if (hasPendingText(typingContext, inputElement)) {
-    onValueChange?.(inputElement.value);
-    return;
-  }
-
   // If there is a selection, we don’t have a clean incremental diff story yet.
   // Let the browser replace the selection and reset the typing context.
   const selectionStart = inputElement.selectionStart ?? 0;
@@ -760,15 +533,6 @@ export async function handleTypingInputEvent(
   if (isReactSyntheticEvent && onValueChange) {
     // Extra step required in React for controlled inputs: first acknowledge the browser's edit.
     onValueChange(inputElement.value);
-  }
-
-  await typingContext.ready;
-
-  // More text arrived while waiting for the script data: the offsets read above are stale, so
-  // leave the typed text as it is rather than replacing the wrong part of it.
-  if (inputElement.value !== value) {
-    resetTypingContext(typingContext);
-    return;
   }
 
   const { diff_add_text, to_delete_chars_count } = typingContext.takeKeyInput(inputData);
@@ -799,12 +563,12 @@ export async function handleTypingInputEvent(
  * @param onValueChange - Optional callback function invoked when the value changes
  * @param enabled_ - Optional flag to enable/disable transliteration (defaults to true)
  */
-export async function handleTypingBeforeInputEvent(
+export function handleTypingBeforeInputEvent(
   typingContext: ReturnType<typeof createTypingContext>,
   event: unknown,
   onValueChange?: (updatedValue: string) => void,
   enabled_?: boolean
-) {
+): void {
   /*
    * This is the recommended browser-native approach:
    * - Use `beforeinput` to "suppress" the default insertion via `preventDefault()`
@@ -859,35 +623,11 @@ export async function handleTypingBeforeInputEvent(
     return;
   }
 
-  if (!trackReady(typingContext.ready).done) {
-    // The script data is not loaded yet. Let the browser insert the key where it is typed: if the
-    // caret is moved while waiting, the keys are still where the user typed them. They are
-    // transliterated once the data is there.
-    recordPendingKey(typingContext, inputElement, inputData, onValueChange);
-    try {
-      await typingContext.ready;
-    } catch (error) {
-      // the keys are left as typed
-      pending_texts.delete(typingContext);
-      throw error;
-    }
-    // After the browser has inserted the key: the data can be there before it does (when it was
-    // already loaded). A key arriving in between converts the text itself (below).
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    flushPendingText(typingContext);
-    return;
-  }
-
   // Suppress the default browser insertion.
   beforeInputEvent.preventDefault?.();
 
-  await typingContext.ready;
-  // text typed before the script data was loaded, not converted yet
-  flushPendingText(typingContext);
-
   // Typing over a selection: remove it like the browser would, the key is then typed at its start
-  // in a new context (the text before the caret is not what the context holds). Done only after
-  // the wait, so the selected text is kept if the script data fails to load.
+  // in a new context (the text before the caret is not what the context holds).
   const { selectionStart: selStart, selectionEnd: selEnd } = inputElement;
   const removedSelection = selStart !== null && selEnd !== null && selStart !== selEnd;
   if (removedSelection) {
@@ -993,12 +733,12 @@ const listTypeFromKind = (kind: number | undefined): ListType => {
  *
  * @returns The krama array with corresponding type for the script
  */
-export async function getScriptKramaData(script: ScriptLangType) {
+export function getScriptKramaData(script: ScriptLangType) {
   const normalized_typing_lang = getNormalizedScriptName(script);
   if (!normalized_typing_lang) {
     throw new Error(`Invalid script name: ${String(script)}`);
   }
-  const script_data = await getScriptData(normalized_typing_lang);
+  const script_data = getScriptData(normalized_typing_lang);
   const data: [text: string, type: ListType][] = script_data.krama_texts.map((text, i) => [
     text,
     listTypeFromKind(script_data.krama_kinds[i])
@@ -1015,12 +755,12 @@ export async function getScriptKramaData(script: ScriptLangType) {
  * @param script - The script to get the texts for
  * @returns The texts the script reads
  */
-export async function getScriptInputTexts(script: ScriptLangType) {
+export function getScriptInputTexts(script: ScriptLangType): string[] {
   const normalized_typing_lang = getNormalizedScriptName(script);
   if (!normalized_typing_lang) {
     throw new Error(`Invalid script name: ${String(script)}`);
   }
-  const script_data = await getScriptData(normalized_typing_lang);
+  const script_data = getScriptData(normalized_typing_lang);
   const out: string[] = [];
   const trie = script_data.compact_map;
   for (let i = 0; i < trie.texts.length; i++) {
@@ -1038,18 +778,14 @@ export async function getScriptInputTexts(script: ScriptLangType) {
  * @param script - The script to get the typing data map for
  * @returns The typing data map for the script
  */
-export async function getScriptTypingDataMap(script: ScriptLangType) {
+export function getScriptTypingDataMap(script: ScriptLangType) {
   const normalized_typing_lang = getNormalizedScriptName(script);
   if (!normalized_typing_lang) {
     throw new Error(`Invalid script name: ${String(script)}`);
   }
-  const [script_data, normal_script_data] = await Promise.all([
-    getScriptData(normalized_typing_lang),
-    getScriptData('Normal')
-  ]);
-  if (!script_data.typing_loaded) {
-    await ensureTypingMapLoaded(script_data);
-  }
+  const script_data = getScriptData(normalized_typing_lang);
+  const normal_script_data = getScriptData('Normal');
+  ensureTypingMapLoaded(script_data);
   type Item = [text: string, type: ListType, mappings: string[]];
   const mergeDuplicateTextMappings = (items: Item[]) => {
     // Merge items that end up with the same displayed text (and type), and keep mappings unique.

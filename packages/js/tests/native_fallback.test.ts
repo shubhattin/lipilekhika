@@ -55,7 +55,7 @@ describe('transliterate_node with a missing native binary', () => {
     expect(await node.transliterate_node('namaskAra', 'Normal', 'Devanagari')).toBe('नमस्कार');
     const texts = ['rAmaH', 'kRShNaH'];
     expect(await node.transliterate_node(texts, 'Normal', 'Telugu')).toEqual(
-      await transliterate(texts, 'Normal', 'Telugu')
+      transliterate(texts, 'Normal', 'Telugu')
     );
     const options = { 'normal_to_brahmic:include_inherent_vowel': true };
     expect(await node.transliterate_node('kamal', 'Normal', 'Devanagari', options)).toBe('कमल');

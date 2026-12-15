@@ -13,8 +13,8 @@
 //   `lipilekhika/wasm` falls back to the embedded module (one warning) unless the `.wasm` file is
 //   copied above the bundle (as the docs say: then no warning); `lipilekhika` works as is
 // - the UMD build (`dist/lipilekhika.umd.js`): `window.lipilekhika.transliterate` and a typing
-//   session of `lipilekhika.typing`, its script data (fetched from the CDN URL of the same version)
-//   served from the package; in a Node.js VM too
+//   session of `lipilekhika.typing`, synchronous and offline: the script data is embedded, the page
+//   makes no request besides the UMD file (none to the CDN); in a Node.js VM (no `fetch`) too
 // - Browser ESM with no bundler (the CDN usage of the docs): the package's `dist/` served as it is
 //   and imported by `<script type="module">` pages: `dist/esm/index.mjs` (`transliterate` loads no
 //   WASM, `transliterate_wasm` the embedded module), `dist/esm/wasm.browser.mjs` (fetches the `.wasm`
@@ -107,12 +107,12 @@ const HTML = (script) =>
   `<!doctype html><html><head><meta charset="utf-8"><link rel="icon" href="data:,"></head><body>${script}</body></html>\n`;
 /**
  * A typing session (`TEXT` typed key by key into a Devanagari context, the diffs applied), as the
- * source of an async function of `createTypingContext`: it resolves with the typed text. In the
- * pages and in the Node.js VM
+ * source of a function of `createTypingContext`: it returns the typed text. Synchronous: the
+ * context is ready as soon as it is created (no `await ctx.ready`). In the pages and in the
+ * Node.js VM
  */
-const TYPE_TEXT = `async (createTypingContext) => {
+const TYPE_TEXT = `(createTypingContext) => {
   const ctx = createTypingContext('Devanagari');
-  await ctx.ready;
   let typed = '';
   for (const key of ${JSON.stringify(TEXT)}) {
     const diff = ctx.takeKeyInput(key);
@@ -125,9 +125,11 @@ const UMD_HTML = HTML(`<script src="./lipilekhika.umd.js"></script>
 <script>
 ${report(
   `
-    await lipilekhika.preloadAllScriptData();
-    const typed = await (${TYPE_TEXT})(lipilekhika.typing.createTypingContext);
-    if (typed !== ${JSON.stringify(EXPECTED)}) throw new Error('typing: ' + JSON.stringify(typed));`,
+    const out = lipilekhika.transliterate(${JSON.stringify(TEXT)}, 'Normal', 'Devanagari');
+    if (typeof out !== 'string') throw new Error('transliterate is not synchronous: ' + String(out));
+    const typed = (${TYPE_TEXT})(lipilekhika.typing.createTypingContext);
+    if (typed !== ${JSON.stringify(EXPECTED)}) throw new Error('typing: ' + JSON.stringify(typed));
+    for (const script of lipilekhika.SCRIPT_LIST) lipilekhika.transliterate('ka', 'Normal', script);`,
   `lipilekhika.transliterate(${JSON.stringify(TEXT)}, 'Normal', 'Devanagari')`
 )}</script>`);
 
@@ -552,7 +554,7 @@ function checkOutput(c, dir) {
 
 /**
  * Opens a page in a new browser context (no cache shared with another check), waits for its
- * report. Only 127.0.0.1 is reachable; `routes` answers other URLs (the UMD's CDN)
+ * report. Only 127.0.0.1 is reachable; `routes` answers other URLs
  */
 async function runPage(browser, url, routes) {
   const context = await browser.newContext();
@@ -738,8 +740,11 @@ async function build(app, c) {
   return { dir: out, url: `/${id}/bundle/index.html` };
 }
 
-/** The UMD build in a Node.js VM: its script data fetched from the CDN URL of its version */
-async function umdInVm(app, version) {
+/**
+ * The UMD build in a Node.js VM: standalone, the script data is embedded. `fetch` throws (it is
+ * offline), and every call returns synchronously
+ */
+function umdInVm(app) {
   const dist = path.join(app, 'node_modules', 'lipilekhika', 'dist');
   const fetched = [];
   const context = vm.createContext({
@@ -748,16 +753,9 @@ async function umdInVm(app, version) {
     URL,
     TextEncoder,
     TextDecoder,
-    fetch: async (url) => {
+    fetch: (url) => {
       fetched.push(String(url));
-      const m =
-        /^https:\/\/cdn\.jsdelivr\.net\/npm\/lipilekhika@([^/]+)\/dist\/(umd_json\/.+)$/.exec(
-          String(url)
-        );
-      const file = m && path.join(dist, m[2]);
-      if (!m || m[1] !== version || !existsSync(file))
-        return new Response('not found', { status: 404 });
-      return new Response(readFileSync(file), { headers: { 'content-type': 'application/json' } });
+      throw new Error(`offline: fetch(${String(url)})`);
     }
   });
   vm.runInContext(readFileSync(path.join(dist, 'lipilekhika.umd.js'), 'utf8'), context);
@@ -766,31 +764,25 @@ async function umdInVm(app, version) {
     throw new Error('no globalThis.lipilekhika.transliterate');
   if (typeof lib.typing?.createTypingContext !== 'function')
     throw new Error('no lipilekhika.typing');
-  const result = await lib.transliterate(TEXT, 'Normal', 'Devanagari');
+  const result = lib.transliterate(TEXT, 'Normal', 'Devanagari');
   if (result !== EXPECTED) {
-    throw new Error(`transliterate: ${JSON.stringify(result)} (fetched ${fetched.join(', ')})`);
+    throw new Error(`transliterate: ${String(result)} (fetched ${fetched.join(', ')})`);
   }
   // the same typing session as the pages (the function made in the VM, as a page would)
-  const typed = await vm.runInContext(`(${TYPE_TEXT})`, context)(lib.typing.createTypingContext);
+  const typed = vm.runInContext(`(${TYPE_TEXT})`, context)(lib.typing.createTypingContext);
   if (typed !== EXPECTED) {
     throw new Error(`typing: ${JSON.stringify(typed)} (fetched ${fetched.join(', ')})`);
   }
-  await lib.preloadAllScriptData();
-  return `transliterate, typing and preloadAllScriptData, script data from lipilekhika@${version} on the CDN (${fetched.length} files)`;
+  for (const script of lib.SCRIPT_LIST) lib.transliterate('ka', 'Normal', script);
+  if (fetched.length !== 0) throw new Error(`fetched: ${fetched.join(', ')}`);
+  return `transliterate and typing of every script, synchronous, no fetch`;
 }
 
-/** Answers the UMD's CDN requests from the installed package (offline) */
-const umdRoutes = (app, version) => (url) => {
-  if (url.hostname !== 'cdn.jsdelivr.net') return null;
-  const m = /^\/npm\/lipilekhika@([^/]+)\/dist\/(umd_json\/.+)$/.exec(url.pathname);
-  const file = m && path.join(app, 'node_modules', 'lipilekhika', 'dist', m[2]);
-  if (!m || m[1] !== version || !existsSync(file)) return { status: 404, body: 'not found' };
-  return {
-    status: 200,
-    contentType: 'application/json',
-    headers: { 'access-control-allow-origin': '*' },
-    body: readFileSync(file)
-  };
+/** Records a request of the UMD page to anywhere else than the local server (none expected) */
+const offlineRoutes = (external) => (url) => {
+  if (url.hostname === '127.0.0.1' || url.protocol === 'data:') return null;
+  external.push(url.href);
+  return { status: 404, body: 'offline' };
 };
 
 // --- main ---
@@ -829,10 +821,6 @@ try {
   console.log(
     `Installed with ${hasBun ? 'bun' : 'npm'} in ${((Date.now() - started) / 1000).toFixed(1)} s`
   );
-  const version = JSON.parse(
-    readFileSync(path.join(app, 'node_modules', 'lipilekhika', 'package.json'), 'utf8')
-  ).version;
-
   for (const [name, code] of Object.entries(ENTRIES)) {
     writeFileSync(path.join(app, 'src', `${name}.mjs`), code);
   }
@@ -942,7 +930,7 @@ try {
   if (selected('umd')) {
     const results = [];
     try {
-      results.push(pass('umd in a Node.js VM', await umdInVm(app, version)));
+      results.push(pass('umd in a Node.js VM', umdInVm(app)));
     } catch (error) {
       results.push(failure('umd in a Node.js VM', String(error.stack ?? error)));
     }
@@ -955,20 +943,25 @@ try {
     writeFileSync(path.join(site, 'index.html'), UMD_HTML);
     if (!browser) results.push(skipped('umd in the browser', 'not run: no browser'));
     else {
-      const out = await runPage(browser, `${server.url}/umd/index.html`, umdRoutes(app, version));
-      const cdn = out.requests.filter((r) => r.startsWith('https://cdn.jsdelivr.net/'));
-      if (out.result !== EXPECTED || out.errors.length > 0 || out.warnings.length > 0) {
+      const external = [];
+      const out = await runPage(browser, `${server.url}/umd/index.html`, offlineRoutes(external));
+      if (
+        out.result !== EXPECTED ||
+        out.errors.length > 0 ||
+        out.warnings.length > 0 ||
+        external.length > 0
+      ) {
         results.push(
           failure(
             'umd in the browser',
-            `${JSON.stringify({ result: out.result, error: out.error, errors: out.errors, warnings: out.warnings })}\nrequests: ${out.requests.join(', ')}`
+            `${JSON.stringify({ result: out.result, error: out.error, errors: out.errors, warnings: out.warnings, external })}\nrequests: ${out.requests.join(', ')}`
           )
         );
       } else {
         results.push(
           pass(
             'umd in the browser',
-            `window.lipilekhika.transliterate and typing, ${cdn.length} CDN files served locally`
+            'window.lipilekhika.transliterate and typing, synchronous, no request besides the UMD file'
           )
         );
       }
