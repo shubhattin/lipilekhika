@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import * as lipilekhika from './index';
-import { SCRIPT_LIST, getAllOptions, getSchwaStatusForScript, transliterate } from './index';
+import {
+  SCRIPT_LIST,
+  getAllOptions,
+  getSchwaStatusForScript,
+  transliterate,
+  transliterate_wasm
+} from './index';
 import {
   createTypingContext,
   getScriptInputTexts,
@@ -126,5 +132,21 @@ describe('Synchronous API (embedded script data)', () => {
   it('no longer has the 1.x preload functions', () => {
     expect('preloadScriptData' in lipilekhika).toBe(false);
     expect('preloadAllScriptData' in lipilekhika).toBe(false);
+  });
+
+  it('matches WASM on decomposed (NFD) Latin inputs with null-krama prefixes', async () => {
+    const cases: [string, string, string][] = [
+      ['chh\u0323', 'Romanized', 'Devanagari'],
+      ['sh\u0323', 'Romanized', 'Devanagari'],
+      ['\u1e62\u0303sh\u0323H', 'Romanized', 'Normal'],
+      ['chh\u0323a', 'Romanized', 'Telugu'],
+      ['n\u0323a\u0304sh\u0323', 'IAST', 'Devanagari'],
+      ['e\u0304o\u0304i\u0304u\u0304', 'IAST', 'Devanagari']
+    ];
+    for (const [input, from, to] of cases) {
+      const jsOut = transliterate(input, from as never, to as never);
+      const wasmOut = await transliterate_wasm(input, from as never, to as never);
+      expect(jsOut, `${from}->${to} ${JSON.stringify(input)}`).toBe(wasmOut);
+    }
   });
 });

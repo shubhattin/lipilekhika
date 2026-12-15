@@ -30,7 +30,7 @@ import {
  * the superscript results of Step 1, `ctx.matched_superscript_index` (the loop skips it when the
  * cursor gets there) and `ctx.matched_superscript_detached`.
  *
- * @param next the characters that can continue the current match
+ * @param next_cps the code points that can continue the current match
  * @param char_to_search the text of the current match
  * @param end_index index after the current match
  * @returns index in `text_to_krama_map` of the match with the superscript, `-1` if this is not the case
@@ -38,7 +38,7 @@ import {
 export function ta_ext_match_with_superscript(
   ctx: TransliterateCtx,
   halant: string,
-  next: string,
+  next_cps: number[],
   char_to_search: string,
   end_index: number
 ): number {
@@ -70,11 +70,9 @@ export function ta_ext_match_with_superscript(
     !(ctx.ta_ext_skip_index === -1 || (!has_sign && ctx.ta_ext_skip_index < end_index))
   )
     return -1;
-  const sup_character = String.fromCharCode(sup_cp);
-  const match_index =
-    next.indexOf(sup_character) !== -1
-      ? textToKramaMapIndex(from_script_data, char_to_search + sup_character)
-      : -1;
+  const match_index = next_cps.includes(sup_cp)
+    ? textToKramaMapIndex(from_script_data, char_to_search + String.fromCharCode(sup_cp))
+    : -1;
   if (match_index === -1) return -1;
   // With only svaras in between, a superscript already skipped inside this match
   // (the ² of க்² in க்²ரு॑²) makes up for the one after the svaras in the match

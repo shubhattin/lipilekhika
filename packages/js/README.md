@@ -19,7 +19,7 @@
 - 🔧 **Native N-API Module** — Near-native Rust performance for Node.js/Bun/Deno
 - 🎯 **Highly Customizable** — Fine-tune transliteration with custom options
 - 🌍 **Universal Runtime** — Works in Node.js, browsers, Deno, Bun, and more
-- 🪶 **Lightweight & Offline** — ~28 KB gzipped (~22 KB brotli) with the data of all scripts built in: no network requests, synchronous API
+- 🪶 **Lightweight & Offline** — ~23 KB gzipped (~20 KB brotli) with the data of all scripts built in: no network requests, synchronous API
 
 ## ⚡ Performance
 
