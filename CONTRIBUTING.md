@@ -50,7 +50,7 @@ The script data that every package uses is defined in [`lipi_script_data`](lipi_
 
 | Package | Gets | Committed |
 | --- | --- | --- |
-| JS | `packages/js/src/script_data/index.ts` (the data of all scripts and shared typing maps as JSON strings, embedded in every build and parsed per script on first use), `src/custom_options.json` | no |
+| JS | `packages/js/src/script_data/index.ts` (the compact encoded data of all scripts and delta-encoded shared typing maps, embedded in every build and decoded per script on first use), `src/custom_options.json` | no |
 | Rust | `src/generated/lipi_data.bin` (written by `make-script-data` itself), and the JSON in `packages/rust/data/`, from which `lipilekhika-datagen` writes `src/scripts.rs`, `src/custom_options.rs` | the generated files |
 | Go | `packages/go/lipilekhika/data/lipi_data.bin` and `internal/scriptdata/script_list_gen.go` (written by `make-script-data` itself) | yes |
 | Python | `packages/python/lipilekhika/types.py` | yes |
