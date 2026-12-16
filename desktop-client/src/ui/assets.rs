@@ -22,6 +22,8 @@ icon_assets!(pub ExtraIcons, [
   Clipboard,
   ClipboardCheck,
   Columns2,
+  Image,
+  FileText,
 ]);
 
 pub struct AppAssets;
@@ -62,7 +64,8 @@ pub fn app_icon_rgba() -> Option<Arc<image::RgbaImage>> {
   ICON.clone()
 }
 
-const FONTS: &[&[u8]] = &[
+/// The bundled fonts, also used to draw the typing chart
+pub(crate) const FONTS: &[&[u8]] = &[
   include_bytes!("../../assets/fonts/NotoSans.ttf"),
   include_bytes!("../../assets/fonts/NotoSansDevanagari.ttf"),
   include_bytes!("../../assets/fonts/NotoSansBengali.ttf"),

@@ -619,6 +619,108 @@ fun AlternatesInfoDialog(script: String, onDismiss: () -> Unit) {
     )
 }
 
+/**
+ * The info dialog of the Compare tab's "Alternates": the other spellings of the compared script,
+ * with a letter of it as the example (ITRANS `A`, `aa` -> आ)
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun SpellingsInfoDialog(script: String, compare: String, onDismiss: () -> Unit) {
+    val colors = LocalLipiColors.current
+    val example by
+        produceState<AlternatesExample?>(null, script, compare) {
+            value =
+                withContext(Dispatchers.Default) {
+                    runCatching {
+                        loadLayout(script, compare)
+                            .sections
+                            .asSequence()
+                            .flatMap { s -> s.groups.asSequence().flatMap { it.cells } }
+                            .filterNotNull()
+                            .firstOrNull {
+                                !it.other?.text.isNullOrEmpty() &&
+                                    it.other?.alternates?.isNotEmpty() == true
+                            }
+                            ?.let { c ->
+                                AlternatesExample(
+                                    c.main.text,
+                                    listOf(c.other!!.text) + c.other.alternates,
+                                )
+                            }
+                    }
+                        .getOrNull()
+                }
+        }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Got it") } },
+        title = { Text("Alternate spellings", style = MaterialTheme.typography.titleMedium) },
+        shape = MaterialTheme.shapes.large,
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "Other ways to write the same letter in $compare, shown small under it.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.mutedForeground,
+                )
+                val box =
+                    Modifier.fillMaxWidth()
+                        .clip(MaterialTheme.shapes.medium)
+                        .background(colors.muted)
+                        .border(1.dp, colors.border, MaterialTheme.shapes.medium)
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                val ex = example
+                if (ex == null) {
+                    Text(
+                        "$compare has one spelling for each letter. ITRANS and the other romanizations have more.",
+                        box,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.mutedForeground,
+                    )
+                } else {
+                    FlowRow(
+                        modifier = box,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        itemVerticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        ex.keys.forEachIndexed { i, spelling ->
+                            if (i == 1)
+                                Text(
+                                    "or",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.mutedForeground,
+                                )
+                            if (i == 0)
+                                Text(
+                                    spelling,
+                                    fontFamily = scriptFont(compare),
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            else
+                                Text(
+                                    spelling,
+                                    Modifier.clip(MaterialTheme.shapes.small)
+                                        .border(1.dp, colors.border, MaterialTheme.shapes.small)
+                                        .padding(horizontal = 5.dp),
+                                    fontFamily = scriptFont(compare),
+                                    color = colors.mutedForeground,
+                                )
+                        }
+                        Text("→", color = colors.mutedForeground)
+                        Text(
+                            ex.text,
+                            fontFamily = scriptFont(script),
+                            fontSize = 24.sp,
+                            lineHeight = 32.sp,
+                        )
+                    }
+                }
+            }
+        },
+    )
+}
+
 // ---- loading and error ----
 
 /** The grey boxes shown while the layout loads (the Skeleton of the web) */
