@@ -10,6 +10,8 @@
   import ScriptSelector from './script/ScriptSelector.svelte';
   import { getFontClass } from './script/font_list';
   import TypingControls from './typing_help/TypingControls.svelte';
+  import TypingHelpDownload from './typing_help/TypingHelpDownload.svelte';
+  import { toneIdOf } from './typing_help/chart/chart_layout';
   import {
     buildLayout,
     displayText,
@@ -97,12 +99,7 @@
   } satisfies Record<string, Tone>;
 
   /** each group is coloured by what it holds, like the charts of the old Lipi Lekhika */
-  const toneOf = (section: string, group: string): Tone => {
-    if (section === 'svara') return TONES.sky;
-    if (section === 'vyanjana') return group === 'conjuncts' ? TONES.emerald : TONES.rose;
-    if (section === 'other') return group === 'numerals' ? TONES.violet : TONES.amber;
-    return group === 'signs' ? TONES.sky : TONES.fuchsia;
-  };
+  const toneOf = (section: string, group: string): Tone => TONES[toneIdOf(section, group)];
 
   const SECTION_ACCENT: Record<string, string> = {
     svara: 'bg-sky-500',
@@ -227,8 +224,22 @@
                 Alternates
               </Label>
             </div>
+            <TypingHelpDownload
+              {layout_prom}
+              mode="compare"
+              font={getFontClass(script)}
+              other_font={getFontClass(compare)}
+              {show_alternates}
+            />
           </div>
         {:else}
+          <TypingHelpDownload
+            {layout_prom}
+            mode="typing"
+            font={getFontClass(script)}
+            other_font={getFontClass(script)}
+            {show_alternates}
+          />
           <div class="ml-auto flex items-center gap-1">
             <Checkbox id="show-alternate-keys" bind:checked={show_alternates} />
             <Label
