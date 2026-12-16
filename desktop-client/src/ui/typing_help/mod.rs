@@ -1,6 +1,8 @@
 //! The typing help window, the same as the web app's `TypingHelper.svelte`: the typing map of a
 //! script (each character with the keys that type it) and the comparison of two scripts.
 
+mod chart;
+mod chart_menu;
 mod layout;
 
 use super::script_select::{ScriptSelectState, new_script_select, set_script_select};
@@ -41,6 +43,8 @@ pub struct TypingHelp {
   scroll: ScrollHandle,
   /// the window's keys (Alt+X) reach the view through it
   focus: FocusHandle,
+  /// the Download menu (the chart as an image or a PDF)
+  chart: chart_menu::ChartMenu,
   _subscriptions: Vec<Subscription>,
 }
 
@@ -109,6 +113,7 @@ impl TypingHelp {
       compare_select,
       scroll: ScrollHandle::new(),
       focus,
+      chart: chart_menu::ChartMenu::default(),
       _subscriptions: subscriptions,
     };
     this.rebuild();
@@ -670,10 +675,12 @@ impl Render for TypingHelp {
               .checked(self.show_alternates)
               .on_change(cx.listener(|this, checked: &bool, _, cx| {
                 this.show_alternates = *checked;
+                this.chart.alternates = *checked;
                 cx.notify();
               })),
-          ),
-        HelpTab::Typing => el.child(div().flex_1()).child(
+          )
+          .child(self.chart_menu(cx)),
+        HelpTab::Typing => el.child(self.chart_menu(cx)).child(div().flex_1()).child(
           h_flex()
             .gap_1()
             .items_center()
@@ -683,6 +690,7 @@ impl Render for TypingHelp {
                 .checked(self.show_alternates)
                 .on_change(cx.listener(|this, checked: &bool, _, cx| {
                   this.show_alternates = *checked;
+                  this.chart.alternates = *checked;
                   cx.notify();
                 })),
             )
