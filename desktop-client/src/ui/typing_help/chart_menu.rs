@@ -24,6 +24,14 @@ use gpui_kit::{
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// The preview dialog's width, the width of a page in it and the height of its scroll area
+fn preview_size(window: &Window) -> (f32, f32, f32) {
+  let viewport = window.viewport_size();
+  let dialog_w = (f32::from(viewport.width) - 48.).min(780.);
+  let body_h = (f32::from(viewport.height) - 230.).max(240.);
+  (dialog_w, dialog_w - 96., body_h)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Busy {
   Preview,
@@ -108,10 +116,13 @@ impl TypingHelp {
     cx.notify();
     let (layout, ex) = (self.layout.clone(), self.chart_options());
     let (name, format) = (self.chart_file_name(), self.chart.format);
+    // drawn at the size the dialog shows it, in the screen's pixels
+    let (_, image_w, _) = preview_size(window);
+    let scale = image_w * window.scale_factor() / ex.chart.paper.size().0;
     cx.spawn_in(window, async move |this, cx| {
       let result = cx
         .background_executor()
-        .spawn(async move { render_preview(&layout, &ex) })
+        .spawn(async move { render_preview(&layout, &ex, scale) })
         .await;
       let _ = this.update_in(cx, |this, window, cx| {
         this.chart.busy = None;
@@ -184,10 +195,7 @@ impl TypingHelp {
     cx: &mut Context<Self>,
   ) {
     let view = cx.entity().downgrade();
-    let viewport = window.viewport_size();
-    let dialog_w = (f32::from(viewport.width) - 48.).min(780.);
-    let image_w = dialog_w - 72.;
-    let body_h = (f32::from(viewport.height) - 230.).max(240.);
+    let (dialog_w, image_w, body_h) = preview_size(window);
     let subtitle: SharedString = if format == ChartFormat::Pdf && images.len() > 1 {
       format!("{name} · {} pages", images.len()).into()
     } else {

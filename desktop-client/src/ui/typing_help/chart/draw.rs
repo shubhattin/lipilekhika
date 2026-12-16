@@ -793,11 +793,13 @@ pub fn render_chart(layout: &Layout, ex: &ExportOptions) -> Result<Vec<u8>, Stri
 }
 
 /// The chart as it will be saved, for the preview: the image or each page of the PDF, as PNGs
+/// at `scale` pixels per point (the size it is shown at, so it stays sharp on a HiDPI screen)
 pub fn render_preview(
   layout: &Layout,
   ex: &ExportOptions,
+  scale: f32,
 ) -> Result<Vec<(Vec<u8>, u32, u32)>, String> {
-  pages(layout, ex, 1.6)
+  pages(layout, ex, scale.clamp(1., 4.))
     .iter()
     .map(|pix| Ok((encode_png(pix)?, pix.width(), pix.height())))
     .collect()
@@ -832,6 +834,13 @@ mod tests {
     if let Ok(dir) = std::env::var("CHART_OUT") {
       std::fs::write(format!("{dir}/tamil.png"), &png).unwrap();
       std::fs::write(format!("{dir}/tamil.pdf"), &pdf).unwrap();
+      ex.format = ChartFormat::Png;
+      let devanagari = build_layout(ScriptListEnum::Devanagari, None);
+      std::fs::write(
+        format!("{dir}/devanagari.png"),
+        render_chart(&devanagari, &ex).unwrap(),
+      )
+      .unwrap();
     }
   }
 }
