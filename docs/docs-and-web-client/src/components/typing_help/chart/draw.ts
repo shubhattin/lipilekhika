@@ -449,7 +449,10 @@ export async function renderChart(full_layout: Layout, opts: ExportOptions): Pro
  */
 export async function renderPreview(full_layout: Layout, opts: ExportOptions): Promise<Blob[]> {
   const { blocks, d_opts } = await prepare(full_layout, opts);
-  const scale = Math.min(2, Math.max(1.5, window.devicePixelRatio || 1));
+  // the size the preview shows a page at (up to `max-w-2xl`), in the screen's pixels, so it
+  // stays sharp on a HiDPI screen
+  const shown = Math.min(window.innerWidth - 40, 672) * (window.devicePixelRatio || 1);
+  const scale = Math.min(4, Math.max(1.5, shown / PAPER[opts.paper].width));
   if (opts.format === 'png') {
     const [page] = paginate(blocks);
     const canvas = pageCanvas(d_opts, page, 0, 1, imageHeight(page, opts.paper), scale);
