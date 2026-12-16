@@ -341,7 +341,13 @@
   </Popover.Content>
 </Popover.Root>
 
-<Dialog.Root bind:open={preview_open}>
+<!-- closing the preview goes back to the menu, a download from it closes both -->
+<Dialog.Root
+  bind:open={preview_open}
+  onOpenChange={(value) => {
+    if (!value) open = true;
+  }}
+>
   <Dialog.Content
     class="flex h-[92dvh] w-[calc(100vw-1rem)] max-w-none flex-col gap-0 overflow-hidden p-0 sm:h-[90vh] sm:w-[calc(100vw-2rem)] sm:max-w-3xl"
   >
