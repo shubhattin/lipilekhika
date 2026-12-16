@@ -117,6 +117,7 @@ fun TypingHelpSheet(script: String, onDismiss: () -> Unit) {
     var showAlternates by rememberSaveable { mutableStateOf(true) }
     var picking by remember { mutableStateOf<Picking?>(null) }
     var infoOpen by remember { mutableStateOf(false) }
+    var spellingsInfoOpen by remember { mutableStateOf(false) }
     // the Download menu (the chart as an image or a PDF), its alternates follow the checkbox
     val chartMenu = remember { ChartMenuState(showAlternates) }
     LaunchedEffect(showAlternates) { chartMenu.alternates = showAlternates }
@@ -174,6 +175,7 @@ fun TypingHelpSheet(script: String, onDismiss: () -> Unit) {
                     onShowAlternates = { showAlternates = it },
                     onPick = { picking = it },
                     onInfo = { infoOpen = true },
+                    onSpellingsInfo = { spellingsInfoOpen = true },
                     onDownload =
                         if (state is LayoutState.Ready) ({ chartMenu.open = true }) else null,
                 )
@@ -227,6 +229,13 @@ fun TypingHelpSheet(script: String, onDismiss: () -> Unit) {
         null -> {}
     }
     if (infoOpen) AlternatesInfoDialog(script = current, onDismiss = { infoOpen = false })
+    if (spellingsInfoOpen) {
+        SpellingsInfoDialog(
+            script = current,
+            compare = compare,
+            onDismiss = { spellingsInfoOpen = false },
+        )
+    }
     ChartDownload(
         layout = (state as? LayoutState.Ready)?.layout,
         mode = if (tab == HelpTab.COMPARE) ChartMode.COMPARE else ChartMode.TYPING,
@@ -279,6 +288,8 @@ private fun HelpControls(
     onShowAlternates: (Boolean) -> Unit,
     onPick: (Picking) -> Unit,
     onInfo: () -> Unit,
+    /** the info of the Compare tab's "Alternates" */
+    onSpellingsInfo: () -> Unit,
     /** opens the Download menu, null while the layout loads */
     onDownload: (() -> Unit)?,
 ) {
@@ -313,7 +324,13 @@ private fun HelpControls(
                     modifier = Modifier.width(220.dp),
                 )
                 Spacer(Modifier.weight(1f))
-                AlternatesToggle(showAlternates, onShowAlternates, narrow = true, onInfo = null)
+                AlternatesToggle(
+                    showAlternates,
+                    onShowAlternates,
+                    narrow = true,
+                    onInfo = onSpellingsInfo,
+                    infoLabel = "About alternate spellings",
+                )
                 Download(label = false)
             } else {
                 Download(label = true)
@@ -353,7 +370,13 @@ private fun HelpControls(
                         onClick = { onPick(Picking.COMPARE) },
                         modifier = Modifier.weight(1f),
                     )
-                    AlternatesToggle(showAlternates, onShowAlternates, narrow = true, onInfo = null)
+                    AlternatesToggle(
+                        showAlternates,
+                        onShowAlternates,
+                        narrow = true,
+                        onInfo = onSpellingsInfo,
+                        infoLabel = "About alternate spellings",
+                    )
                 }
             }
         }
@@ -425,8 +448,9 @@ private fun AlternatesToggle(
     checked: Boolean,
     onChange: (Boolean) -> Unit,
     narrow: Boolean,
-    /** the "About alternate keys" info, only on the typing map */
+    /** the info button: the alternate keys, or the alternate spellings on the Compare tab */
     onInfo: (() -> Unit)?,
+    infoLabel: String = "About alternate keys",
 ) {
     val muted = LocalLipiColors.current.mutedForeground
     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -449,7 +473,7 @@ private fun AlternatesToggle(
         if (onInfo != null) {
             IconAction(
                 Icons.Outlined.Info,
-                "About alternate keys",
+                infoLabel,
                 onInfo,
                 tint = muted,
                 size = 32.dp,

@@ -583,7 +583,9 @@ impl TypingHelp {
   }
 
   /// The Download button of the toolbar and its menu
+  /// (only the icon on the Compare tab, where the row is full)
   pub(super) fn chart_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    let icon_only = self.tab == HelpTab::Compare;
     let view = cx.entity().downgrade();
     let busy = self.chart.busy.is_some();
     Popover::new("chart-menu")
@@ -601,7 +603,7 @@ impl TypingHelp {
           .outline()
           .small()
           .icon(Icon::new(gpui_kit::assets::IconName::Download))
-          .label("Download")
+          .when(!icon_only, |b| b.label("Download"))
           .loading(busy)
           .tooltip("Download as an image or a PDF"),
       )
