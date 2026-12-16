@@ -37,9 +37,15 @@ const CASES = [
 ];
 const TYPING_INPUT = 'namaskAra';
 
+/** For the N-API context, which loads its native binding asynchronously (`ready`) */
 async function emulateTyping(createTypingContext, text, script) {
   const ctx = createTypingContext(script);
   await ctx.ready;
+  return typeKeys(ctx, text);
+}
+
+/** Types `text` into a context which is ready (the pure JS one is, as soon as it is created) */
+function typeKeys(ctx, text) {
   let result = '';
   for (const key of text) {
     const { diff_add_text, to_delete_chars_count } = ctx.takeKeyInput(key);
@@ -48,6 +54,23 @@ async function emulateTyping(createTypingContext, text, script) {
     result += diff_add_text;
   }
   return result;
+}
+
+/**
+ * The pure JS API is synchronous (the script data is embedded): `transliterate` returns the
+ * text, not a promise, and a new typing context types its first key without awaiting `ready`
+ */
+function checkSync(label, transliterate, createTypingContext) {
+  const [text, from, to] = CASES[0];
+  const out = transliterate(text, from, to);
+  check(`js   ${label} transliterate is synchronous`, typeof out, 'string');
+  const many = transliterate([text], from, to);
+  check(`js   ${label} transliterate (array) is synchronous`, Array.isArray(many), true);
+  check(
+    `js   ${label} typing without awaiting ready`,
+    typeKeys(createTypingContext('Devanagari'), TYPING_INPUT),
+    out
+  );
 }
 
 function check(label, actual, expected) {
@@ -64,18 +87,21 @@ async function main() {
   const node_mod = await import(target('../dist/esm/node.mjs', '../src/node.ts'));
   console.log(`Runtime check (${RUNTIME}, ${USE_DIST ? 'dist' : 'source'})`);
 
+  const typing_mod = await import(target('../dist/esm/typing.mjs', '../src/typing.ts'));
+  checkSync('esm', main_mod.transliterate, typing_mod.createTypingContext);
+
   await main_mod.preloadWasm();
   await node_mod.preloadNode();
 
   for (const [text, from, to] of CASES) {
-    const expected = await main_mod.transliterate(text, from, to);
+    const expected = main_mod.transliterate(text, from, to);
     check(`wasm   ${from} -> ${to}`, await main_mod.transliterate_wasm(text, from, to), expected);
     check(`napi   ${from} -> ${to}`, await node_mod.transliterate_node(text, from, to), expected);
   }
 
   // array input (single WASM / N-API call for many texts)
   const texts = CASES.filter((c) => c[1] === 'Normal').map((c) => c[0]);
-  const expected_many = await main_mod.transliterate(texts, 'Normal', 'Devanagari');
+  const expected_many = main_mod.transliterate(texts, 'Normal', 'Devanagari');
   check(
     'wasm   many',
     (await main_mod.transliterate_wasm(texts, 'Normal', 'Devanagari')).join('|'),
@@ -104,8 +130,9 @@ async function main() {
     const cjs_wasm = require('lipilekhika/wasm');
     const cjs_node = require('lipilekhika/node');
     const cjs_typing = require('lipilekhika/typing');
-    const expected = await main_mod.transliterate(text, from, to);
-    check('js   cjs (lipilekhika)', await cjs_root.transliterate(text, from, to), expected);
+    checkSync('cjs', cjs_root.transliterate, cjs_typing.createTypingContext);
+    const expected = main_mod.transliterate(text, from, to);
+    check('js   cjs (lipilekhika)', cjs_root.transliterate(text, from, to), expected);
     check('wasm cjs (lipilekhika)', await cjs_root.transliterate_wasm(text, from, to), expected);
     check(
       'wasm cjs (lipilekhika/wasm)',
@@ -117,7 +144,7 @@ async function main() {
       await cjs_node.transliterate_node(text, from, to),
       expected
     );
-    const typed = await emulateTyping(cjs_typing.createTypingContext, TYPING_INPUT, 'Devanagari');
+    const typed = typeKeys(cjs_typing.createTypingContext('Devanagari'), TYPING_INPUT);
     check(
       'napi cjs typing',
       await emulateTyping(cjs_node.createTypingContext, TYPING_INPUT, 'Devanagari'),
@@ -142,8 +169,7 @@ async function main() {
   }
 
   // typing: JS context vs N-API context
-  const typing_mod = await import(target('../dist/esm/typing.mjs', '../src/typing.ts'));
-  const typed_js = await emulateTyping(typing_mod.createTypingContext, TYPING_INPUT, 'Devanagari');
+  const typed_js = typeKeys(typing_mod.createTypingContext('Devanagari'), TYPING_INPUT);
   check(
     'napi   typing',
     await emulateTyping(node_mod.createTypingContext, TYPING_INPUT, 'Devanagari'),
@@ -224,7 +250,7 @@ parentPort.postMessage({
 async function isolated(mode) {
   const [text, from, to] = CASES[0];
   const { transliterate } = await import(target('../dist/esm/index.mjs', ''));
-  const expected = await transliterate(text, from, to);
+  const expected = transliterate(text, from, to);
   let actual;
   let loaded = 'file';
   if (mode === 'shared load') {

@@ -15,10 +15,6 @@
   let textarea_typing_context = $derived(createTypingContext($typing_script_atom));
 
   let typing_modal_open = $state(false);
-
-  $effect(() => {
-    textarea_typing_context.ready;
-  });
 </script>
 
 <div class="mb-3 flex items-center justify-between">

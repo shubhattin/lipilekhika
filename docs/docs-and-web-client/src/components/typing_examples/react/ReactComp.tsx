@@ -1,4 +1,4 @@
-import { useState, useMemo, useEffect } from 'react';
+import { useState, useMemo } from 'react';
 import { SCRIPT_LIST, type ScriptListType } from 'lipilekhika';
 import {
   createTypingContext,
@@ -11,12 +11,6 @@ export default function ReactComp() {
   const [script, setScript] = useState<ScriptListType>('Devanagari');
 
   const ctx = useMemo(() => createTypingContext(script), [script]);
-
-  // Eagerly trigger preloading by accessing contexts
-  // to avoid lazy evaluation of `useMemo`
-  useEffect(() => {
-    ctx.ready;
-  }, [ctx]);
 
   return (
     <div className="mx-auto max-w-[700px] p-8 font-sans">

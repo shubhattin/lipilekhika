@@ -7,7 +7,7 @@ import { parse } from 'yaml';
 import type { script_input_name_type } from '../../utils/lang_list/script_normalization';
 import { TestDataTypeSchema } from '../test_commons';
 import { VEDIC_SVARAS } from '../helpers';
-import { transliterate as transliterate_js, preloadScriptData } from '../../index';
+import { transliterate as transliterate_js } from '../../index';
 // import { transliterate_node } from '../../node';
 // import { transliterate_wasm } from '../../index_wasm';
 
@@ -45,8 +45,6 @@ describe('Transliteration', () => {
     const test_data = TestDataTypeSchema.array().parse(parse(fs.readFileSync(filePath, 'utf8')));
     describe('⚙️ ' + relativePath.split('/').splice(-1, 1).join('/').split('.')[0], async () => {
       for (const test_data_item of test_data) {
-        preloadScriptData(test_data_item.from as script_input_name_type);
-        preloadScriptData(test_data_item.to as script_input_name_type);
         const input1 = test_data_item.input;
         const result = await transliterate_fn(
           input1,

@@ -19,11 +19,11 @@ const ctx = createTypingContext('Devanagari');
 
 A new context should be created for a new typing script.Returns a closure which has these methods:
 
-- `ready` : Await once, then use `takeKeyInput` for best typing latency.
 - `clearContext` : Clears all internal states and contexts
 - `takeKeyInput` : Accepts character-by-character input and returns the diff
 - `updateUseNativeNumerals` : Updates the use of native numerals in transliteration/typing
 - `updateIncludeInherentVowel` : Updates the include inherent vowel in transliteration/typing
+- `ready` : <Badge text="Deprecated" variant="caution" /> an already resolved promise, the context is ready as soon as it is created. {/* TODO before release: remove "(the next release)" */}From 2.0 (the next release); in 1.x await it once before the first `takeKeyInput`. The context of `lipilekhika/node` (N-API) still loads its native binding asynchronously: await its `ready` before the first key
 
 ### Custom Typing Options
 
@@ -51,7 +51,7 @@ Returns the sequential character array (krama) for a script with type informatio
 ```ts
 import { getScriptKramaData } from 'lipilekhika/typing';
 
-const kramaData = await getScriptKramaData('Devanagari');
+const kramaData = getScriptKramaData('Devanagari');
 // Returns: [text: string, type: 'svara' | 'vyanjana' | 'anya' | 'mAtrA'][]
 // Example: [['अ', 'svara'], ['आ', 'svara'], ['क', 'vyanjana'], ...]
 ```
@@ -59,10 +59,8 @@ const kramaData = await getScriptKramaData('Devanagari');
 This function can be used to compare character sets across scripts:
 
 ```ts
-const [devanagariKrama, teluguKrama] = await Promise.all([
-  getScriptKramaData('Devanagari'),
-  getScriptKramaData('Telugu')
-]);
+const devanagariKrama = getScriptKramaData('Devanagari');
+const teluguKrama = getScriptKramaData('Telugu');
 
 // Compare corresponding characters
 console.log(devanagariKrama[0]); // ['अ', 'svara']
@@ -76,7 +74,7 @@ Returns detailed typing mappings for a script, including keyboard shortcuts for 
 ```ts
 import { getScriptTypingDataMap } from 'lipilekhika/typing';
 
-const typingMap = await getScriptTypingDataMap('Telugu');
+const typingMap = getScriptTypingDataMap('Telugu');
 
 // Returns an object with:
 // - common_krama_map: Common characters with keyboard mappings
@@ -89,4 +87,4 @@ This function is primarily useful for:
 - Showing keyboard shortcuts to users
 - Creating visual typing guides
 
-<Badge text="Note" variant="note" /> : Both functions exclude the `Normal` script and will throw an error if called with it.
+<Badge text="Note" variant="note" /> : Both functions exclude the `Normal` script and will throw an error if called with it. {/* TODO before release: remove "(the next release)" */}In JavaScript they are synchronous from 2.0 (the next release), in 1.x they return a promise.

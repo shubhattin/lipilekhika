@@ -73,8 +73,8 @@ import RootLayout from '$components/typing_examples/ExampleRootLayout.astro';
         if (typeof next === 'string' && next.length > 0) resetContexts(next);
       });
 
-      textarea.addEventListener('beforeinput', async (e) => {
-        await handleTypingBeforeInputEvent(ctx, e, (newValue) => {
+      textarea.addEventListener('beforeinput', (e) => {
+        handleTypingBeforeInputEvent(ctx, e, (newValue) => {
           textarea.value = newValue;
         });
       });

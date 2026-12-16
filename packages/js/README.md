@@ -19,7 +19,7 @@
 - 🔧 **Native N-API Module** — Near-native Rust performance for Node.js/Bun/Deno
 - 🎯 **Highly Customizable** — Fine-tune transliteration with custom options
 - 🌍 **Universal Runtime** — Works in Node.js, browsers, Deno, Bun, and more
-- 🪶 **Lightweight** — Only 7 KB gzipped
+- 🪶 **Lightweight & Offline** — ~23 KB gzipped (~20 KB brotli) with the data of all scripts built in: no network requests, synchronous API
 
 ## ⚡ Performance
 
@@ -49,17 +49,19 @@ yarn add lipilekhika
 ```typescript
 import { transliterate } from 'lipilekhika';
 
-// Transliterate from Normal script to Devanagari
-const result = await transliterate('na jAyatE mriyatE vA', 'Normal', 'Devanagari');
+// Transliterate from Normal script to Devanagari (synchronous)
+const result = transliterate('na jAyatE mriyatE vA', 'Normal', 'Devanagari');
 console.log(result); // न जायते म्रियते वा
 ```
+
+The data of all scripts is part of the package, so `transliterate` and the typing API are synchronous and make no network request (each script's data is read on its first use). Upgrading from 1.x? See [Migrating to 2.0](#-migrating-to-20).
 
 ### With Custom Options
 
 ```typescript
 import { transliterate } from 'lipilekhika';
 
-const result = await transliterate('गङ्गा', 'Devanagari', 'Gujarati', {
+const result = transliterate('गङ्गा', 'Devanagari', 'Gujarati', {
   'brahmic_to_brahmic:replace_pancham_varga_varna_with_anusvAra': true
 });
 console.log(result); // ગંગા (instead of ગઙ્ગા)
@@ -81,33 +83,7 @@ console.log(result); // ગંગા (instead of ગઙ્ગા)
 - `to: ScriptLangType` — Target script/language
 - `options?: TransliterationOptions` — Custom transliteration options
 
-**Returns:** `Promise<TransliterateOutput<T>>` — `string` when `text` is a string, `string[]` when `text` is an array
-
-</details>
-
-<details>
-<summary><strong><code>preloadScriptData(name)</code></strong> — Preload script data to avoid fetch latency</summary>
-
-**Parameters:**
-
-- `name: ScriptLangType` — Script/language name to preload
-
-**Returns:** `Promise<ScriptData>`
-
-**Note:** Useful in browsers to avoid initial loading delay.
-
-</details>
-
-<details>
-<summary><strong><code>preloadAllScriptData()</code></strong> — Preload all script data and typing maps upfront</summary>
-
-<!-- TODO before release: remove this note -->
-
-_Available from the next release (after 1.1.0)._
-
-**Returns:** `Promise<void>`
-
-**Note:** Loads all supported scripts and shared typing maps in parallel, eliminating lazy-loading latency for subsequent transliteration and typing calls.
+**Returns:** `TransliterateOutput<T>` (synchronously) — `string` when `text` is a string, `string[]` when `text` is an array
 
 </details>
 
@@ -119,7 +95,14 @@ _Available from the next release (after 1.1.0)._
 - `from: ScriptLangType` — Source script/language
 - `to: ScriptLangType` — Target script/language
 
-**Returns:** `Promise<string[]>`
+**Returns:** `string[]`
+
+</details>
+
+<details>
+<summary><strong><code>getSchwaStatusForScript(script)</code></strong> — Whether a script writes an inherent vowel (schwa)</summary>
+
+**Returns:** `boolean | null` — `null` for the non-Brahmic scripts
 
 </details>
 
@@ -254,8 +237,8 @@ const ctx = createTypingContext('Telugu');
 
 **Returns:** `TypingContext` with:
 
-- `ready: Promise<void>` — Await before using (ensures script data loaded). With `handleTypingBeforeInputEvent`, keys typed before it resolves are shown as typed and transliterated once it does: create the context early and await `ready` before the user can type to avoid this. A React controlled input (`value`) also needs `onChange`, as these keys are inserted by the browser
-- `takeKeyInput(char: string)` — Process character input and return diff
+- `takeKeyInput(char: string)` — Process character input and return diff (usable right away: the context is ready as soon as it is created)
+- `ready: Promise<void>` — _Deprecated_, an already resolved promise (no need to await it); kept for code written for 1.x and for the N-API context of `lipilekhika/node`
 - `clearContext()` — Clear internal state
 - `updateUseNativeNumerals(value: boolean)` — Update numeral preference
 - `updateIncludeInherentVowel(value: boolean)` — Update inherent vowel inclusion
@@ -271,6 +254,8 @@ const ctx = createTypingContext('Telugu');
 - `event: InputEvent` — The beforeinput event
 - `callback?: (newValue: string) => void` — Called with updated value
 - `enabled?: boolean` — `false` lets the input through as it is (default: `true`)
+
+**Returns:** `void` — the key is handled synchronously, within the event
 
 </details>
 
@@ -292,11 +277,11 @@ Handles keyboard events (Arrow keys, Esc, etc.) to clear context appropriately.
 import { getScriptKramaData, getScriptTypingDataMap } from 'lipilekhika/typing';
 
 // Get sequential character array (krama) for a script
-const kramaData = await getScriptKramaData('Devanagari');
+const kramaData = getScriptKramaData('Devanagari');
 // Returns: [['ॐ', 'anya'], ['अ', 'svara'], ['', 'mAtrA'], ...] (`[text, type]` in krama order)
 
 // Get detailed typing mappings for a script
-const typingMap = await getScriptTypingDataMap('Telugu');
+const typingMap = getScriptTypingDataMap('Telugu');
 // Useful for building typing helper UIs
 ```
 
@@ -309,7 +294,7 @@ const typingMap = await getScriptTypingDataMap('Telugu');
 <script type="module">
   import { transliterate } from 'https://cdn.jsdelivr.net/npm/lipilekhika/dist/esm/index.mjs';
 
-  const text = await transliterate('namaste', 'Normal', 'Devanagari');
+  const text = transliterate('namaste', 'Normal', 'Devanagari');
   console.log(text); // नमस्ते
 </script>
 ```
@@ -322,11 +307,25 @@ const typingMap = await getScriptTypingDataMap('Telugu');
 ```html
 <script src="https://cdn.jsdelivr.net/npm/lipilekhika"></script>
 <script>
-  lipilekhika.transliterate('namaste', 'Normal', 'Devanagari').then((text) => console.log(text)); // नमस्ते
+  console.log(lipilekhika.transliterate('namaste', 'Normal', 'Devanagari')); // नमस्ते
 </script>
 ```
 
+The UMD build is standalone: the data of all scripts is in the file, it fetches nothing.
+
 </details>
+
+## 🔀 Migrating to 2.0
+
+2.0 embeds the script data in the package (ESM, CommonJS and UMD) and makes the pure JS API synchronous:
+
+- `transliterate`, `getAllOptions`, `getSchwaStatusForScript` and, from `lipilekhika/typing`, `getScriptKramaData`, `getScriptInputTexts`, `getScriptTypingDataMap` return their value instead of a promise. `await` on them still works, `.then(...)` does not: use the value directly. Errors are thrown, not rejected
+- `preloadScriptData` and `preloadAllScriptData` are removed: there is nothing to load
+- `createTypingContext` is ready when it is created; `ctx.ready` is deprecated (an already resolved promise)
+- `handleTypingBeforeInputEvent` / `handleTypingInputEvent` return `void`, not a promise
+- Unchanged and still async: `transliterate_wasm` / `preloadWasm` / `initWasm` and `lipilekhika/node` (`transliterate_node`, `preloadNode`, its `createTypingContext` with `ready`)
+
+See the [changelog](./CHANGELOG.md) for the details.
 
 ---
 

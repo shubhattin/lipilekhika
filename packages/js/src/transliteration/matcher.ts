@@ -211,7 +211,7 @@ function scan_longest_match_with_ta_ext_skip(
         let ta_ext_index = ta_ext_match_with_superscript(
           ctx,
           halant,
-          ctx.text_to_krama_map[match_index][2]!,
+          next_cps,
           char_to_search,
           end_index
         );
@@ -299,7 +299,7 @@ function scan_longest_match(
         let ta_ext_index = ta_ext_match_with_superscript(
           ctx,
           halant,
-          ctx.text_to_krama_map[match_index][2]!,
+          next_cps,
           char_to_search,
           end_index
         );

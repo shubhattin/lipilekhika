@@ -28,7 +28,6 @@ import {
   LIST_KIND_VYANJANA,
   ensureTypingMapLoaded,
   getScriptData,
-  getScriptDataSync,
   type ScriptData
 } from '../utils/get_script_data';
 import type { script_list_type } from '../utils/lang_list';
@@ -686,8 +685,8 @@ export const transliterate_text_core_generic = (
   };
 };
 
-/** Async version for general use */
-export const transliterate_text = async (
+/** Transliterates `text`, getting the script data of both scripts (built on first use) */
+export const transliterate_text = (
   text: string,
   from_script_name: script_list_type,
   to_script_name: script_list_type,
@@ -698,14 +697,8 @@ export const transliterate_text = async (
   if (typing_mode && from_script_name !== 'Normal') {
     throw new Error('Typing mode is only supported with Normal script as the input');
   }
-  let from_script_data = getScriptDataSync(from_script_name);
-  let to_script_data = getScriptDataSync(to_script_name);
-  if (from_script_data === undefined || to_script_data === undefined) {
-    [from_script_data, to_script_data] = await Promise.all([
-      getScriptData(from_script_name),
-      getScriptData(to_script_name)
-    ]);
-  }
+  const from_script_data = getScriptData(from_script_name);
+  const to_script_data = getScriptData(to_script_name);
   // Keep only the custom options active for this script pair and flatten the rules of the
   // enabled ones into one list: the core reads these, not the input options.
   const { trans_options: active_resolved_trans_options, custom_rules: resolved_custom_rules } =
@@ -715,14 +708,14 @@ export const transliterate_text = async (
     (typing_mode || active_resolved_trans_options['normal_to_all:use_typing_chars'] === true) &&
     !to_script_data.typing_loaded
   ) {
-    await ensureTypingMapLoaded(to_script_data);
+    ensureTypingMapLoaded(to_script_data);
   }
   if (
     to_script_name === 'Normal' &&
     active_resolved_trans_options['all_to_normal:preserve_specific_chars'] === true &&
     !from_script_data.typing_loaded
   ) {
-    await ensureTypingMapLoaded(from_script_data);
+    ensureTypingMapLoaded(from_script_data);
   }
   return transliterate_text_core(
     text,
