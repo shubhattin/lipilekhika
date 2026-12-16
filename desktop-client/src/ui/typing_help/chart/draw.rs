@@ -69,6 +69,8 @@ const KEY_FILL: Rgb = hex(0xf4f4f5);
 const KEY_BORDER: Rgb = hex(0xa1a1aa);
 
 const UI_FONT: &str = "Noto Sans";
+/// below it a group's hint is left out
+const MIN_HINT_SIZE: f32 = 5.5;
 
 /// The fonts and the glyph cache, shared by every chart (made once, on the first chart)
 struct Engine {
@@ -395,13 +397,17 @@ fn draw_label(c: &mut Canvas, d: &DrawCtx, t: &PlacedText, x: f32, y: f32) {
         y + 9.,
         Align::Left,
       );
+      // the hint stays over its own group: smaller when it is a little too long, else left out
       if let Some(hint) = t.hint {
-        c.text(
-          &Text::new(hint, UI_FONT, 7.).color(MUTED),
-          x + 5. + w + 4.,
-          y + 9.,
-          Align::Left,
-        );
+        let size = c.fit(Text::new(hint, UI_FONT, 7.), t.w - (5. + w + 4.));
+        if size >= MIN_HINT_SIZE {
+          c.text(
+            &Text::new(hint, UI_FONT, size).color(MUTED),
+            x + 5. + w + 4.,
+            y + 9.,
+            Align::Left,
+          );
+        }
       }
     }
     TextKind::Varga => {
@@ -430,10 +436,17 @@ fn draw_label(c: &mut Canvas, d: &DrawCtx, t: &PlacedText, x: f32, y: f32) {
 /// One line of small text, dropping the items which do not fit
 fn fit_list(c: &mut Canvas, items: &[String], family: &str, size: f32, max_width: f32) -> String {
   let mut shown: Vec<&str> = vec![];
-  for item in items {
+  for (i, item) in items.iter().enumerate() {
     let mut next = shown.clone();
     next.push(item);
-    if c.measure(&Text::new(&next.join("  "), family, size)) > max_width {
+    // room for the " …" too while more items are left
+    let more = if i + 1 < items.len() { " …" } else { "" };
+    if c.measure(&Text::new(
+      &format!("{}{more}", next.join("  ")),
+      family,
+      size,
+    )) > max_width
+    {
       break;
     }
     shown = next;

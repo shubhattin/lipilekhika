@@ -152,8 +152,13 @@ class ChartRenderer(private val assets: AssetManager) {
                 val p = textPaint(ui, 8.5f, bold = true)
                 canvas.drawText(t.text, x + 5f, y + 9f, p)
                 val w = p.measureText(t.text)
+                // the hint stays over its own group: smaller when it is a little too long, else
+                // left out
                 t.hint?.let {
-                    canvas.drawText(it, x + 5f + w + 4f, y + 9f, textPaint(ui, 7f, MUTED))
+                    val size = fit(it, ui, 7f, t.w - (5f + w + 4f))
+                    if (size >= MIN_HINT_SIZE) {
+                        canvas.drawText(it, x + 5f + w + 4f, y + 9f, textPaint(ui, size, MUTED))
+                    }
                 }
             }
             TextKind.VARGA -> {
@@ -176,8 +181,10 @@ class ChartRenderer(private val assets: AssetManager) {
     /** One line of small text, dropping the items which do not fit */
     private fun fitList(items: List<String>, paint: Paint, maxWidth: Float): String {
         val shown = mutableListOf<String>()
-        for (item in items) {
-            if (paint.measureText((shown + item).joinToString("  ")) > maxWidth) break
+        for ((i, item) in items.withIndex()) {
+            // room for the " …" too while more items are left
+            val more = if (i < items.size - 1) " …" else ""
+            if (paint.measureText((shown + item).joinToString("  ") + more) > maxWidth) break
             shown += item
         }
         if (shown.isEmpty()) return items.firstOrNull() ?: ""
@@ -418,6 +425,8 @@ class ChartRenderer(private val assets: AssetManager) {
         max(contentHeight(page), ex.chart.paper.width * 0.5f)
 
     /** The pages as bitmaps: the image, or each page of the PDF (for the preview) */
+    // one chart at a time: the paints are shared
+    @Synchronized
     fun bitmaps(full: HelpLayout, ex: ExportOptions, scale: Float): List<Bitmap> {
         val (layout, blocks) = prepare(full, ex)
         return when (ex.format) {
@@ -436,6 +445,7 @@ class ChartRenderer(private val assets: AssetManager) {
     }
 
     /** The chart as the file to save: a PNG, or a PDF with its text as text */
+    @Synchronized
     fun render(full: HelpLayout, ex: ExportOptions): ByteArray =
         when (ex.format) {
             ChartFormat.PNG -> {
@@ -477,5 +487,8 @@ class ChartRenderer(private val assets: AssetManager) {
 
     private companion object {
         const val MAX_PIXELS = 16_000_000f
+
+        /** below it a group's hint is left out */
+        const val MIN_HINT_SIZE = 5.5f
     }
 }

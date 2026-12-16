@@ -61,6 +61,9 @@ export function fontFamilyOf(cls: string) {
 
 type Ctx = CanvasRenderingContext2D;
 
+/** below it a group's hint is left out */
+const MIN_HINT_SIZE = 5.5;
+
 const font = (size: number, family: string, weight = 400) => `${weight} ${size}px ${family}`;
 
 /** Sets the font at `size`, or smaller so that the text fits in `max_width` */
@@ -121,9 +124,13 @@ function drawText(d: DrawCtx, t: PlacedText, x: number, y: number) {
     ctx.fillText(t.text, x + 5, y + 9);
     if (t.hint) {
       const w = ctx.measureText(t.text).width;
-      ctx.fillStyle = MUTED;
-      ctx.font = font(7, UI_FONT);
-      ctx.fillText(t.hint, x + 5 + w + 4, y + 9);
+      // the hint stays over its own group: smaller when it is a little too long, else left out
+      const room = (t.w ?? Infinity) - (5 + w + 4);
+      const size = fitFont(ctx, t.hint, UI_FONT, 7, room);
+      if (size >= MIN_HINT_SIZE) {
+        ctx.fillStyle = MUTED;
+        ctx.fillText(t.hint, x + 5 + w + 4, y + 9);
+      }
     }
   } else {
     const mid = y + (t.h ?? 0) / 2;
@@ -144,8 +151,9 @@ function drawText(d: DrawCtx, t: PlacedText, x: number, y: number) {
 /** One line of small text, dropping the items which do not fit */
 function fitList(ctx: Ctx, items: string[], max_width: number) {
   const shown: string[] = [];
-  for (const item of items) {
-    const next = [...shown, item].join('  ');
+  for (const [i, item] of items.entries()) {
+    // room for the " …" too while more items are left
+    const next = [...shown, item].join('  ') + (i < items.length - 1 ? ' …' : '');
     if (ctx.measureText(next).width > max_width) break;
     shown.push(item);
   }

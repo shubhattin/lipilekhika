@@ -190,6 +190,8 @@ data class PlacedText(
     val tone: ToneId,
     /** the varga name is centered on its row */
     val h: Float = 0f,
+    /** the width of the group under a group title, its hint stays in it */
+    val w: Float = Float.POSITIVE_INFINITY,
 )
 
 /** A piece of the chart which is never split between pages */
@@ -246,7 +248,9 @@ private class GroupBox(
     val height = titleH + rows * (cellH + CELL_GAP) - CELL_GAP
 
     fun place(x: Float, y: Float, cells: MutableList<PlacedCell>, texts: MutableList<PlacedText>) {
-        if (titleH > 0f) texts += PlacedText(x, y, TextKind.GROUP, group.title, group.hint, tone)
+        if (titleH > 0f) {
+            texts += PlacedText(x, y, TextKind.GROUP, group.title, group.hint, tone, w = width)
+        }
         group.cells.forEachIndexed { i, cell ->
             cells +=
                 PlacedCell(

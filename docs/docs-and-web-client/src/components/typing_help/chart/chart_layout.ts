@@ -155,6 +155,8 @@ export type PlacedText = {
   tone: ToneId;
   /** the varga name is centered on its row */
   h?: number;
+  /** the width of the group under a group title, its hint stays in it */
+  w?: number;
 };
 
 /** A piece of the chart which is never split between pages */
@@ -191,8 +193,9 @@ export const cellPitch = (paper: PaperSize) =>
 /** The cards of a group in rows, as even as they can be (18 svaras: 2 rows of 9) */
 const gridCols = (group: Group, max: number) => {
   if (group.columns) return group.columns;
-  const rows = Math.ceil(group.cells.length / max);
-  return Math.ceil(group.cells.length / rows);
+  const n = Math.max(1, group.cells.length);
+  const rows = Math.ceil(n / max);
+  return Math.ceil(n / rows);
 };
 
 type GroupBox = { width: number; height: number; place: (x: number, y: number) => Block };
@@ -217,7 +220,19 @@ function groupBox(
     place: (x, y) => ({
       height: 0,
       gap_before: 0,
-      texts: with_title ? [{ x, y, kind: 'group', text: group.title, hint: group.hint, tone }] : [],
+      texts: with_title
+        ? [
+            {
+              x,
+              y,
+              kind: 'group',
+              text: group.title,
+              hint: group.hint,
+              tone,
+              w: cols * pitch - CELL_GAP
+            }
+          ]
+        : [],
       cells: group.cells.map((cell, i) => ({
         x: x + (i % cols) * pitch,
         y: y + title_h + Math.floor(i / cols) * (h + CELL_GAP),

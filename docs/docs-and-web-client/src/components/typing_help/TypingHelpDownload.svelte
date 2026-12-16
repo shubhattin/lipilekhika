@@ -51,10 +51,10 @@
   let busy = $state<'download' | 'preview' | null>(null);
   let error = $state<string | null>(null);
 
-  // the alternates option follows the checkbox of the typing help until the menu is opened
+  // the alternates option follows the checkbox of the typing help (only when the checkbox
+  // changes, so a choice made in the menu stays for the preview and the download)
   $effect(() => {
-    const value = show_alternates;
-    if (!open) alternates = value;
+    alternates = show_alternates;
   });
 
   let layout = $state<Layout | null>(null);
@@ -100,13 +100,16 @@
   });
 
   async function download() {
-    if (!layout || busy) return;
+    // the layout and the options as they are now: the script can change while it draws
+    const current = layout;
+    if (!current || busy) return;
     busy = 'download';
     error = null;
     try {
       const draw = await import('./chart/draw');
-      const blob = await draw.renderChart(layout, chartOptions(draw));
-      draw.downloadBlob(blob, chartFileName(layout, format));
+      const options = chartOptions(draw);
+      const blob = await draw.renderChart(current, options);
+      draw.downloadBlob(blob, chartFileName(current, options.format));
       open = false;
       preview_open = false;
     } catch (err) {
@@ -127,19 +130,25 @@
   $effect(() => {
     if (!preview_open) clearPreview();
   });
+  // the preview's images when the typing help closes with the preview open
+  $effect(() => () => {
+    preview?.urls.forEach((url) => URL.revokeObjectURL(url));
+  });
 
   async function showPreview() {
-    if (!layout || busy) return;
+    const current = layout;
+    if (!current || busy) return;
     busy = 'preview';
     error = null;
     try {
       const draw = await import('./chart/draw');
-      const blobs = await draw.renderPreview(layout, chartOptions(draw));
+      const options = chartOptions(draw);
+      const blobs = await draw.renderPreview(current, options);
       clearPreview();
       preview = {
         urls: blobs.map((b) => URL.createObjectURL(b)),
-        name: chartFileName(layout, format),
-        format
+        name: chartFileName(current, options.format),
+        format: options.format
       };
       open = false;
       preview_open = true;

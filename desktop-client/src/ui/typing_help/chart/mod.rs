@@ -347,6 +347,8 @@ pub struct PlacedText {
   pub tone: ToneId,
   /// the varga name is centered on its row
   pub h: f32,
+  /// the width of the group under a group title, its hint stays in it
+  pub w: f32,
 }
 
 /// A piece of the chart which is never split between pages
@@ -435,6 +437,7 @@ impl GroupBox<'_> {
         hint: self.group.hint,
         tone: self.tone,
         h: 0.,
+        w: self.width,
       });
     }
     for (i, cell) in self.group.cells.iter().enumerate() {
@@ -525,6 +528,7 @@ fn vyanjana_blocks(title: &str, groups: &[&Group], opts: &ChartOptions) -> Vec<B
       hint: group.hint,
       tone: ToneId::Rose,
       h: gbox.height,
+      w: f32::INFINITY,
     });
     y += gbox.height + CELL_GAP;
   }
@@ -578,6 +582,7 @@ pub fn chart_blocks(layout: &Layout, opts: &ChartOptions) -> Vec<Block> {
         hint: section.hint,
         tone: tone_id_of(section.id, section.groups.first().map_or("", |g| g.id)),
         h: 0.,
+        w: f32::INFINITY,
       },
     );
     first.gap_before = if blocks.is_empty() { 0. } else { SECTION_GAP };

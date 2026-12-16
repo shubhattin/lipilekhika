@@ -150,6 +150,8 @@ impl TypingHelp {
     }
     self.chart.open = false;
     self.chart.error = None;
+    // busy from the save dialog on, so a second click starts nothing
+    self.chart.busy = Some(Busy::Download);
     cx.notify();
     let (layout, ex) = (self.layout.clone(), self.chart_options());
     let dir = dirs::download_dir()
@@ -159,12 +161,12 @@ impl TypingHelp {
     let rx = cx.prompt_for_new_path(&dir, Some(&self.chart_file_name()));
     cx.spawn_in(window, async move |this, cx| {
       let Ok(Ok(Some(path))) = rx.await else {
+        let _ = this.update(cx, |this, cx| {
+          this.chart.busy = None;
+          cx.notify();
+        });
         return;
       };
-      let _ = this.update(cx, |this, cx| {
-        this.chart.busy = Some(Busy::Download);
-        cx.notify();
-      });
       let result = cx
         .background_executor()
         .spawn(async move {

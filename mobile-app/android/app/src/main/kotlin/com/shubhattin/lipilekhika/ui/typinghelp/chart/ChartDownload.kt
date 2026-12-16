@@ -52,6 +52,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -67,6 +68,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.shubhattin.lipilekhika.ui.theme.LocalLipiColors
 import com.shubhattin.lipilekhika.ui.typinghelp.HelpLayout
+import com.shubhattin.lipilekhika.ui.typinghelp.loadLayout
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -145,18 +147,20 @@ fun ChartDownload(
     val scope = rememberCoroutineScope()
     val renderer = remember { ChartRenderer(context.assets) }
 
-    // what the file picker saves, when it comes back
-    var pending by remember { mutableStateOf<Pair<HelpLayout, ExportOptions>?>(null) }
+    // what the file picker saves when it comes back, kept as text: the activity is made again
+    // when the phone turns while the picker is open
+    var pending by rememberSaveable { mutableStateOf<ArrayList<String>?>(null) }
     val save: (android.net.Uri?) -> Unit = save@{ uri ->
-        val (chartLayout, ex) = pending ?: return@save
+        val saved = pending ?: return@save
         pending = null
         if (uri == null) return@save
+        val (script, compare, ex) = decodePending(saved)
         state.busy = Busy.DOWNLOAD
         scope.launch {
             val ok =
                 withContext(Dispatchers.Default) {
                     runCatching {
-                        val bytes = renderer.render(chartLayout, ex)
+                        val bytes = renderer.render(loadLayout(script, compare), ex)
                         context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
                             ?: error("no output")
                     }
@@ -189,8 +193,9 @@ fun ChartDownload(
 
     fun download() {
         val chartLayout = layout ?: return
+        if (state.busy != null) return
         val ex = options()
-        pending = chartLayout to ex
+        pending = encodePending(chartLayout.script, chartLayout.compare, ex)
         state.open = false
         val name = chartFileName(chartLayout.script, chartLayout.compare, ex.format)
         when (ex.format) {
@@ -201,6 +206,7 @@ fun ChartDownload(
 
     fun preview() {
         val chartLayout = layout ?: return
+        if (state.busy != null) return
         val ex = options()
         state.busy = Busy.PREVIEW
         scope.launch {
@@ -235,10 +241,11 @@ fun ChartDownload(
         )
     }
     state.preview?.let { shown ->
-        // closing the preview goes back to the menu, a download from it closes both
+        // closing the preview goes back to the menu, a download from it closes both (the
+        // bitmaps are left to the garbage collector: recycled here, the dialog could still draw
+        // them once)
         fun close(reopen: Boolean) {
             state.preview = null
-            shown.bitmaps.forEach { it.recycle() }
             if (reopen) state.open = true
         }
         ChartPreviewDialog(
@@ -251,6 +258,34 @@ fun ChartDownload(
         )
     }
 }
+
+private fun encodePending(script: String, compare: String?, ex: ExportOptions) =
+    arrayListOf(
+        script,
+        compare ?: "",
+        ex.chart.mode.name,
+        ex.chart.alternates.toString(),
+        ex.chart.paper.name,
+        ex.format.name,
+        ex.theme.name,
+        ex.parts.joinToString(","),
+    )
+
+private fun decodePending(saved: List<String>): Triple<String, String?, ExportOptions> =
+    Triple(
+        saved[0],
+        saved[1].ifEmpty { null },
+        ExportOptions(
+            ChartOptions(
+                ChartMode.valueOf(saved[2]),
+                saved[3].toBoolean(),
+                PaperSize.valueOf(saved[4]),
+            ),
+            ChartFormat.valueOf(saved[5]),
+            ChartTheme.valueOf(saved[6]),
+            saved[7].split(",").filter { it.isNotEmpty() }.toSet(),
+        ),
+    )
 
 /** Two choices side by side, like the web app's segmented control */
 @Composable

@@ -697,7 +697,15 @@ fun SpellingsInfoDialog(script: String, compare: String, onDismiss: () -> Unit) 
                                     fontFamily = scriptFont(compare),
                                     fontWeight = FontWeight.SemiBold,
                                 )
-                            else AltKey(spelling)
+                            else
+                                Text(
+                                    spelling,
+                                    Modifier.clip(MaterialTheme.shapes.small)
+                                        .border(1.dp, colors.border, MaterialTheme.shapes.small)
+                                        .padding(horizontal = 5.dp),
+                                    fontFamily = scriptFont(compare),
+                                    color = colors.mutedForeground,
+                                )
                         }
                         Text("→", color = colors.mutedForeground)
                         Text(
