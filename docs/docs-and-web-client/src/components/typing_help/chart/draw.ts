@@ -405,18 +405,25 @@ async function pdfImage(canvas: HTMLCanvasElement): Promise<PdfImage> {
   return { width, height, filter: 'DCTDecode', data: new Uint8Array(await jpeg.arrayBuffer()) };
 }
 
-/** The chart of the layout as a PNG or a PDF file */
-export async function renderChart(full_layout: Layout, opts: ExportOptions): Promise<Blob> {
+async function prepare(full_layout: Layout, opts: ExportOptions) {
   const layout = selectGroups(full_layout, opts.parts);
   const blocks = chartBlocks(layout, opts);
   await loadFonts(layout, opts);
   const palette = (tone: ToneId) => (opts.theme === 'mono' ? MONO : COLORS[tone]);
-  const d_opts = { layout, opts, palette };
+  return { blocks, d_opts: { layout, opts, palette } };
+}
+
+/** The image is all of the chart on one page, as long as it needs to be */
+const imageHeight = (page: Page, paper: ExportOptions['paper']) =>
+  Math.max(contentHeight(page), PAPER[paper].width * 0.5);
+
+/** The chart of the layout as a PNG or a PDF file */
+export async function renderChart(full_layout: Layout, opts: ExportOptions): Promise<Blob> {
+  const { blocks, d_opts } = await prepare(full_layout, opts);
 
   if (opts.format === 'png') {
     const [page] = paginate(blocks);
-    const height = Math.max(contentHeight(page), PAPER[opts.paper].width * 0.5);
-    return toBlob(pageCanvas(d_opts, page, 0, 1, height, 3), 'image/png');
+    return toBlob(pageCanvas(d_opts, page, 0, 1, imageHeight(page, opts.paper), 3), 'image/png');
   }
 
   const { width, height } = PAPER[opts.paper];
@@ -426,14 +433,37 @@ export async function renderChart(full_layout: Layout, opts: ExportOptions): Pro
   for (let i = 0; i < pages.length; i++) {
     images.push(await pdfImage(pageCanvas(d_opts, pages[i], i, pages.length, height, 4)));
   }
-  const title = layout.compare
-    ? `${layout.script} - ${layout.compare} chart`
-    : `${layout.script} typing chart`;
+  const title = d_opts.layout.compare
+    ? `${d_opts.layout.script} - ${d_opts.layout.compare} chart`
+    : `${d_opts.layout.script} typing chart`;
   const pdf = buildPdf(
     images.map((image) => ({ width, height, image })),
     { title, creator: 'Lipi Lekhika (lipilekhika.in)' }
   );
   return new Blob([pdf as BlobPart], { type: 'application/pdf' });
+}
+
+/**
+ * The chart as it will be downloaded, for the preview: the image, or each page of the PDF,
+ * drawn at screen resolution.
+ */
+export async function renderPreview(full_layout: Layout, opts: ExportOptions): Promise<Blob[]> {
+  const { blocks, d_opts } = await prepare(full_layout, opts);
+  const scale = Math.min(2, Math.max(1.5, window.devicePixelRatio || 1));
+  if (opts.format === 'png') {
+    const [page] = paginate(blocks);
+    const canvas = pageCanvas(d_opts, page, 0, 1, imageHeight(page, opts.paper), scale);
+    return [await toBlob(canvas, 'image/png')];
+  }
+  const { height } = PAPER[opts.paper];
+  const pages = paginate(blocks, height);
+  const out: Blob[] = [];
+  for (let i = 0; i < pages.length; i++) {
+    out.push(
+      await toBlob(pageCanvas(d_opts, pages[i], i, pages.length, height, scale), 'image/png')
+    );
+  }
+  return out;
 }
 
 export function downloadBlob(blob: Blob, name: string) {

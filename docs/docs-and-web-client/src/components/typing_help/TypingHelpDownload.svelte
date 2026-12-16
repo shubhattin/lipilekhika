@@ -4,11 +4,12 @@
 -->
 <script lang="ts">
   import * as Popover from '~/lib/components/ui/popover';
+  import * as Dialog from '~/lib/components/ui/dialog';
   import * as Accordion from '~/lib/components/ui/accordion';
   import { Checkbox } from '~/lib/components/ui/checkbox';
   import { Label } from '~/lib/components/ui/label';
   import { buttonVariants, Button } from '~/lib/components/ui/button';
-  import { Download, Image as ImageIcon, FileText, LoaderCircle } from 'lucide-svelte';
+  import { Download, Eye, Image as ImageIcon, FileText, LoaderCircle } from 'lucide-svelte';
   import { cn } from '~/lib/utils.js';
   import type { Layout } from './layout';
   import {
@@ -47,7 +48,7 @@
   let parts = $state<string[]>([...DEFAULT_PARTS]);
   // svelte-ignore state_referenced_locally
   let alternates = $state(show_alternates);
-  let busy = $state(false);
+  let busy = $state<'download' | 'preview' | null>(null);
   let error = $state<string | null>(null);
 
   // the alternates option follows the checkbox of the typing help until the menu is opened
@@ -86,30 +87,67 @@
     alternates = show_alternates;
   };
 
+  /** the options of the menu, for the drawing code (loaded only when it is needed) */
+  const chartOptions = (draw: typeof import('./chart/draw')) => ({
+    format,
+    theme,
+    paper,
+    parts,
+    mode,
+    alternates,
+    font: draw.fontFamilyOf(font),
+    other_font: draw.fontFamilyOf(other_font)
+  });
+
   async function download() {
     if (!layout || busy) return;
-    busy = true;
+    busy = 'download';
     error = null;
     try {
-      // the drawing code is loaded only when a chart is downloaded
-      const { renderChart, downloadBlob, fontFamilyOf } = await import('./chart/draw');
-      const blob = await renderChart(layout, {
-        format,
-        theme,
-        paper,
-        parts,
-        mode,
-        alternates,
-        font: fontFamilyOf(font),
-        other_font: fontFamilyOf(other_font)
-      });
-      downloadBlob(blob, chartFileName(layout, format));
+      const draw = await import('./chart/draw');
+      const blob = await draw.renderChart(layout, chartOptions(draw));
+      draw.downloadBlob(blob, chartFileName(layout, format));
       open = false;
+      preview_open = false;
     } catch (err) {
       console.error(err);
       error = 'Could not make the chart. Please try again.';
     } finally {
-      busy = false;
+      busy = null;
+    }
+  }
+
+  let preview_open = $state(false);
+  let preview = $state<{ urls: string[]; name: string; format: ChartFormat } | null>(null);
+
+  const clearPreview = () => {
+    preview?.urls.forEach((url) => URL.revokeObjectURL(url));
+    preview = null;
+  };
+  $effect(() => {
+    if (!preview_open) clearPreview();
+  });
+
+  async function showPreview() {
+    if (!layout || busy) return;
+    busy = 'preview';
+    error = null;
+    try {
+      const draw = await import('./chart/draw');
+      const blobs = await draw.renderPreview(layout, chartOptions(draw));
+      clearPreview();
+      preview = {
+        urls: blobs.map((b) => URL.createObjectURL(b)),
+        name: chartFileName(layout, format),
+        format
+      };
+      open = false;
+      preview_open = true;
+    } catch (err) {
+      console.error(err);
+      error = 'Could not make the preview. Please try again.';
+    } finally {
+      busy = null;
     }
   }
 </script>
@@ -180,8 +218,10 @@
       <p class="text-[11px] text-muted-foreground">
         {#if format === 'pdf'}
           {PAPER[paper].label}, {pages === 1 ? 'fits on one page' : `${pages} pages`}
+        {:else if pages === 1}
+          PNG, one page
         {:else}
-          {pages === 1 ? 'PNG, one page' : 'PNG, one long image'}
+          PNG, one long image. Choose PDF to print it on {pages} pages.
         {/if}
         {#if chosen.length < available.length}
           · {chosen.length} of {available.length} sections
@@ -261,20 +301,37 @@
     </Accordion.Root>
 
     <div class="sticky bottom-0 space-y-1.5 border-t bg-popover p-3">
-      <Button
-        class="h-8 w-full"
-        size="sm"
-        onclick={download}
-        disabled={!layout || busy || chosen.length === 0}
-      >
-        {#if busy}
-          <LoaderCircle class="size-4 animate-spin" />
-          Preparing…
-        {:else}
-          <Download class="size-4" />
-          Download {format === 'pdf' ? 'PDF' : 'image'}
-        {/if}
-      </Button>
+      <div class="flex gap-1.5">
+        <Button
+          variant="outline"
+          size="sm"
+          class="h-8 shrink-0"
+          onclick={showPreview}
+          disabled={!layout || busy !== null || chosen.length === 0}
+          title="See the chart before downloading it"
+        >
+          {#if busy === 'preview'}
+            <LoaderCircle class="size-4 animate-spin" />
+          {:else}
+            <Eye class="size-4" />
+          {/if}
+          Preview
+        </Button>
+        <Button
+          class="h-8 min-w-0 flex-1"
+          size="sm"
+          onclick={download}
+          disabled={!layout || busy !== null || chosen.length === 0}
+        >
+          {#if busy === 'download'}
+            <LoaderCircle class="size-4 animate-spin" />
+            Preparing…
+          {:else}
+            <Download class="size-4" />
+            {format === 'pdf' ? 'PDF' : 'Image'}
+          {/if}
+        </Button>
+      </div>
       {#if chosen.length === 0}
         <p class="text-[11px] text-muted-foreground">Choose at least one section.</p>
       {:else if error}
@@ -283,3 +340,48 @@
     </div>
   </Popover.Content>
 </Popover.Root>
+
+<Dialog.Root bind:open={preview_open}>
+  <Dialog.Content
+    class="flex h-[92dvh] w-[calc(100vw-1rem)] max-w-none flex-col gap-0 overflow-hidden p-0 sm:h-[90vh] sm:w-[calc(100vw-2rem)] sm:max-w-3xl"
+  >
+    <div class="border-b px-4 py-3 pr-12">
+      <Dialog.Title class="text-base font-semibold">Preview</Dialog.Title>
+      {#if preview}
+        <Dialog.Description class="truncate text-xs text-muted-foreground">
+          {preview.name}{preview.format === 'pdf' && preview.urls.length > 1
+            ? ` · ${preview.urls.length} pages`
+            : ''}
+        </Dialog.Description>
+      {/if}
+    </div>
+    <div class="min-h-0 flex-1 overflow-y-auto bg-muted/60 p-3 sm:p-5">
+      {#if preview}
+        <div class="mx-auto flex max-w-2xl flex-col gap-4">
+          {#each preview.urls as url, i (url)}
+            <img
+              src={url}
+              alt="Page {i + 1} of the chart"
+              class="w-full rounded-sm bg-white shadow-md ring-1 ring-black/5"
+            />
+          {/each}
+        </div>
+      {/if}
+    </div>
+    <div class="flex items-center justify-end gap-2 border-t px-4 py-3">
+      {#if error}
+        <p class="mr-auto text-xs text-destructive">{error}</p>
+      {/if}
+      <Dialog.Close class={buttonVariants({ variant: 'outline', size: 'sm' })}>Close</Dialog.Close>
+      <Button size="sm" onclick={download} disabled={busy !== null}>
+        {#if busy === 'download'}
+          <LoaderCircle class="size-4 animate-spin" />
+          Preparing…
+        {:else}
+          <Download class="size-4" />
+          Download {preview?.format === 'pdf' ? 'PDF' : 'image'}
+        {/if}
+      </Button>
+    </div>
+  </Dialog.Content>
+</Dialog.Root>
