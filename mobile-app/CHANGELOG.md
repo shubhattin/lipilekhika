@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Download the typing help as a chart**: the letters of a script with their keys (or side by side with the compared script), as an image or a PDF, with a preview. By default the letters a learner needs, on one A4 page; _More options_ has black & white, Letter paper and the other sections. The PDF keeps its text as text.
 - The Compare tab of the typing help shows the other spellings of the compared script under each letter (_Alternates_ toggle), mostly useful for ITRANS: `R^i` for `RRi`, `aa` for `A`, `chh` for `Ch`, `x` for `kSh`, and a few for IAST and Romanized (`r̥` for `ṛ`).
 
 ## mobile-app@v0.3.0+11

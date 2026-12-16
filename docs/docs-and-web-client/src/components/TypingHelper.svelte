@@ -63,6 +63,27 @@
       .catch(() => (alternates_example = null));
   });
 
+  /**
+   * A letter of the Compare tab with its other spellings in the compared script (ITRANS `A`,
+   * `aa` → आ), the example of the alternate spellings info
+   */
+  let spellings_example = $state<{ text: string; spellings: string[] } | null>(null);
+  $effect(() => {
+    if (tab !== 'compare') return;
+    const prom = layout_prom;
+    prom
+      .then((layout) => {
+        if (prom !== layout_prom) return;
+        const cell = layout.sections
+          .flatMap((s) => s.groups.flatMap((g) => g.cells))
+          .find((c) => c?.other?.text && c.other.alternates?.length);
+        spellings_example = cell?.other
+          ? { text: cell.main.text, spellings: [cell.other.text, ...(cell.other.alternates ?? [])] }
+          : null;
+      })
+      .catch(() => (spellings_example = null));
+  });
+
   type Tone = { card: string; glyph: string; bar: string };
   // full class names, so that tailwind finds them
   const TONES = {
@@ -212,17 +233,52 @@
         </Tabs.List>
         {#if tab === 'compare'}
           <div class="order-last flex w-full items-center gap-2 sm:order-none sm:w-auto">
-            <span class="text-sm text-muted-foreground">with</span>
+            <!-- the row is full on a phone -->
+            <span class="hidden text-sm text-muted-foreground sm:inline">with</span>
             <ScriptSelector bind:script={compare} have_normal_script={true} />
             <div class="ml-auto flex items-center gap-1 sm:ml-2">
               <Checkbox id="show-alternate-spellings" bind:checked={show_alternates} />
               <Label
                 for="show-alternate-spellings"
                 class="cursor-pointer pl-1 text-sm font-normal text-muted-foreground select-none hover:text-foreground"
-                title="Other spellings of the compared script which give the same letter"
               >
                 Alternates
               </Label>
+              <Popover.Root>
+                <Popover.Trigger
+                  class="rounded-full p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                  aria-label="About alternate spellings"
+                >
+                  <Info class="size-4" />
+                </Popover.Trigger>
+                <Popover.Content align="end" class="w-72 space-y-2.5 text-sm">
+                  <p class="font-semibold">Alternate spellings</p>
+                  <p class="text-muted-foreground">
+                    Other ways to write the same letter in {compare}, shown small under it.
+                  </p>
+                  {#if spellings_example}
+                    <div class="flex flex-wrap items-center gap-2 rounded-md bg-muted/60 px-3 py-2">
+                      {#each spellings_example.spellings as spelling, i (spelling)}
+                        {#if i === 1}<span class="text-xs text-muted-foreground">or</span>{/if}
+                        <span
+                          class="{getFontClass(compare)} {i === 0
+                            ? 'font-semibold'
+                            : 'rounded border px-1 text-muted-foreground'}">{spelling}</span
+                        >
+                      {/each}
+                      <span class="text-muted-foreground">→</span>
+                      <span class="text-2xl leading-none {getFontClass(script)}"
+                        >{spellings_example.text}</span
+                      >
+                    </div>
+                  {:else}
+                    <p class="rounded-md bg-muted/60 px-3 py-2 text-xs text-muted-foreground">
+                      {compare} has one spelling for each letter. ITRANS and the other romanizations have
+                      more.
+                    </p>
+                  {/if}
+                </Popover.Content>
+              </Popover.Root>
             </div>
             <TypingHelpDownload
               {layout_prom}

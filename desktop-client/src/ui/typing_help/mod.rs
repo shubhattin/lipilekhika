@@ -1,6 +1,8 @@
 //! The typing help window, the same as the web app's `TypingHelper.svelte`: the typing map of a
 //! script (each character with the keys that type it) and the comparison of two scripts.
 
+mod chart;
+mod chart_menu;
 mod layout;
 
 use super::script_select::{ScriptSelectState, new_script_select, set_script_select};
@@ -41,6 +43,8 @@ pub struct TypingHelp {
   scroll: ScrollHandle,
   /// the window's keys (Alt+X) reach the view through it
   focus: FocusHandle,
+  /// the Download menu (the chart as an image or a PDF)
+  chart: chart_menu::ChartMenu,
   _subscriptions: Vec<Subscription>,
 }
 
@@ -109,6 +113,7 @@ impl TypingHelp {
       compare_select,
       scroll: ScrollHandle::new(),
       focus,
+      chart: chart_menu::ChartMenu::default(),
       _subscriptions: subscriptions,
     };
     this.rebuild();
@@ -534,6 +539,106 @@ impl TypingHelp {
       ))
   }
 
+  /// The info of the Compare tab's "Alternates": the other spellings of the compared script, with
+  /// a letter of it as the example (ITRANS `A`, `aa` → आ)
+  fn spellings_info(&self, cx: &App) -> impl IntoElement {
+    let font = script_font_family(self.script);
+    let other_font = script_font_family(self.compare);
+    let compare = self.compare.as_ref().to_string();
+    let example = self
+      .layout
+      .sections
+      .iter()
+      .flat_map(|s| s.groups.iter().flat_map(|g| g.cells.iter().flatten()))
+      .find_map(|c| {
+        let other = c.other.as_ref()?;
+        (!other.text.is_empty() && !other.alternates.is_empty()).then(|| {
+          let mut spellings = vec![other.text.clone()];
+          spellings.extend(other.alternates.iter().cloned());
+          (c.main.text.clone(), spellings)
+        })
+      });
+    Popover::new("spellings-info")
+      .anchor(Anchor::TopRight)
+      .trigger(
+        Button::new("spellings-info-btn")
+          .ghost()
+          .xsmall()
+          .icon(IconName::Info),
+      )
+      .w(px(300.))
+      .child({
+        let theme = cx.theme();
+        v_flex()
+          .gap_2p5()
+          .text_sm()
+          .child(div().font_weight(gpui_kit::FontWeight::SEMIBOLD).child("Alternate spellings"))
+          .child(div().text_color(theme.muted_foreground).child(format!(
+            "Other ways to write the same letter in {compare}, shown small under it."
+          )))
+          .map(|el| match example {
+            Some((text, spellings)) => el.child(
+              h_flex()
+                .gap_2()
+                .items_center()
+                .px_3()
+                .py_2()
+                .rounded(px(6.))
+                .bg(theme.muted.opacity(0.6))
+                .children(spellings.into_iter().enumerate().flat_map(|(i, spelling)| {
+                  let mut parts: Vec<AnyElement> = vec![];
+                  if i == 1 {
+                    parts.push(
+                      div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("or")
+                        .into_any_element(),
+                    );
+                  }
+                  parts.push(
+                    div()
+                      .when_some(other_font, |el, f| el.font_family(f))
+                      .map(|el| {
+                        if i == 0 {
+                          el.font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        } else {
+                          el.px_1()
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(theme.border)
+                            .text_color(theme.muted_foreground)
+                        }
+                      })
+                      .child(spelling)
+                      .into_any_element(),
+                  );
+                  parts
+                }))
+                .child(div().text_color(theme.muted_foreground).child("→"))
+                .child(
+                  div()
+                    .text_2xl()
+                    .when_some(font, |el, f| el.font_family(f))
+                    .child(text),
+                ),
+            ),
+            None => el.child(
+              div()
+                .px_3()
+                .py_2()
+                .rounded(px(6.))
+                .bg(theme.muted.opacity(0.6))
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(format!(
+                  "{compare} has one spelling for each letter. ITRANS and the other romanizations have more."
+                )),
+            ),
+          })
+      })
+  }
+
   fn alternates_info(&self, cx: &App) -> impl IntoElement {
     let font = script_font_family(self.script);
     let example = self.alternates_example.clone();
@@ -630,6 +735,11 @@ impl Render for TypingHelp {
           .child("Typing help"),
       );
 
+    // the Compare tab has two script pickers in the row, they are a little narrower there
+    let select_w = match self.tab {
+      HelpTab::Typing => 230.,
+      HelpTab::Compare => 196.,
+    };
     let toolbar = h_flex()
       .flex_none()
       .items_center()
@@ -640,7 +750,7 @@ impl Render for TypingHelp {
       .border_color(theme.border)
       .child(
         Select::new(&self.script_select)
-          .w(px(230.))
+          .w(px(select_w))
           .menu_max_h(px(420.)),
       )
       .child(self.tabs(tab_index, cx))
@@ -658,7 +768,7 @@ impl Render for TypingHelp {
               )
               .child(
                 Select::new(&self.compare_select)
-                  .w(px(230.))
+                  .w(px(select_w))
                   .menu_max_h(px(420.)),
               ),
           )
@@ -666,14 +776,16 @@ impl Render for TypingHelp {
           .child(
             Checkbox::new("show-alternate-spellings")
               .label("Alternates")
-              .tooltip("Other spellings of the compared script which give the same letter")
               .checked(self.show_alternates)
               .on_change(cx.listener(|this, checked: &bool, _, cx| {
                 this.show_alternates = *checked;
+                this.chart.alternates = *checked;
                 cx.notify();
               })),
-          ),
-        HelpTab::Typing => el.child(div().flex_1()).child(
+          )
+          .child(self.spellings_info(cx))
+          .child(self.chart_menu(cx)),
+        HelpTab::Typing => el.child(self.chart_menu(cx)).child(div().flex_1()).child(
           h_flex()
             .gap_1()
             .items_center()
@@ -683,6 +795,7 @@ impl Render for TypingHelp {
                 .checked(self.show_alternates)
                 .on_change(cx.listener(|this, checked: &bool, _, cx| {
                   this.show_alternates = *checked;
+                  this.chart.alternates = *checked;
                   cx.notify();
                 })),
             )
