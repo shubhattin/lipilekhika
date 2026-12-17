@@ -16,6 +16,7 @@
     buildLayout,
     displayText,
     isInvisible,
+    otherForms,
     type Cell,
     type HelpContext
   } from './typing_help/layout';
@@ -181,15 +182,19 @@
         {/if}
       {:else}
         <div class="h-px w-6 bg-border"></div>
-        <div class="flex items-baseline gap-2 text-muted-foreground">
-          <span class="text-xl leading-tight {ctx.other_font}">
-            {cell.other?.text ? displayText(cell.other.text) : '—'}
-          </span>
-          {#if cell.other?.sign}
-            <span class="text-xl leading-tight {ctx.other_font}">
-              {displayText(cell.other.sign)}
+        <!-- the letters which this one stands for in the compared script, `e, ē` -->
+        <div
+          class="flex flex-wrap items-baseline justify-center gap-x-2 text-center text-muted-foreground"
+        >
+          {#each otherForms(cell.other) as form, i (i)}
+            <span class="text-xl leading-tight whitespace-nowrap {ctx.other_font}">
+              {form.text ? displayText(form.text) : '—'}{#if form.sign}&nbsp;{displayText(
+                  form.sign
+                )}{/if}{#if i < otherForms(cell.other).length - 1},{/if}
             </span>
-          {/if}
+          {:else}
+            <span class="text-xl leading-tight {ctx.other_font}">—</span>
+          {/each}
         </div>
         {#if ctx.show_alternates && cell.other?.alternates}
           <div class="flex flex-wrap justify-center gap-0.5">

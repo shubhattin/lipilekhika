@@ -289,8 +289,8 @@ class ChartRenderer(private val assets: AssetManager) {
                 canvas.line(cx - 9f, rowY, cx + 9f, rowY, LINE, 0.6f)
                 val other = cell.other
                 val hasText = !other?.text.isNullOrEmpty()
-                val textOf = if (hasText) displayText(other!!.text) else "—"
-                val full = other?.sign?.let { "$textOf ${displayText(it)}" } ?: textOf
+                // the letters joined with a comma (`e, ē`), made smaller when they do not fit
+                val full = if (hasText) other!!.formsText() else "—"
                 val size = fit(full, c.otherFont, 15f, inner)
                 canvas.drawText(
                     full,
