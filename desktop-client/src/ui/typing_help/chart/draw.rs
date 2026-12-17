@@ -555,14 +555,10 @@ fn draw_cell(c: &mut Canvas, d: &DrawCtx, p: &PlacedCell, x: f32, y: f32) {
     ChartMode::Compare => {
       c.line((cx - 9., row_y), (cx + 9., row_y), LINE, 0.6);
       let other = cell.other.as_ref();
-      let text = other
-        .map(|o| o.text.as_str())
-        .filter(|t| !t.is_empty())
-        .map_or_else(|| "—".to_string(), display_text);
-      let full = match other.and_then(|o| o.sign.as_deref()) {
-        Some(sign) => format!("{text} {}", display_text(sign)),
-        None => text,
-      };
+      // the letters joined with a comma (`e, ē`), made smaller when they do not fit
+      let full = other
+        .filter(|o| !o.text.is_empty())
+        .map_or_else(|| "—".to_string(), |o| o.forms_text());
       let color = if other.is_some_and(|o| !o.text.is_empty()) {
         SOFT_INK
       } else {

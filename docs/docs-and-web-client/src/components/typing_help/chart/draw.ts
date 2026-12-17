@@ -1,4 +1,4 @@
-import { displayText, isInvisible, type Layout } from '../layout';
+import { displayText, isInvisible, otherFormsText, type Layout } from '../layout';
 import {
   CELL_ROWS,
   CONTENT_TOP,
@@ -250,9 +250,8 @@ function drawCell(d: DrawCtx, p: PlacedCell, x: number, y: number) {
     ctx.moveTo(cx - 9, row_y);
     ctx.lineTo(cx + 9, row_y);
     ctx.stroke();
-    const text = cell.other?.text ? displayText(cell.other.text) : '—';
-    const sign = cell.other?.sign ? displayText(cell.other.sign) : '';
-    const full = sign ? `${text} ${sign}` : text;
+    // the letters joined with a comma (`e, ē`), made smaller when they do not fit
+    const full = cell.other?.text ? otherFormsText(cell.other) : '—';
     ctx.fillStyle = cell.other?.text ? SOFT_INK : MUTED;
     fitFont(ctx, full, opts.other_font, 15, inner);
     ctx.fillText(full, cx, row_y + rows.second * 0.72);
@@ -346,7 +345,7 @@ async function loadFonts(layout: Layout, opts: ExportOptions) {
         if (!cell) continue;
         main.push(displayText(cell.main.text), cell.sign ? displayText(cell.sign.text) : '');
         if (cell.other) {
-          other.push(cell.other.text, cell.other.sign ?? '', ...(cell.other.alternates ?? []));
+          other.push(otherFormsText(cell.other), ...(cell.other.alternates ?? []));
         }
       }
     }

@@ -258,10 +258,10 @@ fun HelpCard(
                 // the same position of the compared script, under a short divider
                 Box(Modifier.width(24.dp).height(1.dp).background(colors.border))
                 val other = cell.other
+                // all the letters it stands for, `e, ē`, a line breaks only after a comma
                 val otherText =
-                    if (other != null && other.text.isNotEmpty()) {
-                        displayText(other.text) + (other.sign?.let { "  " + displayText(it) } ?: "")
-                    } else "—"
+                    if (other != null && other.text.isNotEmpty()) other.formsText("\u00a0\u00a0")
+                    else "—"
                 Text(
                     otherText,
                     fontFamily = otherFont,

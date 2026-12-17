@@ -24,6 +24,9 @@ export type Glyph = {
   alternates: string[];
 };
 
+/** A letter of the compared script, with its mAtrA sign for a svara */
+export type OtherForm = { text: string; sign?: string };
+
 export type Cell = {
   id: string;
   /** the character in the selected script */
@@ -31,7 +34,14 @@ export type Cell = {
   /** the vowel sign (mAtrA) of a svara */
   sign?: Glyph;
   /** compare mode: the same position in the compared script, with its other spellings */
-  other?: { text: string; sign?: string; alternates?: string[] };
+  other?: OtherForm & {
+    /**
+     * the other positions with the same letter here, which the compared script tells apart
+     * (ए is both e and ē in Telugu), shown after `text` and `sign` with a comma
+     */
+    more?: OtherForm[];
+    alternates?: string[];
+  };
   /** a short description, for the invisible or special characters */
   label?: string;
 };
@@ -268,6 +278,11 @@ export async function buildLayout(
   const shown_entries = new Set<string>();
   /** the cells already shown, a second position with the same text (or text pair) is skipped */
   const seen_cells = new Set<string>();
+  /**
+   * compare mode: the cells of a group by their own letter, a second position with the same
+   * letter but another compared letter joins the first cell (`ए e, ē`), rather than repeating it
+   */
+  let group_cells: Map<string, Cell> | null = null;
 
   const glyphAt = (i: number): Glyph | null => {
     const row = krama[i];
@@ -308,11 +323,22 @@ export async function buildLayout(
     markShown(i);
     if (sign) markShown(i + 1);
 
-    return { id, main, sign, other, label: CHAR_LABELS[main.text] };
+    const own_key = [main.text, sign?.text].join('\u0000');
+    const first = group_cells?.get(own_key);
+    if (first?.other && other) {
+      (first.other.more ??= []).push(other);
+      return null;
+    }
+    const cell: Cell = { id, main, sign, other, label: CHAR_LABELS[main.text] };
+    group_cells?.set(own_key, cell);
+    return cell;
   };
 
   const buildGroup = (spec: GroupSpec, with_sign = false): Group => {
+    // the columns of a varga are the letters of the compared script, so they are not joined
+    group_cells = comparing && !spec.columns ? new Map() : null;
     const cells = spec.items.map((id) => cellAt(id, with_sign));
+    group_cells = null;
     return {
       id: spec.id,
       title: spec.title,
@@ -459,7 +485,10 @@ export async function buildLayout(
       .flatMap((c) => (c?.other?.text ? [c.other] : []));
     await Promise.all(
       others.map(async (other) => {
-        const alternates = await alternatesOf(compare, other.text);
+        const forms = otherForms(other).map((f) => f.text);
+        const lists = await Promise.all(forms.map((text) => alternatesOf(compare, text)));
+        // a spelling of one form is not shown again beside another form
+        const alternates = [...new Set(lists.flat())].filter((alt) => !forms.includes(alt));
         if (alternates.length) other.alternates = alternates;
       })
     );
@@ -473,6 +502,16 @@ export async function buildLayout(
     sections: sections.filter((s) => s.groups.length > 0)
   };
 }
+
+/** The compared letters of a cell, the first one and then the ones joined to it */
+export const otherForms = (other: Cell['other']): OtherForm[] =>
+  other ? [{ text: other.text, sign: other.sign }, ...(other.more ?? [])] : [];
+
+/** The compared letters as one line: `ఎ ె, ఏ ే` */
+export const otherFormsText = (other: Cell['other']) =>
+  otherForms(other)
+    .map((f) => (f.sign ? `${displayText(f.text)} ${displayText(f.sign)}` : displayText(f.text)))
+    .join(', ');
 
 /** What the typing help renders a layout with */
 export type HelpContext = {

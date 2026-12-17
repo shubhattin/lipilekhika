@@ -19,7 +19,9 @@ use gpui_kit::{
   IntoElement, KeyDownEvent, ParentElement as _, Render, ScrollHandle, SharedString,
   StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
-use layout::{Cell, Group, Layout, SectionId, TypingControls, display_text, is_invisible};
+use layout::{
+  Cell, Group, Layout, OtherForm, SectionId, TypingControls, display_text, is_invisible,
+};
 use lipilekhika::ScriptListEnum;
 
 pub fn init(_cx: &mut App) {}
@@ -254,35 +256,66 @@ impl TypingHelp {
       }
       HelpTab::Compare => {
         let other = cell.other.as_ref();
-        let other_text = other
-          .map(|o| o.text.as_str())
-          .filter(|t| !t.is_empty())
-          .unwrap_or("—");
-        card = card
-          .child(div().h(px(1.)).w(px(24.)).bg(theme.border))
-          .child(
-            h_flex()
-              .gap_2()
-              .items_baseline()
+        // the letters which this one stands for in the compared script, `e, ē`, on more lines
+        // when they do not fit
+        let forms = other.map(|o| o.forms()).unwrap_or_default();
+        let count = forms.len();
+        let form_el = |i: usize, form: &OtherForm| {
+          let comma = if i + 1 < count { "," } else { "" };
+          let text = if form.text.is_empty() {
+            "—"
+          } else {
+            form.text.as_str()
+          };
+          let el = h_flex().gap_2().items_baseline();
+          match &form.sign {
+            Some(sign) => el
               .child(Self::glyph(
-                other_text,
+                text,
                 None,
                 20.,
                 theme.muted_foreground,
                 other_font,
                 cx,
               ))
-              .when_some(other.and_then(|o| o.sign.as_ref()), |el, sign| {
-                el.child(Self::glyph(
-                  sign,
-                  None,
-                  20.,
-                  theme.muted_foreground,
-                  other_font,
-                  cx,
-                ))
-              }),
-          );
+              .child(Self::glyph(
+                &format!("{sign}{comma}"),
+                None,
+                20.,
+                theme.muted_foreground,
+                other_font,
+                cx,
+              )),
+            None => el.child(Self::glyph(
+              &format!("{text}{comma}"),
+              None,
+              20.,
+              theme.muted_foreground,
+              other_font,
+              cx,
+            )),
+          }
+        };
+        let mut letters = h_flex()
+          .flex_wrap()
+          .justify_center()
+          .items_baseline()
+          .gap_x_2();
+        if forms.is_empty() {
+          letters = letters.child(Self::glyph(
+            "—",
+            None,
+            20.,
+            theme.muted_foreground,
+            other_font,
+            cx,
+          ));
+        } else {
+          letters = letters.children(forms.iter().enumerate().map(|(i, f)| form_el(i, f)));
+        }
+        card = card
+          .child(div().h(px(1.)).w(px(24.)).bg(theme.border))
+          .child(letters);
         // the other spellings of the compared script (`R^i` beside `RRi` in ITRANS)
         if let Some(other) = other
           && self.show_alternates
