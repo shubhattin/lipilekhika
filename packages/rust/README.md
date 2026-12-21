@@ -185,6 +185,29 @@ Gets typing data mappings for a script (for building custom input methods).
 
 **Returns:** `ScriptTypingDataMap` — Typing data
 
+#### `get_script_krama_data`
+
+```rust
+pub fn get_script_krama_data(script: Script) -> Vec<KramaDataItem>
+```
+
+The characters of a script in krama (alphabet) order with their type, `(text, ListType)`. The krama of the Brahmic scripts line up, so it can be used to compare two scripts.
+
+#### `get_script_input_texts`
+
+```rust
+pub fn get_script_input_texts(script: Script) -> Vec<String>
+```
+
+Every text a script reads when converting from it, in the order of its script data: the main text of each character and its other spellings (`R^i` beside `RRi` in ITRANS, `x` for क्ष). Texts which are only a step towards a longer one are included too (`O` of ITRANS, on the way to `OM`), so to get the other spellings of a text keep the ones which convert to the same text as it.
+
+```rust
+use lipilekhika::{get_script_input_texts, Script};
+
+let texts = get_script_input_texts(Script::Itrans);
+assert!(texts.iter().any(|t| t == "R^i"));
+```
+
 ### Typing Module
 
 For character-by-character real-time input. **Without** the `std` feature, call `clear_context()` yourself when the user pauses or switches fields. **With** `std`, gaps longer than `auto_context_clear_time_ms` (default 4.5s) clear the context automatically in `take_key_input_char`.
@@ -192,7 +215,7 @@ For character-by-character real-time input. **Without** the `std` feature, call 
 Enable in `Cargo.toml`:
 
 ```toml
-lipilekhika = { version = "1.2", features = ["std"] }
+lipilekhika = { version = "2", features = ["std"] }
 ```
 
 Example:

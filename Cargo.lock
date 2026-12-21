@@ -1584,7 +1584,7 @@ name = "dart_binding"
 version = "0.1.0"
 dependencies = [
  "flutter_rust_bridge",
- "lipilekhika 1.2.0",
+ "lipilekhika 2.0.0",
 ]
 
 [[package]]
@@ -4285,7 +4285,7 @@ name = "kotlin_binding"
 version = "0.1.0"
 dependencies = [
  "jni",
- "lipilekhika 1.2.0",
+ "lipilekhika 2.0.0",
 ]
 
 [[package]]
@@ -4456,6 +4456,21 @@ checksum = "df1d3c3b53da64cf5760482273a98e575c651a67eec7f77df96b5b642de8f039"
 [[package]]
 name = "lipilekhika"
 version = "1.2.0"
+source = "git+https://github.com/shubhattin/lipilekhika.git?branch=main#4110e3cb0dd7d9ac28c81182a0703bdb17612abb"
+dependencies = [
+ "bincode",
+ "derive_builder",
+ "foldhash 0.1.5",
+ "hashbrown 0.15.5",
+ "indexmap",
+ "once_cell",
+ "serde",
+ "strum",
+]
+
+[[package]]
+name = "lipilekhika"
+version = "2.0.0"
 dependencies = [
  "bytemuck",
  "clap",
@@ -4468,21 +4483,6 @@ dependencies = [
  "owo-colors",
  "serde",
  "serde_yaml_ng",
- "strum",
-]
-
-[[package]]
-name = "lipilekhika"
-version = "1.2.0"
-source = "git+https://github.com/shubhattin/lipilekhika.git?branch=main#4110e3cb0dd7d9ac28c81182a0703bdb17612abb"
-dependencies = [
- "bincode",
- "derive_builder",
- "foldhash 0.1.5",
- "hashbrown 0.15.5",
- "indexmap",
- "once_cell",
- "serde",
  "strum",
 ]
 
@@ -4505,7 +4505,7 @@ name = "lipilekhika-fcitx5-binding"
 version = "0.1.0"
 dependencies = [
  "cbindgen 0.29.2",
- "lipilekhika 1.2.0 (git+https://github.com/shubhattin/lipilekhika.git?branch=main)",
+ "lipilekhika 1.2.0",
 ]
 
 [[package]]
@@ -4528,7 +4528,7 @@ dependencies = [
  "image",
  "interprocess",
  "libc",
- "lipilekhika 1.2.0",
+ "lipilekhika 2.0.0",
  "os_info",
  "posthog-rs",
  "raw-window-handle",
@@ -4552,7 +4552,7 @@ dependencies = [
 name = "lipilekhika-wasm"
 version = "0.1.0"
 dependencies = [
- "lipilekhika 1.2.0",
+ "lipilekhika 2.0.0",
  "wasm-bindgen",
 ]
 
@@ -4983,7 +4983,7 @@ dependencies = [
 name = "node_binding"
 version = "0.1.0"
 dependencies = [
- "lipilekhika 1.2.0",
+ "lipilekhika 2.0.0",
  "napi",
  "napi-build",
  "napi-derive",
@@ -6253,7 +6253,7 @@ dependencies = [
 name = "python_binding"
 version = "0.1.0"
 dependencies = [
- "lipilekhika 1.2.0",
+ "lipilekhika 2.0.0",
  "pyo3",
 ]
 

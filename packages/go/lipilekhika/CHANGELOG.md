@@ -1,8 +1,6 @@
 # Changelog
 
-## Unreleased
-
-<!-- TODO before release: document `typing.GetScriptInputTexts(script)` in the README and package docs and on the docs site (Realtime Typing page) -->
+## v0.3.0 (Unreleased)
 
 - Embedded script data switched from `encoding/gob` (`data/gob/*.gob`, 134.3 KiB) to `lipi_data.bin` v4 (`data/lipi_data.bin`, 81.8 KiB) with a direct pure-Go reader: −21.9% smaller stripped binary (2.32 → 1.81 MB), ~16× faster cold start (2.4–3.6 ms → 0.13–0.19 ms), −93% cold-start heap (2.60 MB → 177 KB, 19,909 → 103 allocs), identical allocations/op, and steady-state throughput within ~1–3% of baseline
 - New `typing.GetScriptInputTexts(script)`: every text a script reads, with the other spellings of its letters (ITRANS `R^i` for `RRi`)

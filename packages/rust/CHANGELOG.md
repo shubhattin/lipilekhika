@@ -1,8 +1,6 @@
 # Changelog
 
-## Unreleased
-
-<!-- TODO before release: document `typing::get_script_input_texts(script)` in the README and on the docs site (Realtime Typing page) -->
+## rust-lib@2.0.0 (Unreleased)
 
 - Smaller `lipi_data.bin` (v4, `225.8 → 81.8 KiB`, −64%): shared typing maps, compact SoA map columns, inline single-krama encoding, dropped `list_meta`, and WASM size reductions (`lipilekhika.wasm` `365 → 188 KB` raw, `96.6 → 74.0 KB` gzip) with no steady-state performance regression
 - New `typing::get_script_input_texts(script)`: every text a script reads, with the other spellings of its letters (ITRANS `R^i` for `RRi`)

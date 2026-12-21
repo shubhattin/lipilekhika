@@ -155,11 +155,21 @@ ctx = create_typing_context("Devanagari", options)
 ### Additional Utilities
 
 ```python
-from lipilekhika.typing import get_script_typing_data_map
+from lipilekhika.typing import (
+    get_script_input_texts,
+    get_script_krama_data,
+    get_script_typing_data_map,
+)
 
 # Get detailed typing mappings for a script
 typing_map = get_script_typing_data_map("Telugu")
 # Useful for building typing helper UIs
+
+# The characters of a script in krama (alphabet) order, as (text, type)
+krama = get_script_krama_data("Devanagari")
+
+# Every text a script reads, with the other spellings of its letters (`R^i` beside `RRi` in ITRANS)
+texts = get_script_input_texts("ITRANS")  # list[str]
 ```
 
 ---

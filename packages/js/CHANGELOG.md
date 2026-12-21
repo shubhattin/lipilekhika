@@ -1,12 +1,8 @@
 # Changelog
 
-## Unreleased
+## js-lib@2.0.0 (Unreleased)
 
-<!-- TODO before release: document `getScriptInputTexts(script)` in the README and on the docs site (Realtime Typing page) -->
-<!-- TODO before release: remove the "next release" notes (README, docs site getting-started/javascript.mdx) -->
-<!-- TODO before release: this is 2.0.0 (breaking): remove the "2.0" notes of the docs site (getting-started/javascript.mdx, browser_typing_tool.mdx, wasm.mdx, reference/realtime_typing.mdx) -->
-
-### 2.0.0: embedded script data, synchronous pure JS API (breaking)
+### Embedded script data, synchronous pure JS API (breaking)
 
 The data of all scripts is now part of the package, in every build (ESM, CommonJS and UMD), and the pure JS API is synchronous. It was loaded per script on first use: a dynamic import of a JSON chunk per script in ESM / CommonJS, and a `fetch` from jsDelivr per script (and per shared typing map) in the UMD build.
 
@@ -16,12 +12,12 @@ The data of all scripts is now part of the package, in every build (ESM, CommonJ
 - `createTypingContext` (`lipilekhika/typing`) prepares the script data, the typing map, the rules and the lookup tables when it is created: `takeKeyInput` works right away. `ctx.ready` is deprecated, an already resolved promise, kept so that `await ctx.ready` (and code shared with the N-API context of `lipilekhika/node`, which still loads its binding asynchronously) keeps working
 - Browser typing helpers: removed the handling of keys typed before the script data was loaded (they were inserted by the browser and transliterated later), as no key can be typed before the context is ready now. The `onChange` a React controlled input needed for it is no longer needed
 - UMD (`dist/lipilekhika.umd.js`): standalone and works offline, no request to jsDelivr (`dist/umd_json/` is no longer in the package). `51.2` → `66.6 KiB` raw, `16.6` → `22.7 KiB` gzip, `14.8` → `19.7 KiB` brotli, with the data of all 24 scripts and 7 shared typing maps
-- ESM / CommonJS: one module with the compact data of all scripts instead of a chunk per script and typing map (npm tarball `143` → `50` files, `789.7` → `751 KiB`). `lipilekhika` (`dist/esm/index.mjs` and its static imports) `58.1` → `74.7 KiB` raw, `13.9` → `19.1 KiB` brotli. `lipilekhika/node` does not include it (only its opt-in JS fallback imports it), nor do the WASM entries
+- ESM / CommonJS: one module with the compact data of all scripts instead of a chunk per script and typing map (npm tarball `143` → `50` files, `789.7` → `751 KiB`, both measured with one native binary). `lipilekhika` (`dist/esm/index.mjs` and its static imports) `58.1` → `74.7 KiB` raw, `13.9` → `19.1 KiB` brotli. `lipilekhika/node` does not include it (only its opt-in JS fallback imports it), nor do the WASM entries
 - The data of each script is stored in a compact encoded form (Brahmic block-offset ASCII, derived krama metadata and trie continuations, delta-encoded shared typing maps) and decoded lazily on its first use, when its lookup tables are built: a script that is not used costs no startup time or memory. Cold start (Node.js 26, median of 15): importing the package `~4.5 ms`, first `transliterate` `~1.7 ms`, loading all 24 scripts `~5.1 ms` (`~6.0 MB` heap)
-- Slightly faster pure JS transliteration and typing without the promise per call (mitata, Node.js 26): all transliteration cases `39.5` → `38.1 ms` (−3.6%), typing emulation `336.9` → `325.2 ms` (−3.5%), typing cases `0.87` → `0.79 ms` (−9%)
+- Slightly faster pure JS transliteration and typing without the promise per call (mitata, Node.js 26): all transliteration cases `39.5` → `38.0 ms` (−3.8%), typing emulation `336.9` → `329.9 ms` (−2.1%), typing cases `0.87` → `0.80 ms` (−8%)
 - Unchanged and still asynchronous: `transliterate_wasm`, `preloadWasm` (`lipilekhika`, `lipilekhika/wasm`), `initWasm` (`lipilekhika/wasm/slim`) and `lipilekhika/node` (`transliterate_node`, `preloadNode`, `isNativeAvailable`, its `createTypingContext` with `ready`)
 
-#### Migrating from 1.x
+### Migrating from 1.x
 
 ```ts
 // 1.x

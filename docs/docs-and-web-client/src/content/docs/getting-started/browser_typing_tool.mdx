@@ -48,8 +48,7 @@ Only supported for `textarea` and `input` elements.
    every key is transliterated from the first one, with nothing to load or await.
    `handleTypingBeforeInputEvent` handles each key synchronously, within its event.
 
-   {/* TODO before release: remove "(the next release)" */}
-   This is from **2.0** (the next release). In 1.x the script data of a context is loaded in the
+   This is from **2.0**. In 1.x the script data of a context is loaded in the
    background: create the context early and `await ctx.ready` before the user can type. In 2.0
    `ctx.ready` is deprecated (an already resolved promise).
 </Aside>

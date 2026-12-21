@@ -81,6 +81,7 @@ func main() {
 - `(*typing.TypingContext).ClearContext()`
 - `typing.GetScriptTypingDataMap(script)` — the characters of a script with the keys that type them
 - `typing.GetScriptKramaData(script)` — the characters of a script with their types
+- `typing.GetScriptInputTexts(script)` — every text a script reads, with the other spellings of its letters (`R^i` beside `RRi` in ITRANS), sorted by text
 
 📖 Reference: [pkg.go.dev/github.com/shubhattin/lipilekhika/packages/go/lipilekhika](https://pkg.go.dev/github.com/shubhattin/lipilekhika/packages/go/lipilekhika)
 
