@@ -23,6 +23,7 @@ import {
   DEFAULT_USE_NATIVE_NUMERALS,
   resolveAutoContextClearTimeMs
 } from './utils/typing_options';
+export type { LipiErrorCode } from './utils/errors';
 
 export {
   DEFAULT_AUTO_CONTEXT_CLEAR_TIME_MS,

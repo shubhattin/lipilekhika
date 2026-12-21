@@ -13,6 +13,7 @@ import { validate_text } from './utils/validate_input';
 import type { ScriptLangType, TransliterateInput, TransliterateOutput } from './types';
 import type { TypingContextOptions, TypingDiff } from './typing';
 import { checkBooleanOption, resolveTypingContextOptions } from './utils/typing_options';
+export type { LipiErrorCode } from './utils/errors';
 
 type NativeTypingContext = InstanceType<NativeModule['NativeTypingContext']>;
 

@@ -13,7 +13,7 @@
 //     fails); with `LIPILEKHIKA_NATIVE_LIBRARY_PATH` it uses the native binary (transliteration and
 //     typing), with `LIPILEKHIKA_NATIVE_FALLBACK=js` and no binary the JS engine
 //   - `lipilekhika/wasm` and `lipilekhika` (`transliterate_wasm`): the embedded module, bundled
-//   - `lipilekhika/effect` and `lipilekhika/effect/wasm` (`import` only, with `effect`): they
+//   - `lipilekhika/effect`, `/effect/wasm` and `/effect/typing` (`import` only, with `effect`): they
 //     import the package by its name (`lipilekhika/wasm`), which every bundler resolves
 //   - none of the other bundles has any code of `effect` in it (it is installed in the project)
 // - deployments (Vite SSR and SvelteKit adapter-node, run where `node_modules` is installed; Next.js
@@ -159,6 +159,7 @@ const EFFECT_REPORT = `
       return yield* (yield* e.Transliterator).transliterate(text, 'Normal', 'Devanagari');
     });
     out.service = await Effect.runPromise(program.pipe(Effect.provide(ew.WasmLayer)));
+    out.typing = Effect.runSync(et.getScriptInputTexts('ITRANS')).includes('R^i');
     out.caught = Effect.runSync(e.transliterate(text, 'Normal', 'x').pipe(
       Effect.catchTag('InvalidScriptError', (error) => Effect.succeed(error._tag))));
   } catch (error) {
@@ -167,7 +168,7 @@ const EFFECT_REPORT = `
   return out;`;
 /** a bundle with code of `effect` in it (its type ids, eg. `~effect/Fiber`) or an import of it */
 const EFFECT_CODE =
-  /~effect\/|(?:from\s*|\bimport\s*\(?\s*|\brequire\(\s*)["']effect(?:\/[^"']*)?["']/;
+  /~effect\/|(?:from\s*|\bimport\s*\(?\s*|require\(\s*)["']effect(?:\/[^"']*)?["']/;
 const effectInBundle = (dir) =>
   readdirSync(dir).find(
     (f) => /\.(c|m)?js$/.test(f) && EFFECT_CODE.test(readFileSync(path.join(dir, f), 'utf8'))
@@ -182,7 +183,7 @@ const KINDS = {
   effect: {
     specifier: 'lipilekhika/effect',
     ns: 'e',
-    head: "import { Effect } from 'effect';\nimport * as ew from 'lipilekhika/effect/wasm';\n",
+    head: "import { Effect } from 'effect';\nimport * as ew from 'lipilekhika/effect/wasm';\nimport * as et from 'lipilekhika/effect/typing';\n",
     body: EFFECT_REPORT,
     file: 'effect',
     importOnly: true
@@ -580,7 +581,8 @@ const effectResult = (label, report) => {
     report.result === EXPECTED &&
     report.wasm === EXPECTED &&
     report.service === EXPECTED &&
-    report.caught === 'InvalidScriptError';
+    report.caught === 'InvalidScriptError' &&
+    report.typing === true;
   return ok ? pass(label, 'pure JS, WASM, typed errors') : failure(label, JSON.stringify(report));
 };
 const wasmResult = (label, report, note) => {

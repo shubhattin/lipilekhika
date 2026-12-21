@@ -172,7 +172,7 @@
     "zod": "^4.3.6"
   },
   "peerDependencies": {
-    "effect": "^4.0.0"
+    "effect": "*"
   },
   "peerDependenciesMeta": {
     "effect": {

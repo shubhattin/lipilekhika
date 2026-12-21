@@ -16,6 +16,15 @@ import { attemptSync, onlyTags } from './internal';
 
 export * from './errors';
 
+// `effect` is an optional peer dependency of any version (`*`): a range (`^4`) would make npm
+// refuse to install the package in a project with `effect` 3, also for one who never imports
+// these entries. They need `effect` 4 (`Context.Service`), checked here.
+if (typeof (Context as { Service?: unknown }).Service !== 'function') {
+  throw new Error(
+    'lipilekhika/effect needs effect 4 (`npm install effect@4`): the installed effect is older'
+  );
+}
+
 /** The `Transliterator` service: transliteration with one of the engines (its layer) */
 export interface TransliteratorShape {
   /**

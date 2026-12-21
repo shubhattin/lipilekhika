@@ -218,7 +218,20 @@ export function loadNativeBinding(): NativeModule {
   if (nativeBinding) {
     return nativeBinding;
   }
+  try {
+    return loadNativeBindingOnce();
+  } catch (error) {
+    if (getNativeLoadFailure(error)) throw error;
+    // anything else (eg. Deno's `NotCapable` without the permissions) is a failed load too
+    throw loadError(
+      `Failed to load the native Lipilekhika binding: ${error instanceof Error ? error.message : String(error)}`,
+      { reason: 'load-failed', binary: null },
+      error
+    );
+  }
+}
 
+function loadNativeBindingOnce(): NativeModule {
   if (typeof process === 'undefined' || typeof process.platform !== 'string') {
     throw loadError(
       'The native Lipilekhika binary needs Node.js, Bun or Deno (no `process` here). ' +

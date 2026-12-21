@@ -32,14 +32,9 @@ const toSlimTransliterateError = onlyTags(fromLipiError, [
   'InvalidScriptError',
   'InvalidTextError',
   'InvalidOptionsError',
-  'WasmNotInitializedError'
+  'WasmNotInitializedError',
+  'WasmLoadError'
 ]);
-const toWasmLoadError = (error: unknown) =>
-  new WasmLoadError({ message: messageOf(error), cause: error });
-
-/** A call succeeded: the module is initialized */
-let initialized = false;
-const markInitialized = Effect.sync(() => void (initialized = true));
 
 /**
  * Initializes the WASM module from the `.wasm` file shipped as `lipilekhika/lipilekhika.wasm`,
@@ -50,11 +45,14 @@ const markInitialized = Effect.sync(() => void (initialized = true));
  * source of one).
  */
 export const initWasm = (wasm: WasmSource): Effect.Effect<void, WasmLoadError> =>
-  attemptPromise(() => initWasmCore(wasm), toWasmLoadError).pipe(Effect.tap(markInitialized));
+  attemptPromise(
+    () => initWasmCore(wasm),
+    (error) => new WasmLoadError({ message: messageOf(error), cause: error })
+  );
 
 /**
- * WASM (Rust) based transliteration, after {@link initWasm}: transliterates `text` from `from`
- * to `to`.
+ * WASM (Rust) based transliteration, after {@link initWasm} (of this entry: see the note on
+ * CommonJS in the docs): transliterates `text` from `from` to `to`.
  * @param text - `string | string[]` — text to transliterate (same options for all items in an array)
  * @param from - The script/language to transliterate from
  * @param to - The script/language to transliterate to
@@ -72,24 +70,7 @@ export const transliterate_wasm = <T extends TransliterateInput>(
 ): Effect.Effect<
   TransliterateOutput<T>,
   TransliterateError | WasmNotInitializedError | WasmLoadError
-> =>
-  Effect.suspend(() =>
-    initialized
-      ? attemptPromise(() => transliterateWasmCore(text, from, to, options), toTransliterateError)
-      : // until a call succeeded any other failure is of the initialization it waited for
-        attemptPromise(
-          () => transliterateWasmCore(text, from, to, options),
-          (error) => toSlimTransliterateError(error) ?? toWasmLoadError(error)
-        ).pipe(Effect.tap(markInitialized))
-  );
-
-const transliterateInitialized = <T extends TransliterateInput>(
-  text: T,
-  from: ScriptLangType,
-  to: ScriptLangType,
-  options?: TransliterationOptions
-): Effect.Effect<TransliterateOutput<T>, TransliterateError> =>
-  attemptPromise(() => transliterateWasmCore(text, from, to, options), toTransliterateError);
+> => attemptPromise(() => transliterateWasmCore(text, from, to, options), toSlimTransliterateError);
 
 /**
  * The `Transliterator` of the WASM (Rust) engine, from the `.wasm` file given: the module is
@@ -106,5 +87,8 @@ const transliterateInitialized = <T extends TransliterateInput>(
 export const WasmSlimLayer = (wasm: WasmSource): Layer.Layer<Transliterator, WasmLoadError> =>
   Layer.effect(
     Transliterator,
-    Effect.as(initWasm(wasm), { transliterate: transliterateInitialized })
+    Effect.as(initWasm(wasm), {
+      transliterate: (text, from, to, options) =>
+        attemptPromise(() => transliterateWasmCore(text, from, to, options), toTransliterateError)
+    })
   );

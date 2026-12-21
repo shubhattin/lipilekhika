@@ -8,6 +8,7 @@ import {
   transliterate_wasm as transliterate_embedded,
   preloadWasm as preload_embedded
 } from './index_wasm';
+export type { LipiErrorCode } from './utils/errors';
 
 /**
  * WASM(Rust) based transliteration, from `lipilekhika/wasm`: the WASM module is loaded the best

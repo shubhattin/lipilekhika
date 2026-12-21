@@ -61,7 +61,9 @@ describe('pure JS', () => {
     for (const call of calls) {
       const error = codeOf(call);
       expectCode(error, 'ERR_LIPI_INVALID_SCRIPT', Error, { script: 'x' });
-      expect((error as Error).message).toBe('Invalid script name: x');
+      // not enumerable: equal to the error without the code
+      expect(error).toEqual(new Error('Invalid script name: x'));
+      expect(Object.keys(error as object)).toEqual([]);
     }
   });
 

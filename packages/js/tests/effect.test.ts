@@ -385,11 +385,37 @@ describe('load failures, with fresh modules (the WASM module and the binding are
     expect(
       await Effect.runPromise(node.transliterate_node('namaskAra', 'Normal', 'Devanagari'))
     ).toBe('नमस्कार');
+    // the layer is built with the fallback: the pure JS engine
+    const program = Effect.gen(function* () {
+      return yield* (yield* Transliterator).transliterate('namaskAra', 'Normal', 'Devanagari');
+    });
+    const built = await Effect.runPromise(Layer.build(node.NodeLayer).pipe(Effect.scoped));
     // turned off after it was used: a NativeLoadError again, not a defect
-    coreNode.setNativeFallback('none');
+    node.setNativeFallback('none');
     expect(
       tagOf(await Effect.runPromiseExit(node.transliterate_node('a', 'Normal', 'Devanagari')))
     ).toBe('NativeLoadError');
+    expect(tagOf(await Effect.runPromiseExit(node.preloadNode))).toBe('NativeLoadError');
+    // the layer built before keeps its engine
+    expect(await Effect.runPromise(program.pipe(Effect.provideContext(built)))).toBe('नमस्कार');
+    expect(coreNode.setNativeFallback).toBe(node.setNativeFallback);
     warn.mockRestore();
+  });
+
+  it('wasm/slim: checks the arguments first, a bug after initWasm is a defect', async () => {
+    const { slim } = await fresh();
+    // the same script: no module needed
+    expect(await Effect.runPromise(slim.transliterate_wasm('k', 'Hindi', 'Sanskrit'))).toBe('k');
+    await Effect.runPromise(slim.initWasm(wasmBytes()));
+    const throwing = Object.defineProperty({}, 'normal_to_all:use_typing_chars', {
+      enumerable: true,
+      get: () => {
+        throw new RangeError('a bug');
+      }
+    });
+    const exit = await Effect.runPromiseExit(
+      slim.transliterate_wasm('k', 'Normal', 'Devanagari', throwing)
+    );
+    expect(isDefect(exit)).toBe(true);
   });
 });

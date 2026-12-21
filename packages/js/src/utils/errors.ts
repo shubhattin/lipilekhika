@@ -41,6 +41,24 @@ export function withCode<E extends Error, D extends Record<string, unknown>>(
   return error as E & { code: LipiErrorCode } & D;
 }
 
+/**
+ * Marks an error of loading the WASM module (a failed fetch, a module which does not compile or
+ * instantiate, a chunk which can not be imported): `lipilekhika/effect*` tell it from a bug by
+ * it. A symbol, not a `code`: it is the error as thrown (eg. a `WebAssembly.CompileError`), which
+ * can have a `code` of its own.
+ */
+export const WASM_LOAD_FAILURE = Symbol.for('lipilekhika.wasmLoadFailure');
+
+/** Marks `error` as an error of loading the WASM module ({@link WASM_LOAD_FAILURE}) */
+export function markWasmLoadFailure(error: unknown) {
+  if (typeof error !== 'object' || error === null) return;
+  try {
+    Object.defineProperty(error, WASM_LOAD_FAILURE, { value: true, configurable: true });
+  } catch {
+    // a frozen object: not marked
+  }
+}
+
 /** The `ERR_LIPI_INVALID_SCRIPT` error for `script` */
 export const invalidScriptError = (script: unknown) =>
   withCode(new Error(`Invalid script name: ${String(script)}`), 'ERR_LIPI_INVALID_SCRIPT', {

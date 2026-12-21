@@ -25,35 +25,27 @@ const toTransliterateError = onlyTags(fromLipiError, [
   'InvalidTextError',
   'InvalidOptionsError'
 ]);
-
-/** The module was loaded (by this entry): a call does not need to load it first */
-let loaded = false;
+const toWasmTransliterateError = onlyTags(fromLipiError, [
+  'InvalidScriptError',
+  'InvalidTextError',
+  'InvalidOptionsError',
+  'WasmLoadError'
+]);
 
 /**
  * Loads the WASM module (the best way for the runtime, like `preloadWasm` of
  * `lipilekhika/wasm`). Loaded once: a later one succeeds at once. A failed load can be retried.
  * @returns Fails with a `WasmLoadError` when the module can not be loaded.
  */
-export const preloadWasm: Effect.Effect<void, WasmLoadError> = Effect.suspend(() =>
-  loaded
-    ? Effect.void
-    : attemptPromise(
-        () => preloadWasmCore(),
-        (error) => new WasmLoadError({ message: messageOf(error), cause: error })
-      ).pipe(Effect.tap(() => Effect.sync(() => void (loaded = true))))
+export const preloadWasm: Effect.Effect<void, WasmLoadError> = attemptPromise(
+  () => preloadWasmCore(),
+  (error) => new WasmLoadError({ message: messageOf(error), cause: error })
 );
-
-const transliterateLoaded = <T extends TransliterateInput>(
-  text: T,
-  from: ScriptLangType,
-  to: ScriptLangType,
-  options?: TransliterationOptions
-): Effect.Effect<TransliterateOutput<T>, TransliterateError> =>
-  attemptPromise(() => transliterateWasmCore(text, from, to, options), toTransliterateError);
 
 /**
  * WASM (Rust) based transliteration: transliterates `text` from `from` to `to`, loading the WASM
- * module first if it is not loaded (see {@link preloadWasm}).
+ * module first if it is not loaded (the arguments are checked before, and nothing is loaded when
+ * `from` and `to` are the same script).
  * @param text - `string | string[]` — text to transliterate (same options for all items in an array)
  * @param from - The script/language to transliterate from
  * @param to - The script/language to transliterate to
@@ -68,11 +60,7 @@ export const transliterate_wasm = <T extends TransliterateInput>(
   to: ScriptLangType,
   options?: TransliterationOptions
 ): Effect.Effect<TransliterateOutput<T>, TransliterateError | WasmLoadError> =>
-  Effect.suspend(() =>
-    loaded
-      ? transliterateLoaded(text, from, to, options)
-      : Effect.flatMap(preloadWasm, () => transliterateLoaded(text, from, to, options))
-  );
+  attemptPromise(() => transliterateWasmCore(text, from, to, options), toWasmTransliterateError);
 
 /**
  * The `Transliterator` of the WASM (Rust) engine: the module is loaded when the layer is built
@@ -80,5 +68,8 @@ export const transliterate_wasm = <T extends TransliterateInput>(
  */
 export const WasmLayer: Layer.Layer<Transliterator, WasmLoadError> = Layer.effect(
   Transliterator,
-  Effect.as(preloadWasm, { transliterate: transliterateLoaded })
+  Effect.as(preloadWasm, {
+    transliterate: (text, from, to, options) =>
+      attemptPromise(() => transliterateWasmCore(text, from, to, options), toTransliterateError)
+  })
 );

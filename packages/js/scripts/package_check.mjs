@@ -17,7 +17,7 @@
 //   must be traced
 // - `effect` (an optional peer dependency) stays out for one who does not use `lipilekhika/effect`:
 //   it is not installed with the package, no file of the other entries (nor their types) imports
-//   it, and they all work without it. Then it is installed (the lowest version of the peer range)
+//   it, and they all work without it. Then it is installed (4.0.0, the lowest it supports; and 3, which it must not block)
 //   and every `lipilekhika/effect*` entry runs (`import`, under every runtime) and type-checks
 //
 //   bun run build && bun run test:package
@@ -153,8 +153,8 @@ transliterate('ka', 'Normal', 'Klingon');
  */
 function effectImports(packageDir) {
   const IMPORTS_EFFECT =
-    /(?:from\s*|\bimport\s*\(?\s*|\brequire\(\s*)["'](?:effect|lipilekhika\/effect)(?:\/[^"']*)?["']/;
-  const RELATIVE = /(?:from\s*|\bimport\s*\(?\s*|\brequire\(\s*)["'](\.{1,2}\/[^"']+)["']/g;
+    /(?:from\s*|\bimport\s*\(?\s*|require\(\s*)["'](?:effect|lipilekhika\/effect)(?:\/[^"']*)?["']/;
+  const RELATIVE = /(?:from\s*|\bimport\s*\(?\s*|require\(\s*)["'](\.{1,2}\/[^"']+)["']/g;
   const { exports } = JSON.parse(readFileSync(path.join(packageDir, 'package.json'), 'utf8'));
   const targets = (value) =>
     typeof value === 'string' ? [value] : Object.values(value ?? {}).flatMap(targets);
@@ -616,21 +616,37 @@ try {
     path.join(app, 'check_effect_missing.mjs'),
     "await import('lipilekhika/effect');\n"
   );
-  {
+  const expectLoadError = (label, pattern) => {
     const res = run(process.execPath, ['check_effect_missing.mjs'], app, { shell: false });
-    const label = "node import  lipilekhika/effect without effect: fails on the import of 'effect'";
-    if (!res.ok && /Cannot find (package|module) 'effect'/.test(res.output)) {
+    if (!res.ok && pattern.test(res.output)) {
       console.log(`  ok  ${label}`);
     } else {
       failed++;
       console.log(`  FAIL ${label}\n${res.output.replace(/^/gm, '        ')}`);
     }
+  };
+  expectLoadError(
+    "node import  lipilekhika/effect without effect: fails on the import of 'effect'",
+    /Cannot find (package|module) 'effect'/
+  );
+
+  // a project with `effect` 3: npm installs it next to the package (an `effect` peer range of 4
+  // made npm refuse, ERESOLVE), the other entries are unaffected, `lipilekhika/effect` says it
+  // needs 4
+  const install3 = run('npm', ['install', '--no-audit', '--no-fund', 'effect@3'], app);
+  if (install3.ok) {
+    console.log('  ok  npm install effect@3 next to the package');
+    expectLoadError(
+      'node import  lipilekhika/effect with effect 3: needs effect 4',
+      /lipilekhika\/effect needs effect 4/
+    );
+  } else {
+    failed++;
+    console.log(`  FAIL npm install effect@3\n${install3.output.replace(/^/gm, '        ')}`);
   }
 
-  // `effect` installed: the lowest version of the peer range
-  const effectVersion = JSON.parse(
-    readFileSync(path.join(packageDir, 'package.json'), 'utf8')
-  ).peerDependencies.effect.replace(/^[\^~>=]+/, '');
+  // `effect` installed: the lowest version the entries support
+  const effectVersion = '4.0.0';
   runOrThrow('npm', ['install', '--no-audit', '--no-fund', `effect@${effectVersion}`], app);
   for (const entry of Object.keys(EFFECT_ENTRIES)) {
     const file = `check_${i++}.mjs`;

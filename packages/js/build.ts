@@ -146,7 +146,7 @@ async function main() {
     await rm(path.join(packageRoot, 'dist', 'cjs', name), { force: true });
   }
   // the chunks only those entries used (eg. of `lipilekhika/effect*`, which import `effect`)
-  await removeUnreachableChunks(path.join(packageRoot, 'dist', 'cjs'));
+  await removeUnreachableChunks(packageRoot);
 
   const dist = path.join(packageRoot, 'dist');
   // CommonJS types for the `require` conditions: in this `"type": "module"` package a `.d.ts`
@@ -178,21 +178,31 @@ async function main() {
 await main();
 
 /**
- * Removes the chunks of a CommonJS build which no entry (a file which is not a chunk:
- * `<name>.cjs`, no hash) requires, directly or through another chunk.
+ * Removes the files of the CommonJS build (`dist/cjs`) which no `require` condition of the
+ * package's exports loads, directly or through another file (`require("./...")`, the only way
+ * rolldown's CommonJS output loads a chunk). Fails if an exported file is missing.
  */
-async function removeUnreachableChunks(dir: string) {
-  const files = (await readdir(dir)).filter((file) => file.endsWith('.cjs'));
-  const isChunk = (file: string) => /-[\w-]{8}\.cjs$/.test(file);
-  const reachable = new Set(files.filter((file) => !isChunk(file)));
-  const queue = [...reachable];
+async function removeUnreachableChunks(packageRoot: string) {
+  const dir = path.join(packageRoot, 'dist', 'cjs');
+  const { exports } = JSON.parse(await readFile(path.join(packageRoot, 'package.json'), 'utf8'));
+  const targets = (value: unknown): string[] =>
+    typeof value === 'string'
+      ? [value]
+      : Object.values((value ?? {}) as Record<string, unknown>).flatMap(targets);
+  const entries = targets(exports)
+    .filter((file) => file.startsWith('./dist/cjs/'))
+    .map((file) => path.basename(file));
+  const files = new Set((await readdir(dir)).filter((file) => file.endsWith('.cjs')));
+  const reachable = new Set<string>();
+  const queue = [...new Set(entries)];
   while (queue.length > 0) {
-    const code = await readFile(path.join(dir, queue.pop()!), 'utf8');
+    const file = queue.pop()!;
+    if (reachable.has(file)) continue;
+    if (!files.has(file)) throw new Error(`dist/cjs/${file} (exported or required) is missing`);
+    reachable.add(file);
+    const code = await readFile(path.join(dir, file), 'utf8');
     for (const [, required] of code.matchAll(/require\(["']\.\/([^"']+)["']\)/g)) {
-      if (!reachable.has(required)) {
-        reachable.add(required);
-        queue.push(required);
-      }
+      queue.push(required);
     }
   }
   for (const file of files) {

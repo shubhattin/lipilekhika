@@ -13,7 +13,7 @@ import { Aside } from '@astrojs/starlight/components';
 
 ## Installation
 
-`effect` (`^4`) is an optional peer dependency of `lipilekhika`:
+It needs `effect` 4, an optional peer dependency of `lipilekhika`:
 
 <Tabs>
   <TabItem label="npm" icon="npm">
@@ -39,7 +39,7 @@ import { Aside } from '@astrojs/starlight/components';
 </Tabs>
 
 <Aside type="note">
-  If you do not import from `lipilekhika/effect*`, nothing changes: `effect` is never installed or loaded. All `lipilekhika/effect*` entries are **ESM only** (matching `effect` itself).
+  If you do not import from `lipilekhika/effect*`, nothing changes: `effect` is never installed or loaded, and a project on `effect` 3 can still install `lipilekhika` (importing `lipilekhika/effect` there throws that it needs `effect` 4). All `lipilekhika/effect*` entries are **ESM only** (matching `effect` itself).
 </Aside>
 
 ## Quick Start
@@ -94,7 +94,7 @@ The plain functions (`transliterate`, `transliterate_wasm`, `transliterate_node`
 - `PureJsLayer` (`lipilekhika/effect`) — pure JS engine, synchronous, no setup.
 - `WasmLayer` (`lipilekhika/effect/wasm`) — Rust WASM engine; loads the module once when the layer is built (failing with `WasmLoadError`) and picks the right build per runtime (Cloudflare Workers, Vercel Edge, browsers, Node.js).
 - `WasmSlimLayer(source)` (`lipilekhika/effect/wasm/slim`) — Rust WASM engine initialized from the `.wasm` source you pass (a `WebAssembly.Module`, bytes, `Response`, or URL).
-- `NodeLayer` (`lipilekhika/effect/node`) — native Rust N-API engine; loads the binding once when the layer is built (failing with `NativeLoadError`). Respects the JS fallback setting (`setNativeFallback('js')` / `LIPILEKHIKA_NATIVE_FALLBACK=js` from `lipilekhika/node`).
+- `NodeLayer` (`lipilekhika/effect/node`) — native Rust N-API engine; loads the binding once when the layer is built (failing with `NativeLoadError`). With the JS fallback on (`setNativeFallback('js')` / `LIPILEKHIKA_NATIVE_FALLBACK=js`) and no binding, the layer uses the pure JS engine, chosen when it is built.
 
 All layers produce the same output. Because async setup happens when the layer is built, `transliterator.transliterate(...)` only fails with `TransliterateError`.
 
@@ -139,7 +139,11 @@ const TestLayer = Layer.succeed(Transliterator, {
 | `lipilekhika/effect/typing` | `getScriptInputTexts`, `getScriptKramaData`, `getScriptTypingDataMap` | `InvalidScriptError` |
 | `lipilekhika/effect/wasm` | `transliterate_wasm`, `preloadWasm`, `WasmLayer` | `TransliterateError \| WasmLoadError` (`transliterate_wasm`), `WasmLoadError` (`preloadWasm`, `WasmLayer`) |
 | `lipilekhika/effect/wasm/slim` | `initWasm`, `transliterate_wasm`, `WasmSlimLayer`, `WasmSource` (type) | `TransliterateError \| WasmNotInitializedError \| WasmLoadError` (`transliterate_wasm`), `WasmLoadError` (`initWasm`, `WasmSlimLayer`) |
-| `lipilekhika/effect/node` | `transliterate_node`, `preloadNode`, `NodeLayer` | `TransliterateError \| NativeLoadError` (`transliterate_node`), `NativeLoadError` (`preloadNode`, `NodeLayer`) |
+| `lipilekhika/effect/node` | `transliterate_node`, `preloadNode`, `NodeLayer`, `isNativeAvailable`, `setNativeFallback` | `TransliterateError \| NativeLoadError` (`transliterate_node`), `NativeLoadError` (`preloadNode`, `NodeLayer`) |
+
+<Aside type="caution" title="Set up through the Effect entries">
+  The Effect entries are ES modules, so they use the ES module build of `lipilekhika`. In a CommonJS app, `require('lipilekhika/wasm/slim').initWasm(...)` or `require('lipilekhika/node').setNativeFallback('js')` sets up the CommonJS copy, which the Effect entries do not see. Use `initWasm` / `WasmSlimLayer` of `lipilekhika/effect/wasm/slim` and `setNativeFallback` of `lipilekhika/effect/node` (or the `LIPILEKHIKA_NATIVE_FALLBACK=js` env var, which both copies read).
+</Aside>
 
 ## Script Data Lookups
 

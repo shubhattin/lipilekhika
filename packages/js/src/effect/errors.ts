@@ -1,5 +1,8 @@
 import { Data } from 'effect';
 
+/** The mark of an error of loading the WASM module (`markWasmLoadFailure` of the package) */
+const WASM_LOAD_FAILURE = Symbol.for('lipilekhika.wasmLoadFailure');
+
 /** A script or language name which is not one of the supported ones (`ERR_LIPI_INVALID_SCRIPT`) */
 export class InvalidScriptError extends Data.TaggedError('InvalidScriptError')<{
   /** The value given as the script / language */
@@ -99,7 +102,8 @@ const nativeLoadError = (error: object): NativeLoadError => {
 
 /**
  * The typed error of an error thrown by a `lipilekhika` function, from its `code`
- * (`ERR_LIPI_*`, see `LipiErrorCode`), or `null` for any other value (not an error of an
+ * (`ERR_LIPI_*`, see `LipiErrorCode`) or, for an error of loading the WASM module (a failed
+ * fetch, a module which does not compile), its mark; `null` for any other value (not an error of an
  * invalid argument or of loading a module: a bug, a defect for Effect).
  *
  * The functions of `lipilekhika/effect` use it: an error with a code fails the `Effect` with its
@@ -125,7 +129,10 @@ export function fromLipiError(error: unknown): LipiEffectError | null {
       return new WasmNotInitializedError({ message });
     case 'ERR_LIPI_NATIVE_LOAD':
       return nativeLoadError(error);
-    default:
-      return null;
   }
+  // an error of loading the WASM module, as thrown (it has no code of the package)
+  if ((error as { [WASM_LOAD_FAILURE]?: unknown })[WASM_LOAD_FAILURE] === true) {
+    return new WasmLoadError({ message, cause: error });
+  }
+  return null;
 }
