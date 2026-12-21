@@ -11,7 +11,7 @@ import { LinkCard } from '@astrojs/starlight/components';
 import { Aside } from '@astrojs/starlight/components';
 import { PACKAGE_CURRENT_VERSION } from '~/tools/macros';
 
-Lipi Lekhika offers a typesafe, tree-shakable package for JavaScript/TypeScript. It has support for all major javascript packaging formats namely **ESM**, **CommonJS** and **UMD**.
+Lipi Lekhika offers a type-safe, tree-shakable package for JavaScript and TypeScript, supporting **ESM**, **CommonJS**, and **UMD**.
 
 ## Installation
 
@@ -32,7 +32,7 @@ Lipi Lekhika offers a typesafe, tree-shakable package for JavaScript/TypeScript.
 
 ## Usage
 
-For transliteration use the `transliterate` function. Pass `text` as `string | string[]`; the result is a `string` or `string[]` with the same shape, returned synchronously.
+Use `transliterate` to convert text between scripts. Pass `text` as a `string` or `string[]`; it returns a `string` or `string[]` with the same shape synchronously.
 
 ```ts
 import { transliterate } from 'lipilekhika';
@@ -41,15 +41,21 @@ const result = transliterate('na jAyatE mriyatE vA', 'Normal', 'Devanagari');
 console.log(result); // न जायते म्रियते वा
 ```
 
-The data of all scripts is part of the package (ESM, CommonJS and UMD alike): nothing is fetched or loaded, the data of a script is read on its first use. With it the whole UMD build is ~23 KB gzipped (~20 KB brotli); see the [bundle sizes](https://github.com/shubhattin/lipilekhika/tree/main/packages/js#-bundle-size) of each entry.
+All script data is bundled directly into the package (across ESM, CommonJS, and UMD). Nothing is fetched or loaded asynchronously—each script's data is initialized on first use. Even with all scripts included, the full UMD build is ~23 KB gzipped (~20 KB brotli); see the [bundle sizes](https://github.com/shubhattin/lipilekhika/tree/main/packages/js#-bundle-size) for each entry point.
 
 <Aside type="note" title="Upgrading from 1.x">
-  From **2.0**, `transliterate`, `getAllOptions`, `getSchwaStatusForScript` and the typing data functions are synchronous: in 1.x they return a promise. `await` on them still works in 2.0, `.then(...)` / `.catch(...)` do not: an error (an invalid script name, text or option) is thrown, catch it with `try` / `catch`. `preloadScriptData` / `preloadAllScriptData` are removed, there is nothing to load. See the [changelog](https://github.com/shubhattin/lipilekhika/blob/main/packages/js/CHANGELOG.md) for the migration notes.
+  Starting in **2.0**, `transliterate`, `getAllOptions`, `getSchwaStatusForScript`, and the typing
+  data functions are synchronous (in 1.x they returned a promise). Calling `await` on them still
+  works in 2.0, but `.then(...)` and `.catch(...)` do not—errors (such as an invalid script name,
+  text, or option) are thrown synchronously and should be caught with `try` / `catch`.
+  `preloadScriptData` and `preloadAllScriptData` have been removed since there is nothing to load.
+  See the [changelog](https://github.com/shubhattin/lipilekhika/blob/main/packages/js/CHANGELOG.md)
+  for full migration notes.
 </Aside>
 
-- For commonjs you can use the `require('lipilekhika')` syntax.
-- The Script/Language names are type safe so you will get editor support for autocompletion for names(including aliases).
-- You can also pass in **custom transliteration options** to the `transliterate` as the fourth argument to the function.
+- For CommonJS, use `require('lipilekhika')`.
+- Script and language names are type-safe, giving you editor autocompletion for all supported names (including aliases).
+- You can pass **custom transliteration options** as the fourth argument to `transliterate`.
 
 <LinkCard
   title="Custom Transliteration Options"
@@ -86,7 +92,7 @@ The package also exports the following constants and utilities:
 - **`LANG_LIST`** — Array of all supported language names mapped to scripts
 - **`ALL_LANG_SCRIPT_LIST`** — Combined list of all supported scripts and languages
 - **`getAllOptions(from, to)`** — Returns the available custom transliteration options for a specific script pair (`string[]`)
-- **`getSchwaStatusForScript(script)`** — Whether a Brahmic script writes the inherent vowel (schwa) after a consonant (`boolean`), `null` for the other scripts
+- **`getSchwaStatusForScript(script)`** — Returns whether a Brahmic script writes the inherent vowel (schwa) after a consonant (`boolean`), or `null` for non-Brahmic scripts
 
 **TypeScript Types:**
 
@@ -102,7 +108,7 @@ The package also exports the following constants and utilities:
 
 ## Using Without a Package Manager
 
-You can also use the package directly in the browser using the ESM and UMD Packages
+You can also use the package directly in the browser via the ESM or UMD builds.
 
 ### ESM in Browser
 
@@ -122,23 +128,25 @@ You can also use the package directly in the browser using the ESM and UMD Packa
 </script>
 ```
 
-The UMD build is a single standalone file with the data of all scripts: it makes no other request, so it works offline and needs no `connect-src` in a Content Security Policy.
+The UMD build is a single standalone file containing all script data. It makes no external requests, so it works offline and requires no `connect-src` entry in a Content Security Policy.
 
 <Aside type="caution">
-  The links above point to the latest version of the package. You should use it with a specific
-  version number to avoid breaking changes. Current version is **{PACKAGE_CURRENT_VERSION}**. -
-  **UMD** :-{' '}
-  <a
-    href={`https://cdn.jsdelivr.net/npm/lipilekhika@${PACKAGE_CURRENT_VERSION}`}
-  >{`https://cdn.jsdelivr.net/npm/lipilekhika@${PACKAGE_CURRENT_VERSION}`}</a>
-  - **ESM** :-{' '}
-  <a
-    href={`https://cdn.jsdelivr.net/npm/lipilekhika@${PACKAGE_CURRENT_VERSION}/dist/esm/index.mjs`}>{`https://cdn.jsdelivr.net/npm/lipilekhika@${PACKAGE_CURRENT_VERSION}/dist/esm/index.mjs`}</a>
+  The links above point to the latest version of the package. Pin a specific version to avoid
+  unexpected breaking changes (current version: **{PACKAGE_CURRENT_VERSION}**):
+
+  - **UMD**:{' '}
+    <a
+      href={`https://cdn.jsdelivr.net/npm/lipilekhika@${PACKAGE_CURRENT_VERSION}`}
+    >{`https://cdn.jsdelivr.net/npm/lipilekhika@${PACKAGE_CURRENT_VERSION}`}</a>
+  - **ESM**:{' '}
+    <a
+      href={`https://cdn.jsdelivr.net/npm/lipilekhika@${PACKAGE_CURRENT_VERSION}/dist/esm/index.mjs`}
+    >{`https://cdn.jsdelivr.net/npm/lipilekhika@${PACKAGE_CURRENT_VERSION}/dist/esm/index.mjs`}</a>
 </Aside>
 
 ## Typing Tool
 
-For Browser environments we have a premade plugin for multiple frontend frameworks to use Lipi Lekhika's realtime typing features.
+For browser environments, Lipi Lekhika provides a ready-to-use plugin for several frontend frameworks to enable real-time typing.
 
 <LinkCard
   title="Browser Typing Tool Usage"
@@ -146,7 +154,7 @@ For Browser environments we have a premade plugin for multiple frontend framewor
   description="Detailed Guide on implementing Realtime typing"
 />
 
-An environment-agnostic reference guide to implement Realtime typing is any environment is available at the link below.
+For an environment-agnostic guide to implementing real-time typing in any environment, see the reference below.
 
 <LinkCard
   title="Reference Guide to implement Realtime typing"
@@ -179,7 +187,7 @@ const diff = ctx.takeKeyInput('k');
   The native module **only works in server-side JavaScript runtimes** — Node.js, Bun, and Deno. It does **not** work in browsers, Cloudflare Workers or other edge runtimes (use [`lipilekhika/wasm`](/getting-started/wasm/#cloudflare-workers-and-vercel-edge) there).
 
   Prebuilt binaries are provided for the following platforms:
-  - **Linux** — x86_64, aarch64 (glibc and musl, eg. Alpine)
+  - **Linux** — x86_64, aarch64 (glibc and musl, e.g., Alpine)
   - **macOS** — x86_64 (Intel), aarch64 (Apple Silicon)
   - **Windows** — x86_64, aarch64
   - **Android** — aarch64
@@ -189,7 +197,7 @@ const diff = ctx.takeKeyInput('k');
 
 ### JS Fallback
 
-When the native binary can not be loaded (a deployment without it, an unsupported platform), `transliterate_node` and `preloadNode` throw by default, so a missing binary never turns into a silent slowdown. You can opt in to a fallback to the pure JS engine (same output as `transliterate`, slower), which logs one `console.warn`:
+When the native binary cannot be loaded (for example, on an unsupported platform or in a deployment missing the binary), `transliterate_node` and `preloadNode` throw by default so a missing binary never causes a silent slowdown. You can opt in to falling back to the pure JS engine (same output as `transliterate`, but slower), which logs a single `console.warn`:
 
 ```ts
 import { setNativeFallback, isNativeAvailable, transliterate_node } from 'lipilekhika/node';
@@ -200,11 +208,11 @@ await transliterate_node('namaskAra', 'Normal', 'Telugu'); // native, or JS if t
 await isNativeAvailable(); // true / false, never throws
 ```
 
-`setNativeFallback('none')` goes back to throwing, and takes precedence over the env var. The `createTypingContext` of `lipilekhika/node` has no fallback: use the one from `lipilekhika/typing`.
+`setNativeFallback('none')` restores throwing behavior and takes precedence over the environment variable. `createTypingContext` from `lipilekhika/node` has no JS fallback—use the one from `lipilekhika/typing` instead.
 
 ### Bundlers and Serverless
 
-The native binaries are in the package at `dist/native/index.<platform>.node` (eg. `index.linux-x64-gnu.node`), next to `dist/esm` and `dist/cjs`, and are loaded at runtime. A deployment needs the binary of the platform it runs on. The setups below are checked on every change in CI (a production build, run from a copy of its output):
+The native binaries live in the package at `dist/native/index.<platform>.node` (e.g., `index.linux-x64-gnu.node`), alongside `dist/esm` and `dist/cjs`, and are loaded at runtime. Your deployment must include the binary for its target platform. The setups below are verified on every change in CI (using a production build run from a copy of its output):
 
 | Setup | Native out of the box | What to do |
 | --- | --- | --- |
@@ -217,7 +225,7 @@ The native binaries are in the package at `dist/native/index.<platform>.node` (e
 | Bundling the package into the output (esbuild, Rollup, Rolldown, webpack, Vite SSR `noExternal`, `bun build`, AWS CDK `NodejsFunction`) | ❌ | keep `lipilekhika` external (eg. CDK `bundling.nodeModules: ['lipilekhika']`), or ship `dist/native` and set `LIPILEKHIKA_NATIVE_LIBRARY_PATH` |
 | Cloudflare Workers / Pages, edge runtimes | never (no native code there) | use [`lipilekhika/wasm`](/getting-started/wasm/#cloudflare-workers-and-vercel-edge); importing `lipilekhika/node` there does not throw, and the JS fallback works |
 
-For Next.js, keep the package out of the server bundle and add the binaries to the traced files (in a monorepo, point the path to the `node_modules` that has `lipilekhika`, eg. `../../node_modules/...`):
+For Next.js, keep the package out of the server bundle and add the binaries to the traced files (in a monorepo, point the path to the `node_modules` that contains `lipilekhika`, e.g., `../../node_modules/...`):
 
 ```js title="next.config.mjs"
 export default {
@@ -229,5 +237,5 @@ export default {
 With **pnpm's default isolated layout** (and webpack), use `./node_modules/.pnpm/lipilekhika@*/node_modules/lipilekhika/dist/native/**` instead (with `./node_modules/lipilekhika/...`, standalone output creates a plain `node_modules/lipilekhika` directory that shadows pnpm's symlink to the package).
 
 - **`LIPILEKHIKA_NATIVE_LIBRARY_PATH`** (or `NAPI_RS_NATIVE_LIBRARY_PATH`) — the full path of the `.node` file to load, in place of the one in the package.
-- Up to 1.1.0 (from 1.0.14) the binaries were not found by file tracers at all (the deployment threw `Missing native Lipilekhika binary`): update to a newer version.
-- For a stack not listed, **exercise a production-like build** before relying on it, and check with `isNativeAvailable()`.
+- In versions 1.0.14 through 1.1.0, file tracers did not detect the binaries (causing deployments to throw `Missing native Lipilekhika binary`); upgrade to a newer version.
+- For stacks not listed above, **test a production-like build** and verify with `isNativeAvailable()` before relying on native bindings.

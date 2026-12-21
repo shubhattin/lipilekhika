@@ -11,7 +11,7 @@
 
 ## ✨ Features
 
-- 🔄 **Bidirectional Transliteration** — Supports all the modern Indian scripts, along with the standard romanization schemes such as IAST, ITRANS, SLP1 and Harvard-Kyoto ([script guide](https://lipilekhika.in/reference/script_guide/))
+- 🔄 **Bidirectional Transliteration** — Supports all modern Indian scripts alongside standard romanization schemes such as IAST, ITRANS, SLP1, and Harvard-Kyoto ([script guide](https://lipilekhika.in/reference/script_guide/))
 - ⌨️ **Realtime Typing** — Stateful context for character-by-character input
 - 🎯 **Customizable Options** — Fine-tune transliteration and typing behaviour
 - 📦 **Embedded Script Data** — All data bundled for predictable runtime behaviour
@@ -81,7 +81,7 @@ func main() {
 - `(*typing.TypingContext).ClearContext()`
 - `typing.GetScriptTypingDataMap(script)` — the characters of a script with the keys that type them
 - `typing.GetScriptKramaData(script)` — the characters of a script with their types
-- `typing.GetScriptInputTexts(script)` — every text a script reads, with the other spellings of its letters (`R^i` beside `RRi` in ITRANS), sorted by text
+- `typing.GetScriptInputTexts(script)` — every input token a script recognizes, including alternate spellings (`R^i` alongside `RRi` in ITRANS), sorted by text
 
 📖 Reference: [pkg.go.dev/github.com/shubhattin/lipilekhika/packages/go/lipilekhika](https://pkg.go.dev/github.com/shubhattin/lipilekhika/packages/go/lipilekhika)
 

@@ -32,7 +32,7 @@ Lipi Lekhika offers a powerful Python package with full type hints and IDE suppo
   </TabItem>
 </Tabs>
 
-**Requirements:** Python 3.10 or higher (CPython). Prebuilt wheels for Linux (glibc and musl), macOS and Windows cover every Python from 3.10 on, and the free-threaded Python (no GIL) from 3.14 on (`3.14t`, `3.15t`, ...). Android: Python 3.14
+**Requirements:** Python 3.10 or higher (CPython). Prebuilt wheels for Linux (glibc and musl), macOS, and Windows cover Python 3.10+ as well as free-threaded (no-GIL) Python 3.14+ (`3.14t`, `3.15t`, ...). Android requires Python 3.14.
 
 
 ## Usage
@@ -361,7 +361,7 @@ for text, char_type, mappings in typing_map.script_specific_krama_map:
 
 #### `get_script_input_texts(script)`
 
-Returns every text a script reads when converting from it, in the order of its script data: the main text of each character and its other spellings (`R^i` beside `RRi` in ITRANS, `x` for क्ष). Texts which are only a step towards a longer one are included too (`O` of ITRANS, on the way to `OM`), so to get the other spellings of a text keep the ones which convert to the same text as it.
+Returns every input sequence a script recognizes when transliterating from it, in script-data order. This includes each character's primary sequence as well as alternate spellings (such as `R^i` alongside `RRi` in ITRANS, or `x` for क्ष). Intermediate prefixes that lead to longer sequences are also included (such as `O` in ITRANS on the way to `OM`), so to find alternate spellings for a given input, filter for entries that transliterate to the same output.
 
 **Parameters:**
 - `script: ScriptLangType` — The script to get the texts for

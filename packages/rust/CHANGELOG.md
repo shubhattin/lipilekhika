@@ -3,11 +3,11 @@
 ## rust-lib@2.0.0 (Unreleased)
 
 - Smaller `lipi_data.bin` (v4, `225.8 → 81.8 KiB`, −64%): shared typing maps, compact SoA map columns, inline single-krama encoding, dropped `list_meta`, and WASM size reductions (`lipilekhika.wasm` `365 → 188 KB` raw, `96.6 → 74.0 KB` gzip) with no steady-state performance regression
-- New `typing::get_script_input_texts(script)`: every text a script reads, with the other spellings of its letters (ITRANS `R^i` for `RRi`)
+- New `typing::get_script_input_texts(script)`: returns every input token a script recognizes, including alternate spellings (e.g., ITRANS `R^i` for `RRi`)
 - Faster transliteration (~2.1×, 25.3 → 11.9 ms; multi-thread 5.7 → 2.8 ms) and typing (~2.0×, 112 → 56.8 ms) via combined char tables, inline compact trie, flat krama metadata, packed 3-byte context, and zero-cursor streaming fast paths ([#247](https://github.com/shubhattin/lipilekhika/pull/247))
 - Script data is read in place: `lipi_data.bin` now holds every lookup table in the layout the engine uses, so loading a script decodes nothing and builds no tables (first call 24,960 allocations / 1.72 MB → 5 / 17 KB, ~2.4 → ~0.1 ms; WASM gzip 108 → 96 KB). `bincode` is no longer a dependency
-- **Breaking:** the `ScriptData` returned by `preload_script_data` no longer implements `Serialize` / `Deserialize`, and its fields are views into the embedded data (`krama_text_arr`, `list` and `text_to_krama_map` as `Vec`s are gone, `String` fields are `&'static str`). Use it only to preload a script
-- **Breaking:** big-endian targets are not supported (the data is read in place as little-endian, a big-endian build fails with a compile error)
+- **Breaking:** `ScriptData` (returned by `preload_script_data`) no longer implements `Serialize` / `Deserialize`, and its fields are now views into the embedded data (`Vec` fields `krama_text_arr`, `list`, and `text_to_krama_map` have been removed, and `String` fields are now `&'static str`). Use it only to preload a script
+- **Breaking:** big-endian targets are no longer supported (embedded data is read in place as little-endian; big-endian builds fail at compile time)
 - Faster typing (~2.2×, 57.3 → 25.6 ms): `TypingContext` resumes from a checkpoint before the last unsettled token instead of transliterating the whole word again on every key, and diffs the output 8 bytes at a time. Faster transliteration (~6%, 11.9 → 11.2 ms): a streaming `Other → Other` fast path (IAST / ITRANS / HK / SLP1 / Normal pairs), Brahmic-first char lookup and a 3-byte UTF-8 fast path for the Indic blocks ([#252](https://github.com/shubhattin/lipilekhika/pull/252))
 
 ## rust-lib@1.2.0
