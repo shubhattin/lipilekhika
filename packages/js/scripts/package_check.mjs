@@ -15,6 +15,10 @@
 //   deployment made by those tools has no binary. And `lipilekhika/wasm/slim` given the path of
 //   `lipilekhika/lipilekhika.wasm` (`import.meta.resolve`, `require.resolve`): the `.wasm` file
 //   must be traced
+// - `effect` (an optional peer dependency) stays out for one who does not use `lipilekhika/effect`:
+//   it is not installed with the package, no file of the other entries (nor their types) imports
+//   it, and they all work without it. Then it is installed (the lowest version of the peer range)
+//   and every `lipilekhika/effect*` entry runs (`import`, under every runtime) and type-checks
 //
 //   bun run build && bun run test:package
 //   node scripts/package_check.mjs --tarball lipilekhika-1.1.0.tgz   (a tarball packed before)
@@ -92,9 +96,102 @@ const ENTRIES = {
     check('transliterate_wasm', await m.transliterate_wasm(TEXT, 'Normal', 'Devanagari'));`
 };
 
+/** The check of each `lipilekhika/effect*` entry (the module is `m`, `effect` is `E`), ESM only */
+const EFFECT_ENTRIES = {
+  'lipilekhika/effect': `
+    check('transliterate', E.Effect.runSync(m.transliterate(TEXT, 'Normal', 'Devanagari')));
+    checkEq('InvalidScriptError', E.Effect.runSync(m.transliterate(TEXT, 'Normal', 'x').pipe(
+      E.Effect.catchTag('InvalidScriptError', (e) => E.Effect.succeed('caught ' + e.script)))), 'caught x');
+    checkEq('getSchwaStatusForScript', E.Effect.runSync(m.getSchwaStatusForScript('Devanagari')), false);
+    check('Transliterator (PureJsLayer)', E.Effect.runSync(useService(m.Transliterator).pipe(E.Effect.provide(m.PureJsLayer))));`,
+  'lipilekhika/effect/typing': `
+    checkEq('getScriptInputTexts', E.Effect.runSync(m.getScriptInputTexts('ITRANS')).includes('R^i'), true);`,
+  'lipilekhika/effect/wasm': `
+    check('transliterate_wasm', await E.Effect.runPromise(m.transliterate_wasm(TEXT, 'Normal', 'Devanagari')));
+    check('Transliterator (WasmLayer)', await E.Effect.runPromise(useService((await import('lipilekhika/effect')).Transliterator).pipe(E.Effect.provide(m.WasmLayer))));`,
+  'lipilekhika/effect/wasm/slim': `
+    const wasm = readFileSync(requireFromHere.resolve('lipilekhika/lipilekhika.wasm'));
+    check('Transliterator (WasmSlimLayer)', await E.Effect.runPromise(useService((await import('lipilekhika/effect')).Transliterator).pipe(E.Effect.provide(m.WasmSlimLayer(wasm)))));
+    check('transliterate_wasm', await E.Effect.runPromise(m.transliterate_wasm(TEXT, 'Normal', 'Devanagari')));`,
+  'lipilekhika/effect/node': `
+    check('transliterate_node', await E.Effect.runPromise(m.transliterate_node(TEXT, 'Normal', 'Devanagari')));
+    check('Transliterator (NodeLayer)', await E.Effect.runPromise(useService((await import('lipilekhika/effect')).Transliterator).pipe(E.Effect.provide(m.NodeLayer))));`
+};
+
+/** The `lipilekhika/effect*` types, as a user writes them (`effect` installed) */
+const TYPES_EFFECT_CONSUMER = `import { Effect, Layer } from 'effect';
+import {
+  transliterate,
+  Transliterator,
+  PureJsLayer,
+  type InvalidScriptError,
+  type TransliterateError
+} from 'lipilekhika/effect';
+import { getScriptInputTexts } from 'lipilekhika/effect/typing';
+import { WasmLayer, transliterate_wasm } from 'lipilekhika/effect/wasm';
+import { WasmSlimLayer } from 'lipilekhika/effect/wasm/slim';
+import { NodeLayer, transliterate_node } from 'lipilekhika/effect/node';
+
+export const many: Effect.Effect<string[], TransliterateError> = transliterate(['ka'], 'Normal', 'Devanagari');
+export const one = transliterate_wasm('ka', 'Normal', 'Devanagari');
+export const native = transliterate_node('ka', 'Normal', 'Devanagari');
+export const texts: Effect.Effect<string[], InvalidScriptError> = getScriptInputTexts('ITRANS');
+const program: Effect.Effect<string, TransliterateError, Transliterator> = Effect.gen(function* () {
+  const transliterator = yield* Transliterator;
+  return yield* transliterator.transliterate('ka', 'Normal', 'Devanagari');
+});
+const layers: Layer.Layer<Transliterator, unknown>[] = [PureJsLayer, WasmLayer, NodeLayer, WasmSlimLayer(new Uint8Array())];
+export const runs = layers.map((layer) => Effect.runPromise(program.pipe(Effect.provide(layer), Effect.orDie)));
+// @ts-expect-error not a script
+transliterate('ka', 'Normal', 'Klingon');
+`;
+
+/**
+ * What loads `effect` without `lipilekhika/effect*`: every file (code and types) of every other
+ * export of the package (all its conditions), and every file those import in the package, must
+ * not import `effect` or a `lipilekhika/effect*` entry
+ */
+function effectImports(packageDir) {
+  const IMPORTS_EFFECT =
+    /(?:from\s*|\bimport\s*\(?\s*|\brequire\(\s*)["'](?:effect|lipilekhika\/effect)(?:\/[^"']*)?["']/;
+  const RELATIVE = /(?:from\s*|\bimport\s*\(?\s*|\brequire\(\s*)["'](\.{1,2}\/[^"']+)["']/g;
+  const { exports } = JSON.parse(readFileSync(path.join(packageDir, 'package.json'), 'utf8'));
+  const targets = (value) =>
+    typeof value === 'string' ? [value] : Object.values(value ?? {}).flatMap(targets);
+  const queue = Object.entries(exports)
+    .filter(([subpath]) => !subpath.startsWith('./effect'))
+    .flatMap(([, value]) => targets(value))
+    .filter((file) => /\.(m|c)?js$|\.d\.(m|c)?ts$/.test(file))
+    .map((file) => path.join(packageDir, file));
+  const seen = new Set();
+  const problems = [];
+  while (queue.length > 0) {
+    const file = queue.pop();
+    if (seen.has(file) || !existsSync(file)) continue;
+    seen.add(file);
+    const code = readFileSync(file, 'utf8');
+    const name = path.relative(packageDir, file);
+    if (IMPORTS_EFFECT.test(code)) problems.push(`${name} imports effect (or lipilekhika/effect*)`);
+    for (const [, relative] of code.matchAll(RELATIVE)) {
+      queue.push(path.resolve(path.dirname(file), relative));
+    }
+  }
+  if (seen.size < 10) problems.push(`only ${seen.size} files checked`);
+  return problems;
+}
+
 const consumerScript = (entry, kind) => `${
   kind === 'esm'
-    ? `import * as m from '${entry}';
+    ? `import * as m from '${entry}';${
+        entry in EFFECT_ENTRIES
+          ? `
+import * as E from 'effect';
+const useService = (Transliterator) => E.Effect.gen(function* () {
+  const transliterator = yield* Transliterator;
+  return yield* transliterator.transliterate(TEXT, 'Normal', 'Devanagari');
+});`
+          : ''
+      }
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 const requireFromHere = createRequire(import.meta.url);`
@@ -126,7 +223,7 @@ const type = async (createTypingContext) => {
   await ctx.ready;
   return typeSync(ctx);
 };
-async function main() {${ENTRIES[entry]}
+async function main() {${ENTRIES[entry] ?? EFFECT_ENTRIES[entry]}
 }
 main().then(
   () => {
@@ -418,6 +515,22 @@ try {
     app
   );
 
+  // `effect` is an optional peer dependency: not installed with the package, and imported by no
+  // file of the other entries
+  const packageDir = path.join(app, 'node_modules', 'lipilekhika');
+  const effectProblems = [
+    ...(existsSync(path.join(app, 'node_modules', 'effect'))
+      ? ['`effect` was installed with the package']
+      : []),
+    ...effectImports(packageDir)
+  ];
+  if (effectProblems.length === 0) {
+    console.log('  ok  effect: not installed, imported only by lipilekhika/effect*');
+  } else {
+    failed++;
+    console.log(`  FAIL effect stays out\n${effectProblems.join('\n').replace(/^/gm, '        ')}`);
+  }
+
   // the default runtimes are skipped when not installed, the ones given must all be there
   const explicit = arg('--runtimes');
   const runtimes = (explicit ?? 'node,bun,deno').split(',').filter((runtime) => {
@@ -494,6 +607,62 @@ try {
     } else {
       failed++;
       console.log(`  FAIL types ${label}\n${res.output.replace(/^/gm, '        ')}`);
+    }
+  }
+
+  // without `effect`, `lipilekhika/effect` fails to load on its missing import (the other entries
+  // ran above without it)
+  writeFileSync(
+    path.join(app, 'check_effect_missing.mjs'),
+    "await import('lipilekhika/effect');\n"
+  );
+  {
+    const res = run(process.execPath, ['check_effect_missing.mjs'], app, { shell: false });
+    const label = "node import  lipilekhika/effect without effect: fails on the import of 'effect'";
+    if (!res.ok && /Cannot find (package|module) 'effect'/.test(res.output)) {
+      console.log(`  ok  ${label}`);
+    } else {
+      failed++;
+      console.log(`  FAIL ${label}\n${res.output.replace(/^/gm, '        ')}`);
+    }
+  }
+
+  // `effect` installed: the lowest version of the peer range
+  const effectVersion = JSON.parse(
+    readFileSync(path.join(packageDir, 'package.json'), 'utf8')
+  ).peerDependencies.effect.replace(/^[\^~>=]+/, '');
+  runOrThrow('npm', ['install', '--no-audit', '--no-fund', `effect@${effectVersion}`], app);
+  for (const entry of Object.keys(EFFECT_ENTRIES)) {
+    const file = `check_${i++}.mjs`;
+    writeFileSync(path.join(app, file), consumerScript(entry, 'esm'));
+    for (const runtime of runtimes) {
+      const label = `${runtime.padEnd(4)} import  ${entry} (effect@${effectVersion})`;
+      const res = run(runtime, runtimeArgs(runtime, file), app);
+      if (res.ok) {
+        console.log(`  ok  ${label}`);
+      } else {
+        failed++;
+        console.log(`  FAIL ${label}\n${res.output.replace(/^/gm, '        ')}`);
+      }
+    }
+  }
+  writeFileSync(path.join(app, 'types_effect.mts'), TYPES_EFFECT_CONSUMER);
+  writeFileSync(path.join(app, 'types_effect_bundler.ts'), TYPES_EFFECT_CONSUMER);
+  for (const [label, args] of [
+    ['nodenext', ['--module', 'nodenext', 'types_effect.mts']],
+    ['bundler', ['--module', 'esnext', '--moduleResolution', 'bundler', 'types_effect_bundler.ts']]
+  ]) {
+    // what `effect` needs: ES2015+ (generators) and the `Disposable` types
+    const EFFECT_TSC = ['--noEmit', '--strict', '--target', 'es2022'];
+    const lib = ['--lib', 'es2022,dom,esnext.disposable'];
+    const res = run(process.execPath, [tsc, ...EFFECT_TSC, ...lib, ...args], app, { shell: false });
+    if (res.ok) {
+      console.log(`  ok  types lipilekhika/effect* ${label} (effect@${effectVersion})`);
+    } else {
+      failed++;
+      console.log(
+        `  FAIL types lipilekhika/effect* ${label}\n${res.output.replace(/^/gm, '        ')}`
+      );
     }
   }
 

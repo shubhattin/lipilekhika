@@ -1,9 +1,18 @@
 #!/usr/bin/env bun
 
-import { copyFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+
+/** The entries of `lipilekhika/effect*` (in `dist/esm`, and their declarations in `dist`) */
+const EFFECT_ENTRIES = [
+  'effect',
+  'effect_typing',
+  'effect_wasm',
+  'effect_wasm_slim',
+  'effect_node'
+];
 
 type RunOptions = {
   cwd: string;
@@ -102,11 +111,42 @@ async function main() {
     }
   );
 
+  // `lipilekhika/effect*` import the package by its name, kept as imports of the declarations
+  // above: copies of them where `scripts/tsconfig.api-extractor.json` resolves those imports.
+  // `lipilekhika/effect` first, the declarations of its sub-entries import it.
+  const packageTypes = path.join(packageRoot, 'dist', 'types', 'node_modules', 'lipilekhika');
+  await mkdir(packageTypes, { recursive: true });
+  for (const name of ['index', 'typing', 'node', 'wasm', 'wasm_slim']) {
+    await copyFile(
+      path.join(packageRoot, 'dist', `${name}.d.ts`),
+      path.join(packageTypes, `${name}.d.ts`)
+    );
+  }
+  for (const name of EFFECT_ENTRIES) {
+    runStep(
+      `.d.ts file unification (${name})`,
+      'bun',
+      ['api-extractor', 'run', '--local', '--config', `scripts/api-extractor.${name}.json`],
+      { cwd: packageRoot, quiet: true }
+    );
+    if (name === 'effect') {
+      await copyFile(
+        path.join(packageRoot, 'dist', 'effect.d.ts'),
+        path.join(packageTypes, 'effect.d.ts')
+      );
+    }
+  }
+
   // The `workerd` / `edge-light` builds of `lipilekhika/wasm` import the `.wasm` file as a module,
   // which only ESM tooling for those runtimes does: no CommonJS build is exported for them.
-  for (const name of ['wasm.workerd.cjs', 'wasm.edge-light.cjs', 'wasm.browser.cjs']) {
+  // `lipilekhika/effect*` are ESM only, like `effect` (`require` of an ES module loads them in
+  // Node.js 20.19+ / 22.12+, Bun and Deno)
+  const ESM_ONLY = ['wasm.workerd', 'wasm.edge-light', 'wasm.browser'];
+  for (const name of [...ESM_ONLY, ...EFFECT_ENTRIES].map((entry) => `${entry}.cjs`)) {
     await rm(path.join(packageRoot, 'dist', 'cjs', name), { force: true });
   }
+  // the chunks only those entries used (eg. of `lipilekhika/effect*`, which import `effect`)
+  await removeUnreachableChunks(path.join(packageRoot, 'dist', 'cjs'));
 
   const dist = path.join(packageRoot, 'dist');
   // CommonJS types for the `require` conditions: in this `"type": "module"` package a `.d.ts`
@@ -136,6 +176,29 @@ async function main() {
 }
 
 await main();
+
+/**
+ * Removes the chunks of a CommonJS build which no entry (a file which is not a chunk:
+ * `<name>.cjs`, no hash) requires, directly or through another chunk.
+ */
+async function removeUnreachableChunks(dir: string) {
+  const files = (await readdir(dir)).filter((file) => file.endsWith('.cjs'));
+  const isChunk = (file: string) => /-[\w-]{8}\.cjs$/.test(file);
+  const reachable = new Set(files.filter((file) => !isChunk(file)));
+  const queue = [...reachable];
+  while (queue.length > 0) {
+    const code = await readFile(path.join(dir, queue.pop()!), 'utf8');
+    for (const [, required] of code.matchAll(/require\(["']\.\/([^"']+)["']\)/g)) {
+      if (!reachable.has(required)) {
+        reachable.add(required);
+        queue.push(required);
+      }
+    }
+  }
+  for (const file of files) {
+    if (!reachable.has(file)) await rm(path.join(dir, file));
+  }
+}
 
 function runStep(name: string, command: string, args: string[], opts: RunOptions) {
   const res = spawnSync(command, args, {

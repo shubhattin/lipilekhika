@@ -17,6 +17,19 @@ The data of all scripts is now part of the package, in every build (ESM, CommonJ
 - Slightly faster pure JS transliteration and typing without the promise per call (mitata, Node.js 26): all transliteration cases `39.5` → `38.0 ms` (−3.8%), typing emulation `336.9` → `329.9 ms` (−2.1%), typing cases `0.87` → `0.80 ms` (−8%)
 - Unchanged and still asynchronous: `transliterate_wasm`, `preloadWasm` (`lipilekhika`, `lipilekhika/wasm`), `initWasm` (`lipilekhika/wasm/slim`) and `lipilekhika/node` (`transliterate_node`, `preloadNode`, `isNativeAvailable`, its `createTypingContext` with `ready`)
 
+### Effect: `lipilekhika/effect`
+
+The API as [Effect](https://effect.website) (v4) `Effect`s with typed errors, in `lipilekhika/effect`, `lipilekhika/effect/typing`, `lipilekhika/effect/wasm`, `lipilekhika/effect/wasm/slim` and `lipilekhika/effect/node` (ES modules, like `effect`). `effect` is an optional peer dependency (`^4.0.0`): it is not installed with the package, and no other entry imports it (or its types).
+
+- `transliterate`, `getAllOptions`, `getSchwaStatusForScript`, the script data lookups of `lipilekhika/typing` (`getScriptInputTexts`, `getScriptKramaData`, `getScriptTypingDataMap`), `transliterate_wasm` / `preloadWasm` / `initWasm` and `transliterate_node` / `preloadNode` return an `Effect`, run when it is run, with the input's types (`string` / `string[]`, the script names)
+- Typed errors (`Data.TaggedError`): `InvalidScriptError` (`script`), `InvalidTextError`, `InvalidOptionsError` (`key`), `WasmLoadError`, `WasmNotInitializedError`, `NativeLoadError` (`reason`, `binary`). Any other thrown error (a bug) is a defect
+- The `Transliterator` service with a layer per engine: `PureJsLayer`, `WasmLayer`, `WasmSlimLayer(source)` and `NodeLayer` (the WASM module or the native binding is loaded when the layer is built, failing with its typed error)
+- The typing context (`createTypingContext`, the input event handlers) has no Effect version: it is synchronous, stateful UI code
+
+### Error codes
+
+Every error thrown for an invalid argument, or a module which can not be loaded, has a `code` (`LipiErrorCode`, exported from `lipilekhika`): `ERR_LIPI_INVALID_SCRIPT` (with `script`), `ERR_LIPI_INVALID_TEXT`, `ERR_LIPI_INVALID_OPTIONS` (with `key`), `ERR_LIPI_INVALID_WASM_SOURCE`, `ERR_LIPI_WASM_NOT_INITIALIZED` and `ERR_LIPI_NATIVE_LOAD`, the same in every entry. The classes and messages are unchanged, and the properties are not enumerable (the errors are equal to the ones before, eg. for `toThrow(new TypeError(message))`).
+
 ### Migrating from 1.x
 
 ```ts

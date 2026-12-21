@@ -1,0 +1,6 @@
+{
+  // Typechecks the tests whose types are part of what they test (`expectTypeOf`,
+  // `@ts-expect-error`): `bun run check`
+  "extends": "../tsconfig.json",
+  "include": ["effect.test.ts", "error_codes.test.ts", "../wasm/wasm_modules.d.ts"]
+}

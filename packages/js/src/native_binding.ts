@@ -3,6 +3,7 @@ import { execSync } from 'node:child_process';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { withCode } from './utils/errors';
 
 // this file is supposed to mirror binding/pkg/index.cjs
 // so it needs to be in sync with the generated bindings from binding/src/lib.rs
@@ -202,7 +203,7 @@ export type NativeLoadFailure = {
 /** An error of {@link loadNativeBinding}, with the {@link NativeLoadFailure} details */
 function loadError(message: string, failure: NativeLoadFailure, cause?: unknown) {
   const error = new Error(message, cause === undefined ? undefined : { cause });
-  return Object.assign(error, { nativeLoadFailure: failure });
+  return withCode(error, 'ERR_LIPI_NATIVE_LOAD', { nativeLoadFailure: failure });
 }
 
 /** The {@link NativeLoadFailure} of an error thrown by {@link loadNativeBinding}, if it is one */
