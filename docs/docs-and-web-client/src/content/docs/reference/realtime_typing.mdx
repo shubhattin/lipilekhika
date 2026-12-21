@@ -7,8 +7,7 @@ sidebar:
 
 import { Badge } from '@astrojs/starlight/components';
 
-Lipi Lekhika also has a mechanism to implement realtime typing. It is based on the core transliteration functionality. On every the algorithm compares with the previus output and returns a diff.
-That diff contains the text to add and characters to delete. The API is same in all languages. The only difference is in naming conventions (snake_case or camelCase).
+Lipi Lekhika provides a real-time typing mechanism built on top of its core transliteration engine. On every keystroke, the algorithm compares the new result against the previous output and returns a diff containing the number of characters to delete and the text to append. The API is identical across all supported languages, differing only in naming conventions (`snake_case` vs. `camelCase`).
 
 ## createTypingContext
 
@@ -17,17 +16,17 @@ import { createTypingContext } from 'lipilekhika/typing';
 const ctx = createTypingContext('Devanagari');
 ```
 
-A new context should be created for a new typing script.Returns a closure which has these methods:
+Create a separate context for each typing script. It returns a closure with the following methods:
 
-- `clearContext` : Clears all internal states and contexts
-- `takeKeyInput` : Accepts character-by-character input and returns the diff
-- `updateUseNativeNumerals` : Updates the use of native numerals in transliteration/typing
-- `updateIncludeInherentVowel` : Updates the include inherent vowel in transliteration/typing
-- `ready` : <Badge text="Deprecated" variant="caution" /> an already resolved promise, the context is ready as soon as it is created. From JS 2.0; in 1.x await it once before the first `takeKeyInput`. The context of `lipilekhika/node` (N-API) still loads its native binding asynchronously: await its `ready` before the first key
+- `clearContext` — Clears all internal state and context
+- `takeKeyInput` — Accepts character-by-character input and returns the diff
+- `updateUseNativeNumerals` — Updates whether native numerals are used during typing
+- `updateIncludeInherentVowel` — Updates whether the inherent vowel (schwa) is included during typing
+- `ready` — <Badge text="Deprecated" variant="caution" /> An already-resolved promise, since the context is ready as soon as it is created (starting in JS 2.0; in 1.x, `await` it once before the first `takeKeyInput`). Note that `lipilekhika/node` (N-API) still loads its native binding asynchronously, so continue to `await ctx.ready` before the first key when using it.
 
 ### Custom Typing Options
 
-You can also pass custom options. Below are default values usage
+You can also pass custom options. The example below shows the default values:
 
 ```ts
 import { createTypingContext } from 'lipilekhika/typing';
@@ -38,9 +37,9 @@ const ctx = createTypingContext('Devanagari', {
 });
 ```
 
-- **`autoContextClearTimeMs`** : The time in milliseconds after which the context will be cleared automatically
-- **`useNativeNumerals`** : Use native numerals in typing
-- **`includeInherentVowel`** : Include inherent vowel in typing. This is the [schwa deletion](https://en.wikipedia.org/wiki/Schwa_deletion_in_Indo-Aryan_languages) property.
+- **`autoContextClearTimeMs`** — Idle time in milliseconds after which the context clears automatically
+- **`useNativeNumerals`** — Whether to output script-native numerals
+- **`includeInherentVowel`** — Whether to include the inherent vowel while typing (the [schwa deletion](https://en.wikipedia.org/wiki/Schwa_deletion_in_Indo-Aryan_languages) property)
 
 ## Additional Typing Utilities
 
@@ -87,11 +86,11 @@ This function is primarily useful for:
 - Showing keyboard shortcuts to users
 - Creating visual typing guides
 
-<Badge text="Note" variant="note" /> : Both functions exclude the `Normal` script and will throw an error if called with it. In JavaScript they are synchronous from 2.0, in 1.x they return a promise.
+<Badge text="Note" variant="note" /> Both functions exclude the `Normal` script and throw an error if called with it. In JavaScript, they are synchronous starting in 2.0 (in 1.x they returned a promise).
 
 ### getScriptInputTexts
 
-Returns every text a script reads when converting from it, in the order of its script data: the main text of each character and its other spellings (`R^i` beside `RRi` in ITRANS, `x` for क्ष). The texts which are only a step towards a longer one are included too (`O` of ITRANS, on the way to `OM`), so to get the other spellings of a text keep the ones which convert to the same text as it.
+Returns every input sequence a script recognizes when transliterating from it, in script-data order. This includes each character's primary sequence as well as alternate spellings (such as `R^i` alongside `RRi` in ITRANS, or `x` for क्ष). Intermediate prefixes that lead to longer sequences are also included (such as `O` in ITRANS on the way to `OM`), so to find alternate spellings for a given input, filter for entries that transliterate to the same output.
 
 ```ts
 import { transliterate } from 'lipilekhika';
@@ -105,7 +104,7 @@ const spellings = texts.filter((t) => transliterate(t, 'ITRANS', 'Devanagari') =
 // ['RRi', 'R^i']
 ```
 
-It is in every package:
+Available in every package:
 
 | Package | Function |
 | --- | --- |

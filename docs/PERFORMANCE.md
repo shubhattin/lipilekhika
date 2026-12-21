@@ -178,7 +178,7 @@ Typing used to transliterate the whole pending word again on every key, so a wor
 | Inline 2-slot `CompactTrie` | ✅ (12 B AoS) | ✅ (16 B AoS) | ✅ (SoA TypedArrays) | JS uses Structure-of-Arrays TypedArrays for zero GC pointer scanning |
 | Flat `KramaMeta` + 3-byte shift-register context | ✅ | ✅ | ✅ | Portable across all 3 |
 | Zero-cursor streaming fast paths + direct typing path | ✅ | ✅ | ✅ | Portable (UTF-8 in Rust/Go, UTF-16 `charCodeAt` + surrogate check in JS) |
-| Prebuilt tables in `lipi_data.bin` (no JSON/gob decoding) | ✅ | ✅ | ❌ | Rust casts the file's sections in place after validating them once; Go decodes the same embedded `lipi_data.bin` directly with zero-copy strings; JS embeds the compact encoded data of all scripts (Brahmic block-offset strings + delta-encoded shared typing maps, decoded lazily per script on first use, no fetch or dynamic import) and builds its SoA tables per script |
+| Prebuilt tables in `lipi_data.bin` (no JSON/gob decoding) | ✅ | ✅ | ❌ | Rust casts the file's sections in place after validating them once; Go decodes the same embedded `lipi_data.bin` directly with zero-copy strings; JS embeds compact encoded data for all scripts (Brahmic block-offset strings + delta-encoded shared typing maps, decoded lazily on first use with no fetch or dynamic import) and builds its SoA tables per script |
 | Padded `krama_text_blob` + 8-byte unaligned `u64` copy | ✅ | ❌ | ❌ | Rust-only (`unsafe` raw pointer write); Go/JS append slices/strings safely |
 | `decode_utf8_unchecked` | ✅ | ❌ | ❌ | Rust `&str` guarantees valid UTF-8; Go uses inline ASCII check + `utf8.DecodeRuneInString` |
 | `Cow::Borrowed` skip-copy on output replace rules | ✅ | N/A | N/A | Go and JS strings are already immutable references |
