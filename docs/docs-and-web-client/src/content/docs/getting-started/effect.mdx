@@ -1,0 +1,191 @@
+---
+title: Effect
+description: Using Lipi Lekhika with Effect (typed errors, services and layers)
+sidebar:
+  order: 2.5
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+import { LinkCard } from '@astrojs/starlight/components';
+import { Aside } from '@astrojs/starlight/components';
+
+`lipilekhika/effect` wraps the JavaScript, WebAssembly, and native Node.js engines as [Effect](https://effect.website) (v4) `Effect`s with typed errors (`Data.TaggedError`) and a `Transliterator` service with swappable layers. Use it in Effect codebases when you want invalid arguments or module load failures tracked in the error channel, or when you want to pick the transliteration engine at the edge of your program.
+
+## Installation
+
+`effect` (`^4`) is an optional peer dependency of `lipilekhika`:
+
+<Tabs>
+  <TabItem label="npm" icon="npm">
+    ```bash
+    npm install lipilekhika effect
+    ```
+  </TabItem>
+  <TabItem label="pnpm" icon="pnpm">
+    ```bash
+    pnpm add lipilekhika effect
+    ```
+  </TabItem>
+  <TabItem label="bun" icon="bun">
+    ```bash
+    bun add lipilekhika effect
+    ```
+  </TabItem>
+  <TabItem label="yarn" icon="seti:yarn">
+    ```bash
+    yarn add lipilekhika effect
+    ```
+  </TabItem>
+</Tabs>
+
+<Aside type="note">
+  If you do not import from `lipilekhika/effect*`, nothing changes: `effect` is never installed or loaded. All `lipilekhika/effect*` entries are **ESM only** (matching `effect` itself).
+</Aside>
+
+## Quick Start
+
+The default `lipilekhika/effect` entry uses the pure JS engine, which is synchronous (`Effect.runSync` works) and takes a `string` or `string[]` (returning the same shape):
+
+```ts
+import { Effect } from 'effect';
+import { transliterate } from 'lipilekhika/effect';
+
+const result = Effect.runSync(transliterate('na jAyatE mriyatE vA', 'Normal', 'Devanagari'));
+console.log(result); // न जायते म्रियते वा
+
+// Catch a specific failure by its tag
+const safe = transliterate('namaste', 'Unknown' as never, 'Devanagari').pipe(
+  Effect.catchTag('InvalidScriptError', (err) =>
+    Effect.succeed(`Unsupported script: ${String(err.script)}`)
+  )
+);
+console.log(Effect.runSync(safe)); // Unsupported script: Unknown
+```
+
+Effects are lazy: constructing `transliterate(...)` does not run or throw, and each run executes it again.
+
+## Errors
+
+Every expected failure is a `Data.TaggedError` exported from `lipilekhika/effect`, so you can narrow and handle failures with `Effect.catchTag` or `Effect.catchTags`:
+
+| Tag | When it happens | Fields |
+| --- | --- | --- |
+| `InvalidScriptError` | `from`, `to`, or `script` is not a supported script or language name | `script: unknown`, `message: string` |
+| `InvalidTextError` | `text` is not a `string` or `string[]` | `message: string` |
+| `InvalidOptionsError` | `options` is not an object, has an unknown key, or has a non-boolean value | `key: string \| undefined`, `message: string` |
+| `WasmLoadError` | The WASM module could not be fetched/compiled/instantiated, or `initWasm` received an invalid source | `cause: unknown`, `message: string` |
+| `WasmNotInitializedError` | `transliterate_wasm` from `lipilekhika/effect/wasm/slim` was called before `initWasm` | `message: string` |
+| `NativeLoadError` | The native N-API binding could not be loaded (and JS fallback is off) | `reason`, `binary: string \| null`, `cause: unknown`, `message: string` |
+
+- `TransliterateError` is the union `InvalidScriptError | InvalidTextError | InvalidOptionsError`.
+- `LipiEffectError` is the union of all six error classes above.
+- `NativeLoadError.reason` is `'missing' | 'load-failed' | 'unsupported-platform' | 'unsupported-runtime' | 'unknown'` (`NativeLoadFailureReason`).
+
+### Defects and Core Error Codes
+
+Anything else thrown during execution (such as an unexpected bug in the engine) becomes a **defect** (`Effect.die`), not a typed failure — like Rust's `Result` vs panic.
+
+Every invalid-argument or module-load error thrown by the core `lipilekhika` entries carries a non-enumerable `code` (`ERR_LIPI_INVALID_SCRIPT`, `ERR_LIPI_INVALID_TEXT`, `ERR_LIPI_INVALID_OPTIONS`, `ERR_LIPI_INVALID_WASM_SOURCE`, `ERR_LIPI_WASM_NOT_INITIALIZED`, `ERR_LIPI_NATIVE_LOAD`; type `LipiErrorCode` exported from `lipilekhika`), leaving the error's class and message unchanged. `fromLipiError(error)` maps a thrown core error with one of those codes to its `LipiEffectError`, or `null` for anything else.
+
+## The `Transliterator` Service and Layers
+
+The plain functions (`transliterate`, `transliterate_wasm`, `transliterate_node`) have no service requirement (`R = never`). When you want to choose the engine where the program is run, depend on the `Transliterator` service (`Context.Service`, with a single `transliterate` method) and provide a layer:
+
+- `PureJsLayer` (`lipilekhika/effect`) — pure JS engine, synchronous, no setup.
+- `WasmLayer` (`lipilekhika/effect/wasm`) — Rust WASM engine; loads the module once when the layer is built (failing with `WasmLoadError`) and picks the right build per runtime (Cloudflare Workers, Vercel Edge, browsers, Node.js).
+- `WasmSlimLayer(source)` (`lipilekhika/effect/wasm/slim`) — Rust WASM engine initialized from the `.wasm` source you pass (a `WebAssembly.Module`, bytes, `Response`, or URL).
+- `NodeLayer` (`lipilekhika/effect/node`) — native Rust N-API engine; loads the binding once when the layer is built (failing with `NativeLoadError`). Respects the JS fallback setting (`setNativeFallback('js')` / `LIPILEKHIKA_NATIVE_FALLBACK=js` from `lipilekhika/node`).
+
+All layers produce the same output. Because async setup happens when the layer is built, `transliterator.transliterate(...)` only fails with `TransliterateError`.
+
+```ts
+import { Effect } from 'effect';
+import { PureJsLayer, Transliterator } from 'lipilekhika/effect';
+import { WasmLayer } from 'lipilekhika/effect/wasm';
+import { WasmSlimLayer } from 'lipilekhika/effect/wasm/slim';
+import { NodeLayer } from 'lipilekhika/effect/node';
+import wasmUrl from 'lipilekhika/lipilekhika.wasm?url'; // Vite
+
+const program = Effect.gen(function* () {
+  const transliterator = yield* Transliterator;
+  return yield* transliterator.transliterate(['namaste', 'rAmaH'], 'Normal', 'Devanagari');
+});
+
+// Pure JS (synchronous)
+Effect.runSync(program.pipe(Effect.provide(PureJsLayer)));
+
+// WASM, WASM slim, or native Node.js (async setup on layer build)
+await Effect.runPromise(program.pipe(Effect.provide(WasmLayer)));
+await Effect.runPromise(program.pipe(Effect.provide(WasmSlimLayer(wasmUrl))));
+await Effect.runPromise(program.pipe(Effect.provide(NodeLayer)));
+```
+
+For tests, swap in a mock layer with `Layer.succeed`:
+
+```ts
+import { Effect, Layer } from 'effect';
+import { Transliterator } from 'lipilekhika/effect';
+
+const TestLayer = Layer.succeed(Transliterator, {
+  transliterate: (text) => Effect.succeed(text as never)
+});
+```
+
+## Entry Reference
+
+| Entry | Exports | Error types |
+| --- | --- | --- |
+| `lipilekhika/effect` | `transliterate`, `getAllOptions`, `getSchwaStatusForScript`, `Transliterator`, `PureJsLayer`, `fromLipiError`, error classes & types | `TransliterateError` (`transliterate`), `InvalidScriptError` (`getAllOptions`, `getSchwaStatusForScript`) |
+| `lipilekhika/effect/typing` | `getScriptInputTexts`, `getScriptKramaData`, `getScriptTypingDataMap` | `InvalidScriptError` |
+| `lipilekhika/effect/wasm` | `transliterate_wasm`, `preloadWasm`, `WasmLayer` | `TransliterateError \| WasmLoadError` (`transliterate_wasm`), `WasmLoadError` (`preloadWasm`, `WasmLayer`) |
+| `lipilekhika/effect/wasm/slim` | `initWasm`, `transliterate_wasm`, `WasmSlimLayer`, `WasmSource` (type) | `TransliterateError \| WasmNotInitializedError \| WasmLoadError` (`transliterate_wasm`), `WasmLoadError` (`initWasm`, `WasmSlimLayer`) |
+| `lipilekhika/effect/node` | `transliterate_node`, `preloadNode`, `NodeLayer` | `TransliterateError \| NativeLoadError` (`transliterate_node`), `NativeLoadError` (`preloadNode`, `NodeLayer`) |
+
+## Script Data Lookups
+
+`lipilekhika/effect/typing` wraps the synchronous script data lookups from `lipilekhika/typing`; each fails with `InvalidScriptError` for an unknown script or language name:
+
+```ts
+import { Effect } from 'effect';
+import {
+  getScriptInputTexts,
+  getScriptKramaData,
+  getScriptTypingDataMap
+} from 'lipilekhika/effect/typing';
+
+const krama = Effect.runSync(getScriptKramaData('Devanagari'));
+const inputs = Effect.runSync(getScriptInputTexts('ITRANS'));
+const typingMap = Effect.runSync(getScriptTypingDataMap('Telugu'));
+```
+
+## TypeScript Notes
+
+`effect` requires `target` ES2015 or newer and the `Disposable` lib types in `tsconfig.json` — for example:
+
+```json
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM", "ESNext.Disposable"]
+  }
+}
+```
+
+Using `"lib": ["ESNext"]` also includes `Disposable`.
+
+## Not Included
+
+The real-time typing context (`createTypingContext` and the DOM input event handlers) intentionally has no Effect wrapper: it is synchronous, stateful UI code. Keep using it directly from [`lipilekhika/typing`](/getting-started/browser_typing_tool) (or `lipilekhika/node` for the N-API typing context).
+
+## More
+
+<LinkCard
+  title="JavaScript Guide"
+  href="/getting-started/javascript"
+  description="Core JavaScript/TypeScript API and the native Node.js module"
+/>
+<LinkCard
+  title="Web Assembly Guide"
+  href="/getting-started/wasm"
+  description="WASM entry points, Cloudflare Workers, Vercel Edge, and slim loading"
+/>

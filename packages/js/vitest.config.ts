@@ -4,7 +4,7 @@ import path from 'node:path';
 
 const cpuCount = os.availableParallelism?.() ?? os.cpus().length;
 
-const src = (file: string) => path.resolve(__dirname, 'src', file);
+const src = (file: string) => path.resolve(import.meta.dirname, 'src', file);
 
 export default defineConfig({
   resolve: {

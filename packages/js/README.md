@@ -17,6 +17,7 @@
 - ⚡ **Real-time Typing** — Low-latency typing engine for browser environments
 - 🚀 **WASM Support** - Use Blazing fast Rust 🦀 in JS environments
 - 🔧 **Native N-API Module** — Near-native Rust performance for Node.js/Bun/Deno
+- 🧩 **Effect Integration** — Optional [Effect](https://effect.website) v4 API with typed errors and swappable engine layers (`lipilekhika/effect`)
 - 🎯 **Highly Customizable** — Fine-tune transliteration with custom options
 - 🌍 **Universal Runtime** — Works in Node.js, browsers, Deno, Bun, and more
 - 🪶 **Lightweight & Offline** — ~23 KB gzipped (~20 KB brotli) with the data of all scripts built in: no network requests, synchronous API ([sizes](#-bundle-size))
@@ -176,6 +177,19 @@ Available via `lipilekhika/node`. `isNativeAvailable()` tells whether the native
 </details>
 
 **Deploying `lipilekhika/node`** (Vercel, Next.js, Nitro, Netlify, bundlers, Cloudflare): see [Bundlers and Serverless](https://lipilekhika.in/getting-started/javascript/#bundlers-and-serverless).
+
+### Effect
+
+Optional [Effect](https://effect.website) v4 integration (`npm install lipilekhika effect`, ESM only) available from `lipilekhika/effect`, `lipilekhika/effect/wasm`, `lipilekhika/effect/wasm/slim`, `lipilekhika/effect/node`, and `lipilekhika/effect/typing`:
+
+```typescript
+import { Effect } from 'effect';
+import { transliterate } from 'lipilekhika/effect';
+
+const result = Effect.runSync(transliterate('namaste', 'Normal', 'Devanagari')); // नमस्ते
+```
+
+Every invalid-argument and module-load failure is a `Data.TaggedError` (catchable with `Effect.catchTag`), and the `Transliterator` service lets you swap between `PureJsLayer`, `WasmLayer`, `WasmSlimLayer`, and `NodeLayer`. 📖 [Effect Guide](https://lipilekhika.in/getting-started/effect/)
 
 ### Constants & Types
 
