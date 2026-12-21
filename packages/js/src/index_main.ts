@@ -6,6 +6,7 @@ import {
 } from './transliteration/transliterate';
 import { getScriptData } from './utils/get_script_data';
 import { getNormalizedScriptName } from './utils/lang_list/script_normalization';
+import { normalizeScriptOrThrow } from './utils/errors';
 import custom_options_json from './custom_options.json';
 import { validate_trans_options } from './utils/validate_trans_options';
 import { to_well_formed, validate_text } from './utils/validate_input';
@@ -13,6 +14,7 @@ import { SCRIPT_LIST, LANG_LIST, ALL_LANG_SCRIPT_LIST } from './utils/lang_list'
 import type { ScriptLangType, TransliterateInput, TransliterateOutput } from './types';
 
 export * from './types';
+export type { LipiErrorCode } from './utils/errors';
 
 export {
   /**
@@ -47,14 +49,8 @@ export function transliterate<T extends TransliterateInput>(
 ): TransliterateOutput<T> {
   validate_text(text);
   const trans_options = validate_trans_options(trans_options_);
-  const normalized_from = getNormalizedScriptName(from);
-  if (!normalized_from) {
-    throw new Error(`Invalid script name: ${String(from)}`);
-  }
-  const normalized_to = getNormalizedScriptName(to);
-  if (!normalized_to) {
-    throw new Error(`Invalid script name: ${String(to)}`);
-  }
+  const normalized_from = normalizeScriptOrThrow(from);
+  const normalized_to = normalizeScriptOrThrow(to);
 
   if (normalized_from === normalized_to) {
     return (typeof text === 'string' ? text : [...text]) as TransliterateOutput<T>;
@@ -84,14 +80,8 @@ export function getAllOptions(
   from_script_name: ScriptLangType,
   to_script_name: ScriptLangType
 ): CustomOptionList[] {
-  const normalized_from = getNormalizedScriptName(from_script_name);
-  if (!normalized_from) {
-    throw new Error(`Invalid script name: ${String(from_script_name)}`);
-  }
-  const normalized_to = getNormalizedScriptName(to_script_name);
-  if (!normalized_to) {
-    throw new Error(`Invalid script name: ${String(to_script_name)}`);
-  }
+  const normalized_from = normalizeScriptOrThrow(from_script_name);
+  const normalized_to = normalizeScriptOrThrow(to_script_name);
   // the text is returned as it is, no option has an effect (Hindi -> Sanskrit)
   if (normalized_from === normalized_to) return [];
   const from_script_data = getScriptData(normalized_from);
@@ -112,10 +102,7 @@ export function getAllOptions(
  * @returns `true` / `false` for a Brahmic script, `null` for the others
  */
 export function getSchwaStatusForScript(script_name: ScriptLangType): boolean | null {
-  const normalized_name = getNormalizedScriptName(script_name);
-  if (!normalized_name) {
-    throw new Error(`Invalid script name: ${String(script_name)}`);
-  }
+  const normalized_name = normalizeScriptOrThrow(script_name);
   const script_data = getScriptData(normalized_name);
   if (script_data.script_type === 'brahmic') {
     return script_data.schwa_property;

@@ -14,6 +14,25 @@ const WASM_ENTRIES = {
   'wasm.browser': path.resolve(__dirname, 'src/wasm.browser.ts'),
   wasm_slim: path.resolve(__dirname, 'src/wasm_slim.ts')
 };
+/**
+ * `lipilekhika/effect` and its sub-entries (ESM only, like `effect`). They import `effect` (an
+ * optional peer dependency) and the package by its name (`lipilekhika`, `lipilekhika/wasm`, ...),
+ * both kept as imports: no other entry imports them, so `effect` is never loaded (or bundled) for
+ * one who does not use these entries, and `lipilekhika/wasm` still resolves per export condition.
+ */
+const EFFECT_ENTRIES = {
+  effect: path.resolve(__dirname, 'src/effect/index.ts'),
+  effect_typing: path.resolve(__dirname, 'src/effect/typing.ts'),
+  effect_wasm: path.resolve(__dirname, 'src/effect/wasm.ts'),
+  effect_wasm_slim: path.resolve(__dirname, 'src/effect/wasm_slim.ts'),
+  effect_node: path.resolve(__dirname, 'src/effect/node.ts')
+};
+/** `effect`, `effect/*`, `lipilekhika` and `lipilekhika/*`: imports in the output */
+const isPackageImport = (id: string) =>
+  id === 'effect' ||
+  id.startsWith('effect/') ||
+  id === 'lipilekhika' ||
+  id.startsWith('lipilekhika/');
 const WASM_SOURCE_PATH = path.resolve(__dirname, 'wasm/pkg/lipilekhika_wasm_bg.wasm');
 /** The `.wasm` file shipped in the package (`lipilekhika/lipilekhika.wasm`) */
 const WASM_DIST_PATH = path.resolve(__dirname, 'dist/lipilekhika.wasm');
@@ -33,7 +52,8 @@ export default defineConfig({
             index: path.resolve(__dirname, 'src/index.ts'),
             node: path.resolve(__dirname, 'src/node.ts'),
             typing: path.resolve(__dirname, 'src/typing.ts'),
-            ...WASM_ENTRIES
+            ...WASM_ENTRIES,
+            ...EFFECT_ENTRIES
           },
       name: 'lipilekhika', // used for UMD/iife global when loaded via <script>
       // formats: ["es", "cjs", "iife", "umd"],
@@ -44,14 +64,15 @@ export default defineConfig({
       }
     },
     rolldownOptions: {
-      external: (id) => id.startsWith('node:'),
+      external: (id) => id.startsWith('node:') || isPackageImport(id),
       input: IS_UMD_BUILD_MODE
         ? { index: path.resolve(__dirname, 'src/index.umd.ts') }
         : {
             index: path.resolve(__dirname, 'src/index.ts'),
             node: path.resolve(__dirname, 'src/node.ts'),
             typing: path.resolve(__dirname, 'src/typing.ts'),
-            ...WASM_ENTRIES
+            ...WASM_ENTRIES,
+            ...EFFECT_ENTRIES
           },
       output: !IS_UMD_BUILD_MODE
         ? [

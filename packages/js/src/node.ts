@@ -1,5 +1,5 @@
 import { script_list_obj } from './utils/lang_list';
-import { getNormalizedScriptName } from './utils/lang_list/script_normalization';
+import { normalizeScriptOrThrow } from './utils/errors';
 import {
   getNativeLoadFailure,
   loadNativeBinding,
@@ -13,6 +13,7 @@ import { validate_text } from './utils/validate_input';
 import type { ScriptLangType, TransliterateInput, TransliterateOutput } from './types';
 import type { TypingContextOptions, TypingDiff } from './typing';
 import { checkBooleanOption, resolveTypingContextOptions } from './utils/typing_options';
+export type { LipiErrorCode } from './utils/errors';
 
 type NativeTypingContext = InstanceType<NativeModule['NativeTypingContext']>;
 
@@ -150,10 +151,7 @@ export async function isNativeAvailable(): Promise<boolean> {
  * @returns A closed-over context object with the same methods as the TS typing version
  */
 export function createTypingContext(typing_lang: ScriptLangType, options?: TypingContextOptions) {
-  const normalized_typing_lang = getNormalizedScriptName(typing_lang);
-  if (!normalized_typing_lang) {
-    throw new Error(`Invalid script name: ${String(typing_lang)}`);
-  }
+  const normalized_typing_lang = normalizeScriptOrThrow(typing_lang);
 
   const resolved_options = resolveTypingContextOptions(options);
   let use_native_numerals = resolved_options.use_native_numerals;
@@ -279,14 +277,8 @@ export async function transliterate_node<T extends TransliterateInput>(
 ): Promise<TransliterateOutput<T>> {
   validate_text(text);
   const trans_options = validate_trans_options(trans_options_);
-  const normalized_from = getNormalizedScriptName(from);
-  if (!normalized_from) {
-    throw new Error(`Invalid script name: ${String(from)}`);
-  }
-  const normalized_to = getNormalizedScriptName(to);
-  if (!normalized_to) {
-    throw new Error(`Invalid script name: ${String(to)}`);
-  }
+  const normalized_from = normalizeScriptOrThrow(from);
+  const normalized_to = normalizeScriptOrThrow(to);
 
   if (normalized_from === normalized_to) {
     return (typeof text === 'string' ? text : [...text]) as TransliterateOutput<T>;

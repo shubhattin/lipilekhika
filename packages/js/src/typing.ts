@@ -1,4 +1,4 @@
-import { getNormalizedScriptName } from './utils/lang_list/script_normalization';
+import { normalizeScriptOrThrow } from './utils/errors';
 import {
   COMPACT_FLAG_HAS_NEXT,
   LIST_KIND_MATRA,
@@ -23,6 +23,7 @@ import {
   DEFAULT_USE_NATIVE_NUMERALS,
   resolveAutoContextClearTimeMs
 } from './utils/typing_options';
+export type { LipiErrorCode } from './utils/errors';
 
 export {
   DEFAULT_AUTO_CONTEXT_CLEAR_TIME_MS,
@@ -108,10 +109,7 @@ export type TypingDiff = {
  * @returns A closed over context object with the following methods:
  */
 export function createTypingContext(typing_lang: ScriptLangType, options?: TypingContextOptions) {
-  const normalized_typing_lang = getNormalizedScriptName(typing_lang);
-  if (!normalized_typing_lang) {
-    throw new Error(`Invalid script name: ${String(typing_lang)}`);
-  }
+  const normalized_typing_lang = normalizeScriptOrThrow(typing_lang);
   const resolved_options = resolveTypingContextOptions(options);
   let use_native_numerals = resolved_options.use_native_numerals;
   let include_inherent_vowel = resolved_options.include_inherent_vowel;
@@ -734,10 +732,7 @@ const listTypeFromKind = (kind: number | undefined): ListType => {
  * @returns The krama array with corresponding type for the script
  */
 export function getScriptKramaData(script: ScriptLangType) {
-  const normalized_typing_lang = getNormalizedScriptName(script);
-  if (!normalized_typing_lang) {
-    throw new Error(`Invalid script name: ${String(script)}`);
-  }
+  const normalized_typing_lang = normalizeScriptOrThrow(script);
   const script_data = getScriptData(normalized_typing_lang);
   const data: [text: string, type: ListType][] = script_data.krama_texts.map((text, i) => [
     text,
@@ -756,10 +751,7 @@ export function getScriptKramaData(script: ScriptLangType) {
  * @returns The texts the script reads
  */
 export function getScriptInputTexts(script: ScriptLangType): string[] {
-  const normalized_typing_lang = getNormalizedScriptName(script);
-  if (!normalized_typing_lang) {
-    throw new Error(`Invalid script name: ${String(script)}`);
-  }
+  const normalized_typing_lang = normalizeScriptOrThrow(script);
   const script_data = getScriptData(normalized_typing_lang);
   const out: string[] = [];
   const trie = script_data.compact_map;
@@ -779,10 +771,7 @@ export function getScriptInputTexts(script: ScriptLangType): string[] {
  * @returns The typing data map for the script
  */
 export function getScriptTypingDataMap(script: ScriptLangType) {
-  const normalized_typing_lang = getNormalizedScriptName(script);
-  if (!normalized_typing_lang) {
-    throw new Error(`Invalid script name: ${String(script)}`);
-  }
+  const normalized_typing_lang = normalizeScriptOrThrow(script);
   const script_data = getScriptData(normalized_typing_lang);
   const normal_script_data = getScriptData('Normal');
   ensureTypingMapLoaded(script_data);

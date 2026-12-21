@@ -12,6 +12,7 @@ import custom_options_json from '../src/custom_options.json';
 import type { TransliterationOptions, TransliterateInput, TransliterateOutput } from '../src/types';
 import { script_list_obj } from '../src/utils/lang_list';
 import { to_well_formed } from '../src/utils/validate_input';
+import { markWasmLoadFailure } from '../src/utils/errors';
 
 /** Bitmask index for each custom option key, matching Rust's `CustomOptions::KEYS` order. */
 const OPTION_KEYS = Object.keys(custom_options_json);
@@ -259,6 +260,7 @@ export function createWasmBackend(
       await own;
     } catch (error) {
       if (sharedLoad === own) sharedLoad = null;
+      markWasmLoadFailure(error);
       throw error;
     }
   };
