@@ -1,8 +1,9 @@
 use lipilekhika::ScriptListEnum;
 use lipilekhika::scripts::Script;
+use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString};
-use std::borrow::Cow;
+use std::mem::MaybeUninit;
 use std::str::FromStr;
 
 mod typing;
@@ -14,19 +15,95 @@ pub(crate) fn py_parse_script(name: &str, label: &str) -> PyResult<Script> {
     })
 }
 
-/// The text of a Python `str`. A lone surrogate (which a Rust string can not hold) is read as
-/// U+FFFD, like the JS package does, instead of raising `UnicodeEncodeError`: the text is read as
-/// UTF-16 (as a JS string is), so a high + low surrogate pair is the character it encodes.
-pub(crate) fn py_text<'a>(text: &'a Bound<'_, PyString>) -> PyResult<Cow<'a, str>> {
-    if let Ok(s) = text.to_str() {
-        return Ok(Cow::Borrowed(s));
+/// Texts up to this length are read into buffers on the stack
+const STACK_LEN: usize = 1024;
+/// The GIL is only released for texts from this length on, where other Python threads benefit: a
+/// shorter one is done before the GIL would be released and taken again
+const GIL_DETACH_MIN_LEN: usize = 1024;
+
+/// Calls `f` with the text of a Python `str` in UTF-16.
+///
+/// CPython has a `str` as code points of 1, 2 or 4 bytes. The stable ABI gives them quickly (and
+/// makes a `str` from UTF-16 quickly, see [`py_string`]), while its UTF-8 is slower to make, stays
+/// in the memory of the `str`, and is an error for a lone surrogate. Here that is one of UTF-16,
+/// so it is read as U+FFFD like the JS package does.
+pub(crate) fn with_utf16<R>(
+    text: &Bound<'_, PyString>,
+    f: impl FnOnce(&[u16]) -> R,
+) -> PyResult<R> {
+    let len = text.len()?;
+    if len <= STACK_LEN {
+        let mut chars = [MaybeUninit::uninit(); STACK_LEN];
+        // (a character is at most 2 units)
+        let mut units = [MaybeUninit::uninit(); 2 * STACK_LEN];
+        return Ok(f(read_utf16(text, len, &mut chars, &mut units)?));
     }
-    let utf16 = text.call_method1("encode", ("utf-16-le", "surrogatepass"))?;
-    let well_formed = utf16.call_method1("decode", ("utf-16-le", "replace"))?;
-    Ok(Cow::Owned(well_formed.extract::<String>()?))
+    let mut chars = Vec::with_capacity(len);
+    let chars = &mut chars.spare_capacity_mut()[..len];
+    let mut units = Vec::with_capacity(2 * len);
+    Ok(f(read_utf16(text, len, chars, units.spare_capacity_mut())?))
 }
 
-const GIL_DETACH_THRESHOLD_BYTES: usize = 2048;
+/// Reads the `len` code points of `text` into `chars` (at least as long) and writes them as UTF-16
+/// into `units` (at least twice as long)
+fn read_utf16<'a>(
+    text: &Bound<'_, PyString>,
+    len: usize,
+    chars: &mut [MaybeUninit<u32>],
+    units: &'a mut [MaybeUninit<u16>],
+) -> PyResult<&'a [u16]> {
+    assert!(chars.len() >= len && units.len() >= 2 * len);
+    // SAFETY: the buffer has the given size, all `len` code points of the `str` fit there.
+    let chars = unsafe {
+        let buffer = chars.as_mut_ptr().cast::<u32>();
+        if ffi::PyUnicode_AsUCS4(text.as_ptr(), buffer, chars.len() as ffi::Py_ssize_t, 0).is_null()
+        {
+            return Err(PyErr::fetch(text.py()));
+        }
+        std::slice::from_raw_parts(buffer, len)
+    };
+    let mut written = 0;
+    if chars.iter().fold(0, |all, c| all | c) <= 0xFFFF {
+        for (unit, &c) in units.iter_mut().zip(chars) {
+            unit.write(c as u16);
+        }
+        written = len;
+    } else {
+        for &c in chars {
+            if let Some(over) = c.checked_sub(0x10000) {
+                units[written].write(0xD800 | (over >> 10) as u16);
+                units[written + 1].write(0xDC00 | (over & 0x3FF) as u16);
+                written += 2;
+            } else {
+                units[written].write(c as u16);
+                written += 1;
+            }
+        }
+    }
+    // SAFETY: the first `written` units are initialized.
+    Ok(unsafe { std::slice::from_raw_parts(units.as_ptr().cast::<u16>(), written) })
+}
+
+/// A Python `str` of UTF-16 `units` (without lone surrogates)
+fn py_string<'py>(py: Python<'py>, units: &[u16]) -> PyResult<Bound<'py, PyString>> {
+    // (given a byte order, a U+FEFF at the start is a part of the text)
+    let mut byte_order = if cfg!(target_endian = "little") {
+        -1
+    } else {
+        1
+    };
+    // SAFETY: the pointer and the size in bytes are the ones of `units`, the result is a new
+    // reference to a `str`, or null with an exception.
+    unsafe {
+        let text = ffi::PyUnicode_DecodeUTF16(
+            units.as_ptr().cast(),
+            size_of_val(units) as ffi::Py_ssize_t,
+            std::ptr::null(),
+            &mut byte_order,
+        );
+        Ok(Bound::from_owned_ptr_or_err(py, text)?.cast_into_unchecked())
+    }
+}
 
 #[pyfunction]
 #[pyo3(signature = (text, from_script, to_script, trans_options=None))]
@@ -63,18 +140,16 @@ fn transliterate<'py>(
         return Ok(text.clone());
     }
 
-    let text = py_text(text)?;
-    let text: &str = &text;
-    // Release the GIL only for longer texts where concurrent Python threads benefit; short inputs
-    // complete faster than a GIL detach/reacquire round-trip.
-    if text.len() >= GIL_DETACH_THRESHOLD_BYTES {
-        let output =
-            py.detach(|| lipilekhika::transliterate(text, from, to, options.as_ref()).into_owned());
-        Ok(PyString::new(py, &output))
-    } else {
-        let output = lipilekhika::transliterate(text, from, to, options.as_ref());
-        Ok(PyString::new(py, output.as_ref()))
-    }
+    let output = with_utf16(text, |units| {
+        let transliterate =
+            || lipilekhika::transliterate_utf16(units, from, to, options.as_ref()).into_owned();
+        if units.len() >= GIL_DETACH_MIN_LEN {
+            py.detach(transliterate)
+        } else {
+            transliterate()
+        }
+    })?;
+    py_string(py, &output)
 }
 
 #[pyfunction]
