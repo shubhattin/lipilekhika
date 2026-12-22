@@ -17,6 +17,16 @@ export type { LipiErrorCode } from './utils/errors';
 
 type NativeTypingContext = InstanceType<NativeModule['NativeTypingContext']>;
 
+/**
+ * Where the native typing contexts write the diff of a key (it is read right after the call, so one
+ * is enough): the deleted count, the context length, the length of the text and its UTF-16 units. A
+ * longer text is returned by the call.
+ *
+ * (Of an `ArrayBuffer` of its own: the engines may keep a small typed array on their heap, where it
+ * can move.)
+ */
+const DIFF_BUFFER = new Uint32Array(new ArrayBuffer(7 * 4));
+
 const RESOLVED_VOID: Promise<void> = Promise.resolve();
 let loadedNativeMod: NativeModule | null = null;
 let nativeModulePromise: Promise<NativeModule> | null = null;
@@ -137,6 +147,16 @@ export async function isNativeAvailable(): Promise<boolean> {
   }
 }
 
+/** The text of the diff in {@link DIFF_BUFFER} */
+function diffText(): string {
+  const { fromCharCode } = String;
+  const length = DIFF_BUFFER[2];
+  if (length === 0) return '';
+  let text = fromCharCode(DIFF_BUFFER[3]);
+  for (let i = 1; i < length; i++) text += fromCharCode(DIFF_BUFFER[3 + i]);
+  return text;
+}
+
 /**
  * Creates a stateful isolated context for character-by-character input typing,
  * backed by the native Node N-API binding.
@@ -160,16 +180,28 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
   let should_clear_on_ready = false;
   /** Why the native binding could not be loaded (eg. no binary for this platform) */
   let load_error: unknown = null;
-  const counts = new Uint32Array(2);
+  /** `take_key` of the native module and the id it has for this context */
+  let takeKey: NativeModule['takeKey'] | null = null;
+  let context_id = 0;
+  const createContext = (nativeMod: NativeModule) => {
+    const context = new nativeMod.NativeTypingContext(
+      normalized_typing_lang,
+      {
+        auto_context_clear_time_ms: resolved_options.auto_context_clear_time_ms,
+        use_native_numerals,
+        include_inherent_vowel
+      },
+      DIFF_BUFFER
+    );
+    context_id = context.id();
+    takeKey = nativeMod.takeKey;
+    return context;
+  };
 
   let ready: Promise<void>;
   if (loadedNativeMod) {
     try {
-      native_ctx = new loadedNativeMod.NativeTypingContext(normalized_typing_lang, {
-        auto_context_clear_time_ms: resolved_options.auto_context_clear_time_ms,
-        use_native_numerals,
-        include_inherent_vowel
-      });
+      native_ctx = createContext(loadedNativeMod);
       ready = RESOLVED_VOID;
     } catch (error: unknown) {
       load_error = error;
@@ -178,12 +210,7 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
     }
   } else {
     ready = (async () => {
-      const nativeMod = await loadNativeModule();
-      native_ctx = new nativeMod.NativeTypingContext(normalized_typing_lang, {
-        auto_context_clear_time_ms: resolved_options.auto_context_clear_time_ms,
-        use_native_numerals,
-        include_inherent_vowel
-      });
+      native_ctx = createContext(await loadNativeModule());
 
       if (should_clear_on_ready) {
         native_ctx.clear_context();
@@ -196,12 +223,9 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
     });
   }
 
-  const getNativeContext = () => {
-    if (!native_ctx) {
-      if (load_error !== null) throw load_error;
-      throw new Error('Typing context not ready. Await `ctx.ready` before calling takeKeyInput.');
-    }
-    return native_ctx;
+  const throwNotReady = (): never => {
+    if (load_error !== null) throw load_error;
+    throw new Error('Typing context not ready. Await `ctx.ready` before calling takeKeyInput.');
   };
 
   return {
@@ -214,7 +238,7 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
       }
     },
     takeKeyInput: (key: string): TypingDiff => {
-      const ctx = native_ctx ?? getNativeContext();
+      if (!takeKey) return throwNotReady();
       const len = key.length;
       let cp: number;
       if (len === 0) {
@@ -230,11 +254,11 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
           cp = 0xfffd;
         }
       }
-      const add = ctx.take_key_codepoint(cp, counts);
+      const text = takeKey(context_id, cp);
       return {
-        to_delete_chars_count: counts[0],
-        diff_add_text: add ?? '',
-        context_length: counts[1]
+        to_delete_chars_count: DIFF_BUFFER[0],
+        diff_add_text: text ?? diffText(),
+        context_length: DIFF_BUFFER[1]
       };
     },
     /** @throws TypeError if the value is not a boolean */

@@ -10,6 +10,7 @@ import custom_options_json from '../src/custom_options.json';
 import type { TransliterationOptions, TransliterateInput, TransliterateOutput } from '../src/types';
 import { script_list_obj } from '../src/utils/lang_list';
 import { markWasmLoadFailure } from '../src/utils/errors';
+import { buffer_of_memory, read_units, type NodeBuffer } from '../src/utils/utf16';
 
 /** Bitmask index for each custom option key, matching Rust's `CustomOptions::KEYS` order. */
 const OPTION_KEYS = Object.keys(custom_options_json);
@@ -66,32 +67,20 @@ function scriptId(scriptName: string): number {
   return id;
 }
 
-// The texts go through two buffers in the memory of the module: the input is written to one of a
-// size that is kept (up to `MAX_KEPT_BYTES`), the output is where the module put it.
-const MIN_INPUT_BYTES = 4096;
-const MAX_KEPT_BYTES = 64 * 1024;
-/** Texts longer than this are encoded first, to not reserve 3 bytes per UTF-16 unit for them */
-const MAX_LENGTH_ENCODED_IN_PLACE = 1 << 25;
-const utf8Encoder = new TextEncoder();
-let utf8Decoder = new TextDecoder('utf-8', { ignoreBOM: true });
-const MAX_SAFARI_DECODE_BYTES = 2146435072;
-let decodedBytes = 0;
-
-function decodeUtf8(bytes: Uint8Array): string {
-  decodedBytes += bytes.length;
-  if (decodedBytes >= MAX_SAFARI_DECODE_BYTES) {
-    utf8Decoder = new TextDecoder('utf-8', { ignoreBOM: true });
-    decodedBytes = bytes.length;
-  }
-  return utf8Decoder.decode(bytes);
-}
+// The texts go through two buffers in the memory of the module, in UTF-16: the input is written to
+// one of a size that is kept (up to `MAX_KEPT_UNITS`), the output is where the module put it.
+const MIN_INPUT_UNITS = 2048;
+const MAX_KEPT_UNITS = 32 * 1024;
 
 let wasmMemory: WebAssembly.Memory | null = null;
-/** Views of the memory, made again when it grew (its old buffer is detached then) */
-let memoryBytes = new Uint8Array(0);
+/** Views of the memory, made again when it grew: its old buffer is detached then, and a view of it
+ * has the length 0 (faster to ask than the `buffer` of the memory, which is a getter) */
+let memoryUnits = new Uint16Array(0);
 let memoryWords = new Uint32Array(0);
-let inputView = memoryBytes;
-let inputPtr = 0;
+/** (where there is a `Buffer`) */
+let memoryBuffer: NodeBuffer | null = null;
+/** where the input goes, as an index in `memoryUnits` */
+let inputStart = 0;
 let inputSize = 0;
 /** where the address of the output is, as an index in `memoryWords` */
 let outputPtrIndex = 0;
@@ -104,34 +93,35 @@ function captureWasmExports(output: InitOutput): void {
 }
 
 function updateViews(): void {
+  if (memoryUnits.length !== 0) return;
   const { buffer } = wasmMemory!;
-  if (memoryBytes.buffer === buffer) return;
-  memoryBytes = new Uint8Array(buffer);
+  memoryUnits = new Uint16Array(buffer);
   memoryWords = new Uint32Array(buffer);
-  inputView = memoryBytes.subarray(inputPtr, inputPtr + inputSize);
+  memoryBuffer = buffer_of_memory(buffer);
 }
 
 function transliterateOne(text: string, fromId: number, toId: number, optionsMask: number): string {
-  if (text.length === 0) return '';
-  const encoded = text.length > MAX_LENGTH_ENCODED_IN_PLACE ? utf8Encoder.encode(text) : null;
-  // a UTF-16 unit is at most 3 bytes of UTF-8
-  const maxBytes = encoded ? encoded.length : text.length * 3;
-  if (maxBytes > inputSize || (inputSize > MAX_KEPT_BYTES && maxBytes <= MAX_KEPT_BYTES)) {
+  const { length } = text;
+  if (length === 0) return '';
+  if (length > inputSize || (inputSize > MAX_KEPT_UNITS && length <= MAX_KEPT_UNITS)) {
     // (nothing is kept of the old buffer: `input_buffer` frees it and throws if the memory is full)
     inputSize = 0;
-    memoryBytes = new Uint8Array(0);
-    const size = Math.max(MIN_INPUT_BYTES, maxBytes);
-    inputPtr = input_buffer(size) >>> 0;
+    const size = Math.max(MIN_INPUT_UNITS, length);
+    inputStart = input_buffer(size) >>> 1;
     inputSize = size;
   }
   updateViews();
-  let written = maxBytes;
-  if (encoded) inputView.set(encoded);
-  else written = utf8Encoder.encodeInto(text, inputView).written;
-  const length = transliterate_buffer(written, fromId, toId, optionsMask) >>> 0;
+  if (memoryBuffer !== null) {
+    memoryBuffer.write(text, inputStart * 2, 'utf16le');
+  } else {
+    const units = memoryUnits;
+    const start = inputStart;
+    for (let i = 0; i < length; i++) units[start + i] = text.charCodeAt(i);
+  }
+  const outputLength = transliterate_buffer(length, fromId, toId, optionsMask) >>> 0;
   updateViews();
-  const ptr = memoryWords[outputPtrIndex];
-  return decodeUtf8(memoryBytes.subarray(ptr, ptr + length));
+  const start = memoryWords[outputPtrIndex] >>> 1;
+  return read_units(memoryUnits, memoryBuffer, start, start + outputLength);
 }
 
 function transliterateSync<T extends TransliterateInput>(

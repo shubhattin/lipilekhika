@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
 use crate::script_data::{ListKind, ScriptData};
+use crate::transliterate::encoding::Utf8;
 use crate::transliterate::fast_paths::{
     CheckpointResult, TypingCheckpoint, transliterate_other_to_brahmic_fast,
     transliterate_other_to_other_fast,
@@ -78,8 +79,9 @@ impl Default for TypingContextOptions {
 pub struct TypingDiff {
     /// Number of characters that should be deleted from the current "app" input state.
     ///
-    /// Counted in `char`s (code points). A UTF-16 based consumer (JS, Dart, ...) has to convert
-    /// it, as a char outside the BMP (eg. Brahmi `𑀓`) is 2 UTF-16 code units.
+    /// Counted in `char`s (code points). A char outside the BMP (eg. Brahmi `𑀓`) is 2 UTF-16 code
+    /// units: for a UTF-16 text (JS, Java, ...) there is
+    /// [`TypingContext::take_key_input_char_utf16`].
     pub to_delete_chars_count: usize,
     /// Text that should be inserted into the current "app" input state.
     pub diff_add_text: String,
@@ -94,6 +96,13 @@ enum TypingFastPath {
     Brahmic,
     /// typing into an `other` script (not `Normal`)
     Other { om_only_at_word_start: bool },
+}
+
+/// The length of the text a key deletes
+#[derive(Debug, Clone, Copy, Default)]
+struct Deleted {
+    chars: usize,
+    utf16_units: usize,
 }
 
 /// Where the diff text of the last key is
@@ -266,7 +275,7 @@ impl TypingContext {
         match fast_path {
             TypingFastPath::Brahmic => {
                 if self.use_native_numerals && !include_inherent_vowel {
-                    transliterate_other_to_brahmic_fast::<true, true, true>(
+                    transliterate_other_to_brahmic_fast::<Utf8, true, true, true>(
                         input,
                         checkpoint.in_pos,
                         checkpoint.prev_ctx,
@@ -277,7 +286,7 @@ impl TypingContext {
                         out,
                     )
                 } else {
-                    transliterate_other_to_brahmic_fast::<true, true, false>(
+                    transliterate_other_to_brahmic_fast::<Utf8, true, true, false>(
                         input,
                         checkpoint.in_pos,
                         checkpoint.prev_ctx,
@@ -291,7 +300,7 @@ impl TypingContext {
             }
             TypingFastPath::Other {
                 om_only_at_word_start,
-            } => transliterate_other_to_other_fast::<true, true>(
+            } => transliterate_other_to_other_fast::<Utf8, true, true>(
                 input,
                 checkpoint.in_pos,
                 checkpoint.prev_ctx,
@@ -387,6 +396,29 @@ impl TypingContext {
     /// `(to_delete_chars_count, diff_add_text, context_length)` (see [`TypingDiff`]), with the
     /// diff text borrowed from the context until the next call.
     pub fn take_key_input_char_borrowed(&mut self, ch: char) -> (usize, &str, usize) {
+        let (deleted, context_length) = self.take_key(ch);
+        (deleted.chars, self.last_diff_text(), context_length)
+    }
+
+    /// [`Self::take_key_input_char_borrowed`] for an app whose text is UTF-16 (JS, Java, ...): the
+    /// deleted count is in UTF-16 code units.
+    pub fn take_key_input_char_utf16(&mut self, ch: char) -> (usize, &str, usize) {
+        let (deleted, context_length) = self.take_key(ch);
+        (deleted.utf16_units, self.last_diff_text(), context_length)
+    }
+
+    /// The diff text of the last key
+    #[inline]
+    fn last_diff_text(&self) -> &str {
+        match self.diff_text {
+            DiffText::Output(start) => &self.curr_output[start..],
+            DiffText::SpareOut(start) => &self.spare_out[start..],
+            DiffText::Buf => self.diff_buf.as_str(),
+        }
+    }
+
+    /// Returns what is deleted and the context length, the diff text is in `diff_text`
+    fn take_key(&mut self, ch: char) -> (Deleted, usize) {
         #[cfg(feature = "std")]
         let now = Instant::now();
         #[cfg(feature = "std")]
@@ -404,7 +436,7 @@ impl TypingContext {
         }
         self.curr_input_length += 1;
 
-        let (to_delete_chars_count, context_length) = match self.fast_path {
+        let result = match self.fast_path {
             Some(fast_path) => self.take_key_from_checkpoint(fast_path),
             None => self.take_key_full(),
         };
@@ -413,21 +445,15 @@ impl TypingContext {
         {
             self.last_time = Some(now);
         }
-
-        let diff_add_text = match self.diff_text {
-            DiffText::Output(start) => &self.curr_output[start..],
-            DiffText::SpareOut(start) => &self.spare_out[start..],
-            DiffText::Buf => self.diff_buf.as_str(),
-        };
-        (to_delete_chars_count, diff_add_text, context_length)
+        result
     }
 
     /// A key with a fast path: the input from the checkpoint is transliterated and diffed with
     /// the output from there.
     ///
-    /// Returns `(to_delete_chars_count, context_length)`, the diff text is in `diff_text`
+    /// Returns what is deleted and the context length, the diff text is in `diff_text`
     #[inline(always)]
-    fn take_key_from_checkpoint(&mut self, fast_path: TypingFastPath) -> (usize, usize) {
+    fn take_key_from_checkpoint(&mut self, fast_path: TypingFastPath) -> (Deleted, usize) {
         let checkpoint = self.checkpoint;
         let input = core::mem::take(&mut self.curr_input);
         let (tail, res) =
@@ -435,8 +461,7 @@ impl TypingContext {
         self.curr_input = input;
 
         // the output before `checkpoint.out_len` is the same, diff the rest
-        let (common, to_delete_chars_count) =
-            diff_common_prefix(&self.curr_output[checkpoint.out_len..], &tail);
+        let (common, deleted) = diff_common_prefix(&self.curr_output[checkpoint.out_len..], &tail);
         let context_length = res.context_length;
         if context_length > 0 {
             let keep_len = checkpoint.out_len + common;
@@ -460,13 +485,13 @@ impl TypingContext {
             self.diff_text = DiffText::SpareOut(common);
             self.clear_context();
         }
-        (to_delete_chars_count, context_length)
+        (deleted, context_length)
     }
 
     /// A key without a fast path: the whole context input is transliterated and diffed.
     ///
-    /// Returns `(to_delete_chars_count, context_length)`, the diff text is in `diff_text`
-    fn take_key_full(&mut self) -> (usize, usize) {
+    /// Returns what is deleted and the context length, the diff text is in `diff_text`
+    fn take_key_full(&mut self) -> (Deleted, usize) {
         let input = core::mem::take(&mut self.curr_input);
         let result = self.transliterate_input(&input, true);
         self.curr_input = input;
@@ -475,7 +500,7 @@ impl TypingContext {
         let output = result.output;
 
         // the diff between the previous and the current output, by common prefix length
-        let (common, to_delete_chars_count) = diff_common_prefix(&self.curr_output, &output);
+        let (common, deleted) = diff_common_prefix(&self.curr_output, &output);
 
         if context_length > 0 {
             // keep the new output; the old allocation becomes next key's output buffer
@@ -494,7 +519,7 @@ impl TypingContext {
             self.diff_text = DiffText::SpareOut(common);
             self.clear_context();
         }
-        (to_delete_chars_count, context_length)
+        (deleted, context_length)
     }
 
     /// Updates whether native numerals should be used for subsequent typing.
@@ -531,19 +556,21 @@ impl TypingContext {
 /// The common prefix of the previous and the current output (backed up to a char boundary, two
 /// multi-byte chars can share leading bytes), compared 8 bytes at a time.
 ///
-/// Returns `(common_bytes, to_delete_chars_count)`: the chars of `prev_output` after it.
+/// Returns the bytes in common and what `prev_output` has after them.
 #[inline(always)]
-fn diff_common_prefix(prev_output: &str, output: &str) -> (usize, usize) {
+fn diff_common_prefix(prev_output: &str, output: &str) -> (usize, Deleted) {
     let mut common = common_prefix_len(prev_output.as_bytes(), output.as_bytes());
     while common > 0 && !prev_output.is_char_boundary(common) {
         common -= 1;
     }
-    let to_delete_chars_count = if common == prev_output.len() {
-        0
-    } else {
-        prev_output[common..].chars().count()
-    };
-    (common, to_delete_chars_count)
+    let mut deleted = Deleted::default();
+    for &byte in &prev_output.as_bytes()[common..] {
+        let is_first = byte & 0xC0 != 0x80;
+        deleted.chars += usize::from(is_first);
+        // (a char of 4 bytes is a surrogate pair)
+        deleted.utf16_units += usize::from(is_first) + usize::from(byte >= 0xF0);
+    }
+    (common, deleted)
 }
 
 /// Helper used in tests to emulate per-key typing and accumulate the final output.

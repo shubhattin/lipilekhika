@@ -1,3 +1,4 @@
+use alloc::boxed::Box;
 use core::ops::Deref;
 
 use once_cell::race::OnceBox;
@@ -5,7 +6,7 @@ use once_cell::race::OnceBox;
 use crate::scripts::ScriptListEnum;
 
 use super::char_table::{CharIndexTable, DIRECT_KRAMA_FLAG};
-use super::schema::{KramaMeta, ListKind, MapTable, ShortText};
+use super::schema::{KramaMeta, ListKind, MapTable, ShortText, Utf16Kramas};
 use super::store::{self, CustomChars, KramaChars, TextIndex, TypingRef};
 use super::usual_chars::UsualChars;
 
@@ -51,6 +52,8 @@ pub struct CommonScriptAttr {
     pub nuqta_char: u32,
     /// Built on first use (1 KB), see [`ScriptData::usual_chars`]
     pub(super) usual_chars: OnceBox<UsualChars>,
+    /// Built on first use (about 1 KB), see [`ScriptData::utf16_kramas`]
+    pub(super) utf16_kramas: OnceBox<Utf16Kramas>,
 }
 
 #[derive(Debug)]
@@ -130,6 +133,18 @@ impl ScriptData {
                 self.krama_meta,
                 self.is_brahmic(),
             )
+        })
+    }
+
+    /// The krama texts of this script in UTF-16
+    #[inline]
+    pub fn utf16_kramas(&self) -> &Utf16Kramas {
+        self.utf16_kramas.get_or_init(|| {
+            Box::new(Utf16Kramas::of(
+                self.krama_meta,
+                |km| &self.krama_text_blob[km.text_offset()..][..km.text_len()],
+                self.joiner,
+            ))
         })
     }
 
@@ -215,6 +230,29 @@ mod tests {
             let data = ScriptData::get_script_data(&script);
             assert_eq!(data.script_name, *name);
             assert_eq!(data.script_id, *id);
+        }
+    }
+
+    #[test]
+    fn utf16_kramas_are_the_same_texts() {
+        for (name, _) in SCRIPTS {
+            let data = ScriptData::get_script_data(&ScriptListEnum::from_str(name).unwrap());
+            let utf16 = data.utf16_kramas();
+            assert_eq!(utf16.meta.len(), data.krama_meta.len());
+            for (km, (text, kind)) in utf16.meta.iter().zip(data.krama_texts()) {
+                assert!(km.text_offset() + 8 <= utf16.blob.len());
+                let units = &utf16.blob[km.text_offset()..][..km.text_len()];
+                assert!(text.encode_utf16().eq(units.iter().copied()), "{name}");
+                assert_eq!(km.kind(), kind);
+            }
+            let joiner = match data {
+                ScriptData::Brahmic { halant, .. } => halant,
+                ScriptData::Other {
+                    schwa_character, ..
+                } => schwa_character,
+            };
+            let units = (0..utf16.joiner.len).map(|i| (utf16.joiner.word >> (16 * i)) as u16);
+            assert!(joiner.encode_utf16().eq(units), "{name}");
         }
     }
 

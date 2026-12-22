@@ -18,25 +18,25 @@ fn is_fully_read(krama: Option<&[i16]>) -> bool {
     krama.is_some_and(|krama| !krama.is_empty() && !krama.contains(&-1))
 }
 
-/// Whether the text before the byte `pos` is a syllable that a sign written as a dead consonant
-/// (the Tamil anusvAra ம், see `dead_consonant_sign_index`) can go with: a vyanjana (with its
-/// inherent vowel), a svara or a mAtrA, looking past Vedic svaras. Else (the start of a word, after
-/// a halant, a digit or a sign) it is the consonant + halant (ஸாத்ம்ய -> सात्म्य, not सात्ंय).
+/// Whether the text before a sign written as a dead consonant (the Tamil anusvAra ம், see
+/// `dead_consonant_sign_index`) is a syllable that it can go with: a vyanjana (with its inherent
+/// vowel), a svara or a mAtrA, looking past Vedic svaras. Else (the start of a word, after a
+/// halant, a digit or a sign) it is the consonant + halant (ஸாத்ம்ய -> सात्म्य, not सात्ंय).
+///
+/// - `before`: the characters before the sign, the last one first
 #[inline(never)]
-pub(super) fn sign_has_base(script_data: &ScriptData, text: &str, pos: usize) -> bool {
-    let before = text.get(..pos).unwrap_or_default();
-    let before = before.trim_end_matches(|c| is_vedic_svara(Some(c)));
-    let mut chars = before.chars();
-    let Some(prev) = chars.next_back() else {
+pub(super) fn sign_has_base(script_data: &ScriptData, before: impl Iterator<Item = char>) -> bool {
+    let mut before = before.skip_while(|&c| is_vedic_svara(Some(c)));
+    let Some(prev) = before.next() else {
         return false;
     };
     let krama_index = match script_data.krama_index_of_char(prev) {
         Some(i) => i as i16,
         // a vowel sign or vowel written as its parts (ௌ as ெ + ௗ): the text of the last two
-        None => chars
-            .next_back()
-            .and_then(|_| before.get(chars.as_str().len()..))
-            .and_then(|parts| script_data.text_to_krama_map_index(parts, false))
+        None => before
+            .next()
+            .map(|first| String::from_iter([first, prev]))
+            .and_then(|parts| script_data.text_to_krama_map_index(&parts, false))
             .and_then(|i| script_data.text_to_krama_map.krama(i)?.last().copied())
             .unwrap_or(-1),
     };
@@ -77,7 +77,7 @@ pub(super) fn split_before_mark(
 /// vyanjana)
 ///
 /// - `lookup_data`, `typing`: as in [`split_before_mark`]
-/// - `pos`: the start of the match `index` in `text`
+/// - `prev`: the character before the match `index`
 ///
 /// Returns the index in the map of that part, `None` if the match is not ॐ inside a word
 #[inline(never)]
@@ -86,11 +86,9 @@ pub(super) fn split_om_inside_word(
     typing: bool,
     map: &MapTable,
     index: usize,
-    text: &str,
-    pos: usize,
+    prev: Option<char>,
 ) -> Option<usize> {
-    let prev = text.get(..pos)?.chars().next_back()?;
-    if !is_word_char(prev) || i16::from(map.entry_ref(index).single_krama) != OM_KRAMA_INDEX {
+    if !is_word_char(prev?) || i16::from(map.entry_ref(index).single_krama) != OM_KRAMA_INDEX {
         return None;
     }
     let mut part = map.text(index).chars();
@@ -147,6 +145,11 @@ impl<'a> TransliterateCtx<'a> {
         } else {
             self.from
         }
+    }
+
+    /// The characters before `pos`, the last one first
+    fn chars_before(&self) -> impl Iterator<Item = char> + use<'a> {
+        self.text.get(..self.pos).unwrap_or_default().chars().rev()
     }
 
     /// Follows the transitions of the entries of the map to the longest text.
@@ -247,7 +250,7 @@ impl<'a> TransliterateCtx<'a> {
         };
         if !self.reads_typing_map
             && Some(index) == self.from.dead_consonant_sign_index
-            && !sign_has_base(self.from, self.text, self.pos)
+            && !sign_has_base(self.from, self.chars_before())
         {
             // A sign written as a dead consonant (Tamil anusvAra ம்) with no syllable to go with
             // (the start of a word, after a halant): only the consonant is read (in Step 2), the
@@ -259,8 +262,7 @@ impl<'a> TransliterateCtx<'a> {
                 self.reads_typing_map,
                 self.map,
                 index,
-                self.text,
-                self.pos,
+                self.chars_before().next(),
             )
         {
             text_match.index = Some(part);

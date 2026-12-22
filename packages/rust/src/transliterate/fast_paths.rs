@@ -1,20 +1,22 @@
 //! The streaming fast paths: plain transliterations (no custom rules, not from Tamil-Extended, no
-//! Sinhala conjunct-enabling halant) read the UTF-8 input and write the output directly, with no
-//! char table of the input and no context object. They are tested against the generic path
+//! Sinhala conjunct-enabling halant) read the input and write the output directly, with no char
+//! table of the input and no context object. They are tested against the generic path
 //! (`transliterate_generic`), which stays the reference of the behaviour.
+//!
+//! The texts are UTF-8 or UTF-16 (`encoding.rs`), a position is an index in their units.
 //!
 //! What keeps the loops small:
 //!
 //! - The output is an [`Out`]: its pointer, length and capacity are local values of the loop
 //!   (a `&mut String` passed to a call that is not inlined has to live in memory). Room for the
-//!   texts of a step is made once at its start, the writes are then single 8-byte stores.
+//!   texts of a step is made once at its start, the writes are then single stores.
 //! - A halant / inherent vowel that depends on the item before is always stored, only the length
 //!   added for it depends on the condition: there is no branch to mispredict.
 //! - The rare cases are calls that take the state by value and return it.
 
+use super::encoding::{CharsFromEnd, Encoding, Kramas, Out, ROOM, Utf8};
 use super::helpers::{
-    OM_KRAMA_INDEX, PrevContextBuilder, ZWJ, ZWNJ, char_at, decode_utf8_brahmic_unchecked,
-    decode_utf8_unchecked, is_superscript, is_vedic_svara,
+    OM_KRAMA_INDEX, PrevContextBuilder, ZWJ, ZWNJ, is_superscript, is_vedic_svara,
 };
 use super::matcher::{self, sign_has_base, split_om_inside_word};
 use crate::ScriptListEnum;
@@ -23,223 +25,11 @@ use crate::script_data::{
     CharIndexTable, CompactMapEntry, DIRECT_KRAMA_FLAG, KramaKind, KramaMeta, ListKind, MapTable,
     SKIP_CHAR_TAG, ScriptData, ShortText,
 };
-use alloc::string::String;
-use alloc::vec::Vec;
-use core::mem::ManuallyDrop;
 
 const ANYA: u32 = ListKind::Anya as u32;
 const VYANJANA: u32 = ListKind::Vyanjana as u32;
 const MATRA: u32 = ListKind::Matra as u32;
 const SVARA: u32 = ListKind::Svara as u32;
-
-/// Free bytes in the output at the start of a step of a loop. A step writes at most three short
-/// texts (8-byte stores); a longer text makes its own room and leaves this much free again.
-const ROOM: usize = 32;
-
-/// The output of a fast path: a `String` taken apart (see the module docs).
-///
-/// Dropping it without [`Out::into_string`] leaks the buffer (only possible when a loop panics).
-struct Out {
-    /// the allocation
-    start: *mut u8,
-    /// where the next byte goes
-    at: *mut u8,
-    /// the end of the allocation
-    end: *mut u8,
-}
-
-/// `Vec::reserve` on an [`Out`], by value so that its parts can stay in registers
-#[cold]
-#[inline(never)]
-fn grow(out: Out, additional: usize) -> Out {
-    let mut buf = ManuallyDrop::new(out.into_vec());
-    buf.reserve(additional);
-    Out::of(&mut buf)
-}
-
-impl Out {
-    /// Reuses the allocation of `buf` (its contents are discarded)
-    #[inline(always)]
-    fn new(buf: String, capacity: usize) -> Out {
-        let mut buf = ManuallyDrop::new(if buf.capacity() == 0 {
-            // nothing to reuse: allocate exactly, skipping `reserve`'s growth logic
-            Vec::with_capacity(capacity)
-        } else {
-            let mut buf = buf.into_bytes();
-            buf.clear();
-            buf.reserve(capacity);
-            buf
-        });
-        Out::of(&mut buf)
-    }
-
-    #[inline(always)]
-    fn of(buf: &mut ManuallyDrop<Vec<u8>>) -> Out {
-        let (start, len, cap) = (buf.as_mut_ptr(), buf.len(), buf.capacity());
-        // SAFETY: `len <= cap`, both inside (or at the end of) the allocation.
-        let (at, end) = unsafe { (start.add(len), start.add(cap)) };
-        Out { start, at, end }
-    }
-
-    #[inline(always)]
-    fn into_vec(self) -> Vec<u8> {
-        let len = self.len();
-        let cap = self.end as usize - self.start as usize;
-        // SAFETY: the parts are the ones of the `Vec<u8>` of `Out::of`, its first `len` bytes were
-        // written.
-        unsafe { Vec::from_raw_parts(self.start, len, cap) }
-    }
-
-    #[inline(always)]
-    fn into_string(self) -> String {
-        // SAFETY: only whole UTF-8 texts were written (each write adds a `&str` or a char of the
-        // input).
-        unsafe { String::from_utf8_unchecked(self.into_vec()) }
-    }
-
-    #[inline(always)]
-    fn len(&self) -> usize {
-        self.at as usize - self.start as usize
-    }
-
-    #[inline(always)]
-    fn make_room(&mut self, additional: usize) {
-        if (self.end as usize - self.at as usize) < additional {
-            let Out { start, at, end } = *self;
-            *self = grow(Out { start, at, end }, additional);
-        }
-    }
-
-    /// Stores the 8 bytes of `text` and counts them if `condition`
-    ///
-    /// # Safety
-    /// At least 8 bytes are free.
-    #[inline(always)]
-    unsafe fn put_short_if(&mut self, text: ShortText, condition: bool) {
-        debug_assert!(self.end as usize - self.at as usize >= 8);
-        // SAFETY: the caller's contract.
-        unsafe {
-            (self.at as *mut u64).write_unaligned(text.word);
-            self.at = self.at.add(if condition { text.len as usize } else { 0 });
-        }
-    }
-
-    /// The first `len` bytes of `utf8` (little-endian), which are whole characters
-    ///
-    /// # Safety
-    /// At least 4 bytes are free, `len <= 4`.
-    #[inline(always)]
-    unsafe fn put_utf8(&mut self, utf8: u32, len: usize) {
-        debug_assert!(self.end as usize - self.at as usize >= 4 && len <= 4);
-        // SAFETY: the caller's contract.
-        unsafe {
-            (self.at as *mut u32).write_unaligned(utf8.to_le());
-            self.at = self.at.add(len);
-        }
-    }
-
-    /// # Safety
-    /// At least 1 byte is free, `byte` is ASCII.
-    #[inline(always)]
-    unsafe fn put_ascii(&mut self, byte: u8) {
-        debug_assert!(self.end > self.at && byte < 0x80);
-        // SAFETY: the caller's contract.
-        unsafe {
-            *self.at = byte;
-            self.at = self.at.add(1);
-        }
-    }
-
-    /// Copies `text`, of any length, and leaves `ROOM` bytes free
-    #[inline(always)]
-    fn put_str(&mut self, text: &str) {
-        self.make_room(text.len() + ROOM);
-        // SAFETY: `text.len()` bytes are free, a new allocation does not overlap `text`.
-        unsafe {
-            core::ptr::copy_nonoverlapping(text.as_ptr(), self.at, text.len());
-            self.at = self.at.add(text.len());
-        }
-    }
-
-    /// Whether the text ends with a Tamil-Extended superscript (² ³ ⁴)
-    #[inline(always)]
-    fn ends_with_superscript(&self) -> bool {
-        // SAFETY: the first `len` bytes were written, a superscript has at least two.
-        self.len() >= 2
-            && unsafe {
-                match (*self.at.sub(2), *self.at.sub(1)) {
-                    (0xC2, 0xB2 | 0xB3) => true,             // ² ³
-                    (0x81, 0xB4) => *self.at.sub(3) == 0xE2, // ⁴ (0x81 is not the first byte of a char)
-                    _ => false,
-                }
-            }
-    }
-
-    /// The text of a krama. `ROOM` bytes are free after it if they were before the step.
-    ///
-    /// # Safety
-    /// At least 8 bytes are free, `kramas` is the one of the script `km` is of.
-    #[inline(always)]
-    unsafe fn put_krama(&mut self, kramas: Kramas, km: KramaMeta) {
-        debug_assert!(self.end as usize - self.at as usize >= 8);
-        let len = km.text_len();
-        // SAFETY: the load of `lipi_data.bin` checked `text_offset + 8` and `text_offset +
-        // text_len` for every krama to be in `blob`. 8 bytes are free in the output (the caller's
-        // contract), `len` after `make_room`.
-        unsafe {
-            let src = kramas.blob.add(km.text_offset());
-            if len <= 8 {
-                (self.at as *mut u64).write_unaligned((src as *const u64).read_unaligned());
-            } else {
-                self.make_room(len + ROOM);
-                core::ptr::copy_nonoverlapping(src, self.at, len);
-            }
-            self.at = self.at.add(len);
-        }
-    }
-}
-
-/// The krama texts of the target script (`KramaMeta`s and the text they point into)
-#[derive(Clone, Copy)]
-struct Kramas {
-    meta: *const KramaMeta,
-    blob: *const u8,
-}
-
-impl Kramas {
-    #[inline(always)]
-    fn of(script_data: &ScriptData) -> Kramas {
-        Kramas {
-            meta: script_data.krama_meta.as_ptr(),
-            blob: script_data.krama_text_blob.as_ptr(),
-        }
-    }
-
-    /// # Safety
-    /// `index` comes from the lookup tables of a script (a char table, a map entry, or the mAtrA
-    /// of a krama): the load of `lipi_data.bin` checked that they are below the number of kramas,
-    /// which is the same for every script.
-    #[inline(always)]
-    unsafe fn get(self, index: usize) -> KramaMeta {
-        // SAFETY: the caller's contract, `meta` points to the kramas of the script.
-        unsafe { *self.meta.add(index) }
-    }
-
-    /// The mAtrA of the svara `km`, an empty text if it has none
-    ///
-    /// # Safety
-    /// `km` is a krama of these.
-    #[inline(always)]
-    unsafe fn matra_of(self, km: KramaMeta) -> KramaMeta {
-        let index = km.matra_krama_idx();
-        if index < 0 {
-            KramaMeta::default()
-        } else {
-            // SAFETY: the caller's contract (the load checked the mAtrA index of every krama).
-            unsafe { self.get(index as usize) }
-        }
-    }
-}
 
 /// The entries of a map, by the indexes in its char table and in the transitions
 #[derive(Clone, Copy)]
@@ -277,12 +67,6 @@ fn krama_of_entry(entry: &CompactMapEntry) -> i8 {
     entry.single_krama & entry.fallback_krama_idx
 }
 
-/// Capacity for an output of about `num / 2` times the input
-#[inline(always)]
-fn capacity_for(input_len: usize, num: usize) -> usize {
-    (input_len.saturating_mul(num) >> 1).saturating_add(ROOM)
-}
-
 // ---------------------------------------------------------------------------------------------
 // From a brahmic script
 // ---------------------------------------------------------------------------------------------
@@ -311,73 +95,35 @@ mod base {
     }
 }
 
-/// A character of the input of the loop of the usual ones: its index in `UsualChars::items`, its
-/// length and the 4 bytes at it
-#[derive(Clone, Copy)]
-struct UsualChar {
-    index: usize,
-    len: usize,
-    utf8: u32,
-}
-
-impl UsualChar {
-    /// # Safety
-    /// 4 bytes can be read at `at`, which is a char boundary.
-    #[inline(always)]
-    unsafe fn read(at: *const u8, block_key: u32) -> UsualChar {
-        // SAFETY: the caller's contract.
-        let utf8 = u32::from_le(unsafe { (at as *const u32).read_unaligned() });
-        let is_block = utf8 & usual::BLOCK_KEY_MASK == block_key;
-        let place = (utf8 >> 2 & 0x40) | (utf8 >> 16 & 0x3f);
-        let first = utf8 & 0xff;
-        let index = if is_block {
-            0x80 | place as usize
-        } else if first < 0x80 {
-            first as usize
-        } else {
-            usual::NO_INDEX
-        };
-        UsualChar {
-            index,
-            // (not used without an index)
-            len: if is_block { 3 } else { 1 },
-            utf8,
-        }
-    }
-}
-
-/// To Tamil-Extended, after an item of the kind `kind` was written from the byte `start` on, by
-/// value (see the module docs): if a superscript is before it, a mAtrA / halant or a Vedic svara
-/// goes before the superscript, and of a mAtrA which starts with the halant (்ரு²) only that.
+/// To Tamil-Extended, after an item of the kind `kind` was written from `start` on, by value (see
+/// the module docs): if a superscript is before it, a mAtrA / halant or a Vedic svara goes before
+/// the superscript, and of a mAtrA which starts with the halant (்ரு²) only that.
 #[inline(never)]
-fn move_before_superscript(out: Out, start: usize, kind: u32, halant: ShortText) -> Out {
-    // (the bytes written are the ones of a `String` until it is put together again)
-    let mut text = out.into_string();
-    let superscript_at = text.get(..start).and_then(|before| {
-        let last = before.chars().next_back();
-        let is_superscript = is_superscript(last);
-        is_superscript.then(|| start - last.map_or(0, char::len_utf8))
-    });
-    if let Some(superscript_at) = superscript_at
-        && let Some(item) = text.get(start..)
-        && !item.is_empty()
-    {
-        let halant_len = halant.len as usize;
-        let halant = &halant.word.to_le_bytes()[..halant_len];
-        let is_halant_first = item.as_bytes().starts_with(halant);
-        let moved = if is_halant_first && (kind == MATRA || item.len() == halant_len) {
-            halant_len
-        } else if kind == MATRA || is_vedic_svara(item.chars().next_back()) {
-            item.len()
-        } else {
-            0
-        };
-        // SAFETY: whole chars change places.
-        unsafe {
-            text.as_bytes_mut()[superscript_at..start + moved].rotate_left(start - superscript_at);
-        }
+fn move_before_superscript<E: Encoding>(
+    mut out: Out<E>,
+    start: usize,
+    kind: u32,
+    halant: u32,
+) -> Out<E> {
+    let written = out.written();
+    let (before, item) = written.split_at(start);
+    if !E::ends_with_superscript(before) || item.is_empty() {
+        return out;
     }
-    Out::of(&mut ManuallyDrop::new(text.into_bytes()))
+    let superscript_at = start - E::last_char(before).map_or(0, E::char_len);
+    // SAFETY: the item is a text of whole chars which is not empty.
+    let (first, first_len) = unsafe { E::decode(item, 0) };
+    let is_halant_first = first as u32 == halant;
+    let moved = if is_halant_first && (kind == MATRA || item.len() == first_len) {
+        first_len
+    } else if kind == MATRA || is_vedic_svara(E::last_char(item)) {
+        item.len()
+    } else {
+        0
+    };
+    // (whole chars change places)
+    written[superscript_at..start + moved].rotate_left(start - superscript_at);
+    out
 }
 
 /// Whether `next` can make a longer text with the character of `item`, or `item` is one for the
@@ -410,13 +156,14 @@ fn is_tamil_ext(script_data: &ScriptData) -> bool {
 
 /// The texts of the kramas `krama` (`-1` has none), by value (see the module docs)
 #[inline(never)]
-fn put_kramas(mut out: Out, to_script_data: &ScriptData, krama: &[i16]) -> Out {
-    let kramas = Kramas::of(to_script_data);
+fn put_kramas<E: Encoding>(mut out: Out<E>, to_script_data: &ScriptData, krama: &[i16]) -> Out<E> {
+    let kramas = E::kramas(to_script_data);
     for &k in krama {
-        if let Some(&km) = to_script_data.krama_meta.get(k as usize) {
+        if (k as usize) < to_script_data.krama_meta.len() {
             out.make_room(ROOM);
-            // SAFETY: `ROOM` bytes are free.
-            unsafe { out.put_krama(kramas, km) };
+            // SAFETY: `ROOM` units are free, there is such a krama. (The place of its text is the
+            // one of this encoding, `krama_meta` has the one in UTF-8.)
+            unsafe { out.put_krama(kramas, kramas.get(k as usize)) };
         }
     }
     out
@@ -428,17 +175,17 @@ fn put_kramas(mut out: Out, to_script_data: &ScriptData, krama: &[i16]) -> Out {
 ///
 /// To Tamil-Extended the loop of the usual characters stops after a superscript, the general step
 /// writes the next item (see [`move_before_superscript`]).
-pub(super) fn transliterate_from_brahmic_fast<const TO_OTHER: bool>(
-    text: &str,
+pub(super) fn transliterate_from_brahmic_fast<E: Encoding, const TO_OTHER: bool>(
+    text: &E::Text,
     from_script_data: &ScriptData,
     to_script_data: &ScriptData,
     use_native_numerals: bool,
-    out: String,
-) -> String {
+    out: E::Buffer,
+) -> E::Buffer {
     let transliterate = if !TO_OTHER && may_be_tamil_ext(to_script_data) {
-        from_brahmic::<TO_OTHER, true>
+        from_brahmic::<E, TO_OTHER, true>
     } else {
-        from_brahmic::<TO_OTHER, false>
+        from_brahmic::<E, TO_OTHER, false>
     };
     transliterate(
         text,
@@ -450,22 +197,25 @@ pub(super) fn transliterate_from_brahmic_fast<const TO_OTHER: bool>(
 }
 
 #[inline(never)]
-fn from_brahmic<const TO_OTHER: bool, const MAY_BE_TAMIL_EXT: bool>(
-    text: &str,
+fn from_brahmic<E: Encoding, const TO_OTHER: bool, const MAY_BE_TAMIL_EXT: bool>(
+    text: &E::Text,
     from_script_data: &ScriptData,
     to_script_data: &ScriptData,
     use_native_numerals: bool,
-    out: String,
-) -> String {
+    out: E::Buffer,
+) -> E::Buffer {
+    let units = E::units(text);
+    let len = units.len();
     // 1.5x avoids reallocs even for 3-byte -> 4-byte scripts (e.g. Devanagari -> Brahmi)
-    let mut out = Out::new(out, capacity_for(text.len(), if TO_OTHER { 2 } else { 3 }));
+    let schwa = E::joiner(to_script_data);
+    let capacity = E::capacity_for(len, if TO_OTHER { 2 } else { 3 }, schwa);
+    let mut out: Out<E> = Out::new(out, capacity);
 
     let (chars, map) = map_of(from_script_data, false);
     let chars = *chars;
     let entries = Entries(map.entries());
-    let kramas = Kramas::of(to_script_data);
-    let from_kramas = Kramas::of(from_script_data);
-    let schwa = to_script_data.joiner;
+    let kramas = E::kramas(to_script_data);
+    let from_kramas = Utf8::kramas(from_script_data);
     let halant_char = from_script_data.halant_char;
     let nuqta_char = from_script_data.nuqta_char;
     let dead_consonant_sign = from_script_data
@@ -480,21 +230,18 @@ fn from_brahmic<const TO_OTHER: bool, const MAY_BE_TAMIL_EXT: bool>(
         usual::SLOW | usual::IS_ASCII_DIGIT
     };
 
-    let bytes = text.as_bytes();
-    let len = bytes.len();
     let mut pos = 0usize;
     // SAFETY (of the unchecked calls in the loop): `pos` and `scan` are below `len` where a char
     // is read and only advance by whole chars, so they are char boundaries of `text`. `ROOM`
-    // bytes are free at the start of a step. The indexes come from the tables of the scripts.
+    // units are free at the start of a step. The indexes come from the tables of the scripts.
     while pos < len {
         let after_superscript = is_tamil_ext && out.ends_with_superscript();
-        // The usual characters, while the 4 bytes of one and of the next can be read
-        if pos + 8 <= len && !after_superscript {
-            let mut c = unsafe { UsualChar::read(bytes.as_ptr().add(pos), usual.block_key) };
-            while pos + 8 <= len {
+        // The usual characters, while the units of one and of the next can be read
+        if pos + E::USUAL_CHARS_UNITS <= len && !after_superscript {
+            let mut c = unsafe { E::usual_char(units.as_ptr().add(pos), usual) };
+            while pos + E::USUAL_CHARS_UNITS <= len {
                 let item = unsafe { *usual.items.get_unchecked(c.index) };
-                let next =
-                    unsafe { UsualChar::read(bytes.as_ptr().add(pos + c.len), usual.block_key) };
+                let next = unsafe { E::usual_char(units.as_ptr().add(pos + c.len), usual) };
                 if is_unusual(item, next.index, slow_bits) {
                     break;
                 }
@@ -505,7 +252,7 @@ fn from_brahmic<const TO_OTHER: bool, const MAY_BE_TAMIL_EXT: bool>(
                     base = (item & usual::IS_VYANJANA != 0) as u32;
                 }
                 if item & usual::COPY != 0 {
-                    unsafe { out.put_utf8(c.utf8, c.len) };
+                    unsafe { out.put_usual_char(c) };
                 } else {
                     let krama_index = (item >> usual::KRAMA_SHIFT & 0xff) as usize;
                     unsafe { out.put_krama(kramas, kramas.get(krama_index)) };
@@ -523,9 +270,10 @@ fn from_brahmic<const TO_OTHER: bool, const MAY_BE_TAMIL_EXT: bool>(
 
         out.make_room(ROOM);
         let start = out.len();
-        let b0 = unsafe { *bytes.get_unchecked(pos) };
+        let first: u32 = unsafe { *units.get_unchecked(pos) }.into();
         let (ch, ch_len, raw);
-        if b0 < 0x80 {
+        if first < 0x80 {
+            let b0 = first as u8;
             raw = chars.get_ascii(b0);
             if raw >= SKIP_CHAR_TAG || (!use_native_numerals && b0.is_ascii_digit()) {
                 if TO_OTHER {
@@ -538,7 +286,7 @@ fn from_brahmic<const TO_OTHER: bool, const MAY_BE_TAMIL_EXT: bool>(
             }
             (ch, ch_len) = (b0 as char, 1);
         } else {
-            (ch, ch_len) = unsafe { decode_utf8_brahmic_unchecked(bytes, pos) };
+            (ch, ch_len) = unsafe { E::decode_brahmic(units, pos) };
             raw = chars.get_raw_non_ascii(ch);
         }
 
@@ -548,15 +296,16 @@ fn from_brahmic<const TO_OTHER: bool, const MAY_BE_TAMIL_EXT: bool>(
         if raw >= DIRECT_KRAMA_FLAG {
             if raw >= SKIP_CHAR_TAG {
                 // an unknown char is copied
+                let char_units = unsafe { units.get_unchecked(pos..pos + ch_len) };
                 if !TO_OTHER {
-                    out.put_str(unsafe { text.get_unchecked(pos..pos + ch_len) });
+                    E::put_char(&mut out, ch, char_units);
                 } else if ch != ZWJ && ch != ZWNJ {
                     // (a ZWJ / ZWNJ is not written in an `other` script and does not end the
                     // syllable, see `emit_unknown_char`)
                     let joins = ch as u32 == halant_char || ch as u32 == nuqta_char;
                     unsafe { out.put_short_if(schwa, base != base::NONE && !joins) };
                     base = base::NONE;
-                    out.put_str(unsafe { text.get_unchecked(pos..pos + ch_len) });
+                    E::put_char(&mut out, ch, char_units);
                 }
                 pos += ch_len;
                 continue;
@@ -569,7 +318,7 @@ fn from_brahmic<const TO_OTHER: bool, const MAY_BE_TAMIL_EXT: bool>(
             let mut entry = unsafe { entries.get(index) };
             let mut scan = pos + ch_len;
             while entry.has_transitions() && scan < len {
-                let (next_ch, next_len) = unsafe { decode_utf8_brahmic_unchecked(bytes, scan) };
+                let (next_ch, next_len) = unsafe { E::decode_brahmic(units, scan) };
                 let Some(target) = entry.next_target(next_ch, &map.overflow) else {
                     break;
                 };
@@ -579,7 +328,9 @@ fn from_brahmic<const TO_OTHER: bool, const MAY_BE_TAMIL_EXT: bool>(
             }
 
             let single = krama_of_entry(entry);
-            if index == dead_consonant_sign && !sign_has_base(from_script_data, text, pos) {
+            if index == dead_consonant_sign
+                && !sign_has_base(from_script_data, CharsFromEnd::<E>(&units[..pos]))
+            {
                 // Tamil ம் without a syllable to go with: only the consonant is read here
                 match from_script_data.krama_index_of_char(ch) {
                     Some(i) => krama_index = i,
@@ -588,7 +339,7 @@ fn from_brahmic<const TO_OTHER: bool, const MAY_BE_TAMIL_EXT: bool>(
                             unsafe { out.put_short_if(schwa, base != base::NONE) };
                             base = base::NONE;
                         }
-                        out.put_str(unsafe { text.get_unchecked(pos..pos + ch_len) });
+                        E::put_char(&mut out, ch, &units[pos..pos + ch_len]);
                         pos += ch_len;
                         continue;
                     }
@@ -624,10 +375,10 @@ fn from_brahmic<const TO_OTHER: bool, const MAY_BE_TAMIL_EXT: bool>(
                     out = put_kramas(out, to_script_data, krama);
                     if after_superscript {
                         let kind = last_kind(to_script_data, krama);
-                        out = move_before_superscript(out, start, kind, to_script_data.joiner);
+                        out = move_before_superscript(out, start, kind, to_script_data.halant_char);
                     }
                 } else {
-                    out.put_str(map.text(index));
+                    E::put_text(&mut out, map.text(index));
                 }
                 pos = scan;
                 continue;
@@ -648,7 +399,8 @@ fn from_brahmic<const TO_OTHER: bool, const MAY_BE_TAMIL_EXT: bool>(
         let km = unsafe { kramas.get(krama_index) };
         unsafe { out.put_krama(kramas, km) };
         if after_superscript {
-            out = move_before_superscript(out, start, km.kind_tag(), to_script_data.joiner);
+            let halant = to_script_data.halant_char;
+            out = move_before_superscript(out, start, km.kind_tag(), halant);
         }
     }
 
@@ -657,7 +409,7 @@ fn from_brahmic<const TO_OTHER: bool, const MAY_BE_TAMIL_EXT: bool>(
         out.make_room(ROOM);
         unsafe { out.put_short_if(schwa, true) };
     }
-    out.into_string()
+    out.into_buffer()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -694,8 +446,8 @@ struct Match {
 }
 
 /// After a vyanjana, a match that starts with a vowel and then becomes something else (`kAUM`:
-/// `A` `AU` `AUM` = ॐ) is read only up to that vowel. Walks `matched_text` again and returns the
-/// entry and the length of the vowel, `None` if the match is kept.
+/// `A` `AU` `AUM` = ॐ) is read only up to that vowel. Walks the text of the match `entry` again and
+/// returns the entry of the vowel, `None` if the match is kept.
 ///
 /// Only called for a match without a single krama or of ॐ ([`longest_match`]).
 #[inline(never)]
@@ -703,10 +455,10 @@ fn retract_to_vowel(
     lookup_data: &ScriptData,
     typing: bool,
     to_script_data: &ScriptData,
-    matched_text: &str,
-) -> Option<(&'static CompactMapEntry, usize)> {
+    entry: &'static CompactMapEntry,
+) -> Option<&'static CompactMapEntry> {
     let (char_table, map) = map_of(lookup_data, typing);
-    let mut chars = matched_text.chars();
+    let mut chars = map.text(map.index_of(entry)).chars();
     let mut index = char_table.get_raw(chars.next()?) as usize;
     let mut vowel = None;
     loop {
@@ -717,7 +469,7 @@ fn retract_to_vowel(
                 .krama_kind(i16::from(entry.single_krama))
                 .is_some_and(|k| matches!(k, ListKind::Svara | ListKind::Matra));
         if is_vowel {
-            vowel = Some((entry, matched_text.len() - chars.as_str().len()));
+            vowel = Some(entry);
         } else if vowel.is_some() && first_krama.is_some_and(|k| k >= 0) {
             return vowel;
         }
@@ -725,17 +477,18 @@ fn retract_to_vowel(
     }
 }
 
-/// [`matcher::split_before_mark`] at the end `end` of the match `matched_text` of `text`
+/// [`matcher::split_before_mark`] of the match `entry`, `next` is the char after it
 #[inline(never)]
 fn split_before_mark(
     lookup_data: &ScriptData,
     typing: bool,
-    matched_text: &str,
-    next: Option<char>,
-) -> Option<(&'static CompactMapEntry, usize)> {
+    entry: &'static CompactMapEntry,
+    next: char,
+) -> Option<&'static CompactMapEntry> {
     let (_, map) = map_of(lookup_data, typing);
-    let index = matcher::split_before_mark(lookup_data, typing, map, matched_text, next)?;
-    Some((map.entry_ref(index), map.text(index).len()))
+    let text = map.text(map.index_of(entry));
+    let index = matcher::split_before_mark(lookup_data, typing, map, text, Some(next))?;
+    Some(map.entry_ref(index))
 }
 
 /// The longest match of Step 1 at `pos`, whose first char ends at `first_end` and is the entry
@@ -745,27 +498,26 @@ fn split_before_mark(
 ///
 /// # Safety
 /// `entries` is the map of `map_of(lookup_data, typing)`, `index` comes from its char table,
-/// `pos < first_end` are char boundaries of `text`.
+/// `units` is a text, `pos < first_end` are char boundaries of it.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn longest_match(
+unsafe fn longest_match<E: Encoding>(
     entries: Entries,
     lookup_data: &ScriptData,
     to_script_data: &ScriptData,
     typing: bool,
-    text: &str,
+    units: &[E::Unit],
     pos: usize,
     first_end: usize,
     index: usize,
     prev: Option<PrevContextBuilder>,
 ) -> Match {
-    let bytes = text.as_bytes();
     // SAFETY: the caller's contract, and a target of an entry below.
     let mut entry = unsafe { entries.get(index) };
     let mut end = first_end;
-    while entry.has_transitions() && end < bytes.len() {
+    while entry.has_transitions() && end < units.len() {
         // SAFETY: `end` is below the length and on a char boundary.
-        let (next_ch, next_len) = unsafe { decode_utf8_unchecked(bytes, end) };
+        let (next_ch, next_len) = unsafe { E::decode(units, end) };
         let Some(target) = entry.next_target(next_ch, &map_of(lookup_data, typing).1.overflow)
         else {
             break;
@@ -774,22 +526,22 @@ unsafe fn longest_match(
         end += next_len;
     }
     if end != first_end {
-        // SAFETY: `pos..end` are whole chars of `text`.
-        let matched_text = unsafe { text.get_unchecked(pos..end) };
         // A match past a vowel that is not one has no single krama, or is ॐ (`0`): checked for
         // every map by the test `retracted_matches_have_no_single_krama`.
         let mut shorter = None;
         if entry.single_krama <= 0 && prev.is_some_and(|prev| prev.ends_with_vyanjana()) {
-            shorter = retract_to_vowel(lookup_data, typing, to_script_data, matched_text);
+            shorter = retract_to_vowel(lookup_data, typing, to_script_data, entry);
         }
-        // the combining marks U+0300..=U+036F start with the byte 0xCC or 0xCD
-        if shorter.is_none() && end < bytes.len() && bytes[end] & 0xFE == 0xCC {
-            shorter = split_before_mark(lookup_data, typing, matched_text, char_at(text, end));
+        if shorter.is_none() && end < units.len() && E::can_be_combining_mark(units[end]) {
+            // SAFETY: as above.
+            let (next, _) = unsafe { E::decode(units, end) };
+            shorter = split_before_mark(lookup_data, typing, entry, next);
         }
-        if let Some((entry, len)) = shorter {
+        if let Some(entry) = shorter {
+            let (_, map) = map_of(lookup_data, typing);
             return Match {
                 entry,
-                end: pos + len,
+                end: pos + E::text_len(map.text(map.index_of(entry))),
             };
         }
     }
@@ -800,6 +552,7 @@ unsafe fn longest_match(
 #[derive(Clone, Copy)]
 struct Joiner {
     halant: ShortText,
+    halant_char: u32,
     include_inherent_vowel: bool,
     /// The script is Tamil-Extended: every item but the usual ones is written by the general
     /// functions ([`emit_other_match`], [`emit_sign`]), see [`move_before_superscript`]
@@ -824,9 +577,8 @@ struct Item<'a> {
 
 impl Joiner {
     /// [`move_before_superscript`] of the halant or mAtrA written from `start` on
-    fn move_sign(self, out: &mut Out, start: usize) {
-        let Out { start: s, at, end } = *out;
-        *out = move_before_superscript(Out { start: s, at, end }, start, MATRA, self.halant);
+    fn move_sign<E: Encoding>(self, out: &mut Out<E>, start: usize) {
+        *out = move_before_superscript(out.take(), start, MATRA, self.halant_char);
     }
 
     /// Whether the vyanjana before the item takes a halant (the item is not its vowel)
@@ -846,11 +598,11 @@ impl Joiner {
 
     /// Writes what the vyanjana before `item` still needs: the halant, or `item` itself as its
     /// mAtrA (returns `true`). Then `item` is added to the context.
-    fn join<const TYPING_MODE: bool>(
+    fn join<E: Encoding, const TYPING_MODE: bool>(
         self,
-        out: &mut Out,
+        out: &mut Out<E>,
         prev: &mut PrevContextBuilder,
-        kramas: Kramas,
+        kramas: Kramas<E>,
         item: &Item,
     ) -> bool {
         out.make_room(ROOM);
@@ -862,15 +614,15 @@ impl Joiner {
         let written = is_vowel && prev.last_is_vyanjana();
         if written {
             if item.kind == Some(ListKind::Matra) {
-                out.put_str(item.text);
+                E::put_text(out, item.text);
             } else {
-                // SAFETY: `ROOM` bytes are free, `item.matra` is a krama of the script.
+                // SAFETY: `ROOM` units are free, `item.matra` is a krama of the script.
                 unsafe { out.put_krama(kramas, item.matra) };
             }
         } else if item.kind != Some(ListKind::Matra)
             && self.owes_halant(prev, item.kind, item.is_halant)
         {
-            // SAFETY: `ROOM` bytes are free.
+            // SAFETY: `ROOM` units are free.
             unsafe { out.put_short_if(self.halant, true) };
         }
         if self.is_tamil_ext {
@@ -892,13 +644,13 @@ impl Joiner {
 /// The item is not added to the context.
 ///
 /// # Safety
-/// `ROOM` bytes are free, `km` is one of `kramas`.
+/// `ROOM` units are free, `km` is one of `kramas`.
 #[inline(always)]
-unsafe fn put_joined(
-    out: &mut Out,
+unsafe fn put_joined<E: Encoding>(
+    out: &mut Out<E>,
     prev: &PrevContextBuilder,
     joiner: Joiner,
-    kramas: Kramas,
+    kramas: Kramas<E>,
     km: KramaMeta,
     is_halant: bool,
 ) {
@@ -910,7 +662,7 @@ unsafe fn put_joined(
     } else {
         after_vyanjana & (kind != SVARA) & !is_halant
     };
-    // SAFETY: the caller's contract, two texts of 8 bytes fit in `ROOM`.
+    // SAFETY: the caller's contract, a joiner and a short krama fit in `ROOM`.
     unsafe {
         out.put_short_if(joiner.halant, owes_halant);
         let written = if is_matra_of_prev {
@@ -927,16 +679,16 @@ unsafe fn put_joined(
 ///
 /// Takes the output and the context by value (see the module docs).
 #[inline(never)]
-fn emit_other_match<const TYPING_MODE: bool>(
-    mut out: Out,
+fn emit_other_match<E: Encoding, const TYPING_MODE: bool>(
+    mut out: Out<E>,
     mut prev: PrevContextBuilder,
     joiner: Joiner,
     map: &MapTable,
     to_script_data: &ScriptData,
     entry: &'static CompactMapEntry,
-    match_text: &str,
-) -> (Out, PrevContextBuilder) {
-    let kramas = Kramas::of(to_script_data);
+) -> (Out<E>, PrevContextBuilder) {
+    let kramas = E::kramas(to_script_data);
+    let match_text = map.text(map.index_of(entry));
     let mut item = Item {
         kind: None,
         matra: KramaMeta::default(),
@@ -960,8 +712,8 @@ fn emit_other_match<const TYPING_MODE: bool>(
         item.kind = kind;
         item.is_halant = is_char && ch == to_script_data.halant_char;
         item.is_nuqta = is_char && ch == to_script_data.nuqta_char;
-        joiner.join::<TYPING_MODE>(&mut out, &mut prev, kramas, &item);
-        out.put_str(text);
+        joiner.join::<E, TYPING_MODE>(&mut out, &mut prev, kramas, &item);
+        E::put_text(&mut out, text);
         return (out, prev);
     }
 
@@ -977,11 +729,11 @@ fn emit_other_match<const TYPING_MODE: bool>(
             // one can follow)
             let is_prefix = entry.krama_kind() == KramaKind::PrefixOnly;
             item.has_next &= is_prefix;
-            joiner.join::<TYPING_MODE>(&mut out, &mut prev, kramas, &item);
+            joiner.join::<E, TYPING_MODE>(&mut out, &mut prev, kramas, &item);
             if !(TYPING_MODE && is_prefix) {
                 prev.clear();
             }
-            out.put_str(match_text);
+            E::put_text(&mut out, match_text);
             return (out, prev);
         }
     };
@@ -1010,12 +762,12 @@ fn emit_other_match<const TYPING_MODE: bool>(
     {
         item.text = halant;
     }
-    if !joiner.join::<TYPING_MODE>(&mut out, &mut prev, kramas, &item) {
+    if !joiner.join::<E, TYPING_MODE>(&mut out, &mut prev, kramas, &item) {
         let start = out.len();
         out = put_kramas(out, to_script_data, krama);
         if joiner.is_tamil_ext {
             let kind = last_kind(to_script_data, krama);
-            out = move_before_superscript(out, start, kind, joiner.halant);
+            out = move_before_superscript(out, start, kind, joiner.halant_char);
         }
     }
     (out, prev)
@@ -1024,33 +776,33 @@ fn emit_other_match<const TYPING_MODE: bool>(
 /// A char read in the krama texts (Step 2) that [`transliterate_other_to_brahmic_fast`] does not
 /// write itself: the halant, the nuqta or a mAtrA of the target script (to Tamil-Extended any)
 #[inline(never)]
-fn emit_sign<const TYPING_MODE: bool>(
-    mut out: Out,
+fn emit_sign<E: Encoding, const TYPING_MODE: bool>(
+    mut out: Out<E>,
     mut prev: PrevContextBuilder,
     joiner: Joiner,
     to_script_data: &ScriptData,
     km: KramaMeta,
-    text: &str,
-) -> (Out, PrevContextBuilder) {
-    let kramas = Kramas::of(to_script_data);
-    let ch = text.chars().next().map_or(0, u32::from);
+    ch: char,
+) -> (Out<E>, PrevContextBuilder) {
+    let kramas = E::kramas(to_script_data);
+    let mut utf8 = [0; 4];
     let item = Item {
         kind: km.kind(),
         // SAFETY: `km` is a krama of the script.
         matra: unsafe { kramas.matra_of(km) },
-        text,
-        is_halant: ch == to_script_data.halant_char,
-        is_nuqta: ch == to_script_data.nuqta_char,
+        text: ch.encode_utf8(&mut utf8),
+        is_halant: ch as u32 == to_script_data.halant_char,
+        is_nuqta: ch as u32 == to_script_data.nuqta_char,
         has_next: false,
         ends_with_superscript: false,
     };
-    if !joiner.join::<TYPING_MODE>(&mut out, &mut prev, kramas, &item) {
+    if !joiner.join::<E, TYPING_MODE>(&mut out, &mut prev, kramas, &item) {
         out.make_room(ROOM);
         let start = out.len();
-        // SAFETY: `ROOM` bytes are free.
+        // SAFETY: `ROOM` units are free.
         unsafe { out.put_krama(kramas, km) };
         if joiner.is_tamil_ext {
-            out = move_before_superscript(out, start, km.kind_tag(), joiner.halant);
+            out = move_before_superscript(out, start, km.kind_tag(), joiner.halant_char);
         }
     }
     (out, prev)
@@ -1061,7 +813,7 @@ fn emit_sign<const TYPING_MODE: bool>(
 ///
 /// - `DEFAULT_OPTS`: `use_native_numerals` is `true` and `include_inherent_vowel` is `false` (the
 ///   arguments are ignored), which removes their checks from the loop.
-/// - `start_pos` / `start_prev_ctx`: the transliteration starts at this byte of `text` with this
+/// - `start_pos` / `start_prev_ctx`: the transliteration starts at this unit of `text` with this
 ///   context (a [`TypingCheckpoint`]); `out` gets only the output from there.
 /// - `TRACK_CHECKPOINT`: returns the checkpoint before the last token of `text`. A token is read
 ///   only from the text from its start (the longest match never looks back), and a vowel
@@ -1071,23 +823,24 @@ fn emit_sign<const TYPING_MODE: bool>(
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub(crate) fn transliterate_other_to_brahmic_fast<
+    E: Encoding,
     const TYPING_MODE: bool,
     const TRACK_CHECKPOINT: bool,
     const DEFAULT_OPTS: bool,
 >(
-    text: &str,
+    text: &E::Text,
     start_pos: usize,
     start_prev_ctx: PrevContextBuilder,
     from_script_data: &ScriptData,
     to_script_data: &ScriptData,
     use_native_numerals: bool,
     include_inherent_vowel: bool,
-    out: String,
-) -> (String, CheckpointResult) {
+    out: E::Buffer,
+) -> (E::Buffer, CheckpointResult) {
     let transliterate = if may_be_tamil_ext(to_script_data) {
-        other_to_brahmic::<TYPING_MODE, TRACK_CHECKPOINT, DEFAULT_OPTS, true>
+        other_to_brahmic::<E, TYPING_MODE, TRACK_CHECKPOINT, DEFAULT_OPTS, true>
     } else {
-        other_to_brahmic::<TYPING_MODE, TRACK_CHECKPOINT, DEFAULT_OPTS, false>
+        other_to_brahmic::<E, TYPING_MODE, TRACK_CHECKPOINT, DEFAULT_OPTS, false>
     };
     transliterate(
         text,
@@ -1104,22 +857,28 @@ pub(crate) fn transliterate_other_to_brahmic_fast<
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn other_to_brahmic<
+    E: Encoding,
     const TYPING_MODE: bool,
     const TRACK_CHECKPOINT: bool,
     const DEFAULT_OPTS: bool,
     const MAY_BE_TAMIL_EXT: bool,
 >(
-    text: &str,
+    text: &E::Text,
     start_pos: usize,
     start_prev_ctx: PrevContextBuilder,
     from_script_data: &ScriptData,
     to_script_data: &ScriptData,
     use_native_numerals: bool,
     include_inherent_vowel: bool,
-    out: String,
-) -> (String, CheckpointResult) {
+    out: E::Buffer,
+) -> (E::Buffer, CheckpointResult) {
     let use_native_numerals = DEFAULT_OPTS || use_native_numerals;
-    let mut out = Out::new(out, capacity_for(text.len() - start_pos, 6));
+    let units = E::units(text);
+    let len = units.len();
+    let mut out: Out<E> = Out::new(
+        out,
+        E::capacity_for(len - start_pos, 6, E::joiner(to_script_data)),
+    );
 
     let lookup_data = if TYPING_MODE {
         to_script_data
@@ -1129,9 +888,10 @@ fn other_to_brahmic<
     let (chars, map) = map_of(lookup_data, TYPING_MODE);
     let chars = *chars;
     let entries = Entries(map.entries());
-    let kramas = Kramas::of(to_script_data);
+    let kramas = E::kramas(to_script_data);
     let joiner = Joiner {
-        halant: to_script_data.joiner,
+        halant: E::joiner(to_script_data),
+        halant_char: to_script_data.halant_char,
         include_inherent_vowel: !DEFAULT_OPTS && include_inherent_vowel,
         is_tamil_ext: MAY_BE_TAMIL_EXT && is_tamil_ext(to_script_data),
     };
@@ -1158,12 +918,10 @@ fn other_to_brahmic<
         prev_ctx: start_prev_ctx,
     };
 
-    let bytes = text.as_bytes();
-    let len = bytes.len();
     let mut pos = start_pos;
     // SAFETY (of the unchecked calls in the loop): `pos` is below `len` and only advances by
     // whole chars from `start_pos` (a checkpoint is at the start of a token), so it is a char
-    // boundary of `text`. `ROOM` bytes are free at the start of a step. The indexes come from the
+    // boundary of `text`. `ROOM` units are free at the start of a step. The indexes come from the
     // tables of the scripts.
     while pos < len {
         // The usual ASCII characters (one-shot), while there is one after it
@@ -1171,8 +929,8 @@ fn other_to_brahmic<
             && pos + 1 < len
             && !(is_tamil_ext && out.ends_with_superscript())
         {
-            let ch = unsafe { *bytes.get_unchecked(pos) };
-            let next = unsafe { *bytes.get_unchecked(pos + 1) };
+            let ch: u32 = unsafe { *units.get_unchecked(pos) }.into();
+            let next: u32 = unsafe { *units.get_unchecked(pos + 1) }.into();
             if ch >= 0x80 {
                 break;
             }
@@ -1192,7 +950,7 @@ fn other_to_brahmic<
                 let owes_halant = !joiner.include_inherent_vowel & prev.last_is_vyanjana();
                 unsafe {
                     out.put_short_if(joiner.halant, owes_halant);
-                    out.put_ascii(ch);
+                    out.put_ascii(ch as u8);
                 }
                 prev.clear();
                 continue;
@@ -1214,17 +972,20 @@ fn other_to_brahmic<
         }
         out.make_room(ROOM);
 
-        let b0 = unsafe { *bytes.get_unchecked(pos) };
+        let first: u32 = unsafe { *units.get_unchecked(pos) }.into();
+        // (an ASCII digit only)
+        let is_digit = first.wrapping_sub(0x30) < 10;
         let (ch, ch_len, raw);
-        if b0 < 0x80 {
+        if first < 0x80 {
+            let b0 = first as u8;
             (ch, ch_len) = (b0 as char, 1);
-            raw = if !use_native_numerals && b0.is_ascii_digit() {
+            raw = if !use_native_numerals && is_digit {
                 SKIP_CHAR_TAG
             } else {
                 chars.get_ascii(b0)
             };
         } else {
-            (ch, ch_len) = unsafe { decode_utf8_unchecked(bytes, pos) };
+            (ch, ch_len) = unsafe { E::decode(units, pos) };
             raw = chars.get_raw_non_ascii(ch);
         }
 
@@ -1233,12 +994,12 @@ fn other_to_brahmic<
         let (has_next, is_halant);
         if raw < DIRECT_KRAMA_FLAG {
             let m = unsafe {
-                longest_match(
+                longest_match::<E>(
                     entries,
                     lookup_data,
                     to_script_data,
                     TYPING_MODE,
-                    text,
+                    units,
                     pos,
                     pos + ch_len,
                     raw as usize,
@@ -1261,15 +1022,13 @@ fn other_to_brahmic<
                 || km.kind_tag() == MATRA
                 || is_tamil_ext
             {
-                let match_text = unsafe { text.get_unchecked(pos..m.end) };
-                (out, prev) = emit_other_match::<TYPING_MODE>(
+                (out, prev) = emit_other_match::<E, TYPING_MODE>(
                     out,
                     prev,
                     joiner,
                     map,
                     to_script_data,
                     m.entry,
-                    match_text,
                 );
                 pos = m.end;
                 continue;
@@ -1283,8 +1042,8 @@ fn other_to_brahmic<
                 || is_tamil_ext
                 || (ch_len > 1 && (ch as u32 == halant_char || ch as u32 == nuqta_char))
             {
-                let text = unsafe { text.get_unchecked(pos..pos + ch_len) };
-                (out, prev) = emit_sign::<TYPING_MODE>(out, prev, joiner, to_script_data, km, text);
+                (out, prev) =
+                    emit_sign::<E, TYPING_MODE>(out, prev, joiner, to_script_data, km, ch);
                 pos += ch_len;
                 continue;
             }
@@ -1300,16 +1059,16 @@ fn other_to_brahmic<
             if after_superscript {
                 joiner.move_sign(&mut out, start);
             }
-            if after_superscript && !use_native_numerals && b0.is_ascii_digit() {
+            if after_superscript && !use_native_numerals && is_digit {
                 // (the context is kept for a Vedic svara typed after a superscript)
                 prev.push_tag(0, false);
             } else {
                 prev.clear();
             }
-            if b0 < 0x80 {
-                unsafe { out.put_ascii(b0) };
+            if first < 0x80 {
+                unsafe { out.put_ascii(first as u8) };
             } else {
-                out.put_str(unsafe { text.get_unchecked(pos..pos + ch_len) });
+                E::put_char(&mut out, ch, &units[pos..pos + ch_len]);
             }
             pos += ch_len;
             continue;
@@ -1342,7 +1101,7 @@ fn other_to_brahmic<
     }
 
     (
-        out.into_string(),
+        out.into_buffer(),
         CheckpointResult {
             context_length: prev.length(),
             checkpoint,
@@ -1362,19 +1121,25 @@ fn other_to_brahmic<
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn transliterate_other_to_other_fast<
+    E: Encoding,
     const TYPING_MODE: bool,
     const TRACK_CHECKPOINT: bool,
 >(
-    text: &str,
+    text: &E::Text,
     start_pos: usize,
     start_prev_ctx: PrevContextBuilder,
     from_script_data: &ScriptData,
     to_script_data: &ScriptData,
     use_native_numerals: bool,
     om_only_at_word_start: bool,
-    out: String,
-) -> (String, CheckpointResult) {
-    let mut out = Out::new(out, capacity_for(text.len() - start_pos, 3));
+    out: E::Buffer,
+) -> (E::Buffer, CheckpointResult) {
+    let units = E::units(text);
+    let len = units.len();
+    let mut out: Out<E> = Out::new(
+        out,
+        E::capacity_for(len - start_pos, 3, E::joiner(to_script_data)),
+    );
 
     let lookup_data = if TYPING_MODE {
         to_script_data
@@ -1384,7 +1149,7 @@ pub(crate) fn transliterate_other_to_other_fast<
     let (chars, map) = map_of(lookup_data, TYPING_MODE);
     let chars = *chars;
     let entries = Entries(map.entries());
-    let kramas = Kramas::of(to_script_data);
+    let kramas = E::kramas(to_script_data);
 
     // typing: the context clear of `update_prev_context` (only its length is returned, the
     // kinds matter for a custom typing character); one-shot: no context
@@ -1396,8 +1161,6 @@ pub(crate) fn transliterate_other_to_other_fast<
     };
     let mut checkpoint_frozen = false;
 
-    let bytes = text.as_bytes();
-    let len = bytes.len();
     let mut pos = start_pos;
     // SAFETY (of the unchecked calls in the loop): as in `transliterate_other_to_brahmic_fast`.
     while pos < len {
@@ -1410,10 +1173,11 @@ pub(crate) fn transliterate_other_to_other_fast<
         }
         out.make_room(ROOM);
 
-        let b0 = unsafe { *bytes.get_unchecked(pos) };
-        let (ch_len, raw);
-        if b0 < 0x80 {
-            ch_len = 1;
+        let first: u32 = unsafe { *units.get_unchecked(pos) }.into();
+        let (ch, ch_len, raw);
+        if first < 0x80 {
+            let b0 = first as u8;
+            (ch, ch_len) = (b0 as char, 1);
             raw = chars.get_ascii(b0);
             if raw >= SKIP_CHAR_TAG || (!use_native_numerals && b0.is_ascii_digit()) {
                 unsafe { out.put_ascii(b0) };
@@ -1422,8 +1186,7 @@ pub(crate) fn transliterate_other_to_other_fast<
                 continue;
             }
         } else {
-            let ch;
-            (ch, ch_len) = unsafe { decode_utf8_unchecked(bytes, pos) };
+            (ch, ch_len) = unsafe { E::decode(units, pos) };
             raw = chars.get_raw_non_ascii(ch);
         }
 
@@ -1433,7 +1196,7 @@ pub(crate) fn transliterate_other_to_other_fast<
                 let krama_index = (raw & !DIRECT_KRAMA_FLAG) as usize;
                 unsafe { out.put_krama(kramas, kramas.get(krama_index)) };
             } else {
-                out.put_str(unsafe { text.get_unchecked(pos..pos + ch_len) });
+                E::put_char(&mut out, ch, &units[pos..pos + ch_len]);
             }
             prev.clear();
             pos += ch_len;
@@ -1441,12 +1204,12 @@ pub(crate) fn transliterate_other_to_other_fast<
         }
 
         let mut m = unsafe {
-            longest_match(
+            longest_match::<E>(
                 entries,
                 lookup_data,
                 to_script_data,
                 TYPING_MODE,
-                text,
+                units,
                 pos,
                 pos + ch_len,
                 raw as usize,
@@ -1464,17 +1227,15 @@ pub(crate) fn transliterate_other_to_other_fast<
                 TYPING_MODE,
                 map,
                 map.index_of(m.entry),
-                text,
-                pos,
+                E::last_char(&units[..pos]),
             )
         {
             m = Match {
                 entry: map.entry_ref(index),
-                end: pos + map.text(index).len(),
+                end: pos + E::text_len(map.text(index)),
             };
         }
         let entry = m.entry;
-        let match_text = unsafe { text.get_unchecked(pos..m.end) };
         pos = m.end;
 
         let mut item_kind = None;
@@ -1487,7 +1248,7 @@ pub(crate) fn transliterate_other_to_other_fast<
                 .custom_script_chars_arr
                 .at(entry.custom_back_ref as usize);
             item_kind = kind;
-            out.put_str(text);
+            E::put_text(&mut out, text);
         } else {
             let single = krama_of_entry(entry);
             if single >= 0 {
@@ -1498,7 +1259,7 @@ pub(crate) fn transliterate_other_to_other_fast<
             } else {
                 // a text without a krama ends the context, a prefix of longer keys does not
                 has_next &= entry.krama_kind() == KramaKind::PrefixOnly;
-                out.put_str(match_text);
+                E::put_text(&mut out, map.text(map.index_of(entry)));
             }
         }
         if TYPING_MODE {
@@ -1517,7 +1278,7 @@ pub(crate) fn transliterate_other_to_other_fast<
         prev.clear_if_vyanjana_matra();
     }
     (
-        out.into_string(),
+        out.into_buffer(),
         CheckpointResult {
             context_length: if TYPING_MODE { prev.length() } else { 0 },
             checkpoint,

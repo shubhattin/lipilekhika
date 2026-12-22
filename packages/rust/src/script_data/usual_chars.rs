@@ -40,6 +40,9 @@ pub struct UsualChars {
     /// The block of the script, as the bits of its characters read as a little-endian `u32` of
     /// UTF-8 (`utf8 & BLOCK_KEY_MASK`). `0` (no character) if they are not 3 bytes long.
     pub block_key: u32,
+    /// The block of the script (`code point >> 7`), `u32::MAX` if its characters are not in the
+    /// table
+    pub block_id: u32,
 }
 
 /// The first byte and the bits of the second one which are the same in a block of 128 characters
@@ -84,6 +87,11 @@ impl UsualChars {
         Box::new(UsualChars {
             items,
             block_key: block_key & BLOCK_KEY_MASK,
+            block_id: if with_block {
+                chars.primary_block_id
+            } else {
+                u32::MAX
+            },
         })
     }
 }

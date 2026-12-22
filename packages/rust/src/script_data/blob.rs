@@ -1026,6 +1026,7 @@ fn load(b: &'static [u8], pools: &'static Pools) -> LipiData {
                 halant_char: single_char(halant),
                 nuqta_char: single_char(nuqta.unwrap_or_default()),
                 usual_chars: OnceBox::new(),
+                utf16_kramas: OnceBox::new(),
             };
             if s.kind == 1 {
                 ScriptData::Brahmic {

@@ -24,6 +24,7 @@
 
 use super::context::{ContextMode, Item, TransliterateCtx};
 use super::custom_rules::apply_custom_replace_rules;
+use super::encoding::{Encoding, Utf8, Utf16, push_utf16};
 use super::fast_paths::{
     transliterate_from_brahmic_fast, transliterate_other_to_brahmic_fast,
     transliterate_other_to_other_fast,
@@ -40,6 +41,7 @@ use crate::script_data::{
 use crate::scripts::ScriptListEnum;
 use alloc::borrow::Cow;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 pub use super::options::{
     ResolvedTransliterationRules, get_active_custom_options, resolve_transliteration_rules,
@@ -366,67 +368,66 @@ fn transliterate_generic(
     }
 }
 
-/// Synchronous core transliterator
-pub fn transliterate_text_core(
-    text: &str,
+/// Whether only the generic path can do it: custom rules, from Tamil-Extended, typing into
+/// `Normal` (it has no typing map) and the options that read or write the typing characters
+fn needs_generic_path(
     from: &ScriptData,
     to: &ScriptData,
     trans_options: &CustomOptions,
     custom_rules: &[Rule],
+    typing_mode: bool,
+) -> bool {
+    !custom_rules.is_empty()
+        || from.is(ScriptListEnum::TamilExtended)
+        || (typing_mode && to.is(ScriptListEnum::Normal))
+        || trans_options.normal_to_all_use_typing_chars
+        || trans_options.all_to_normal_preserve_specific_chars
+        || trans_options.all_to_sinhala_use_conjunct_enabling_halant
+}
+
+/// The custom options turn these on too (the typing context passes them as `opts`)
+fn with_custom_options(
     mut opts: TransliterationFnOptions,
-) -> TransliterationOutput {
-    // the custom options turn these on too (the typing context passes them as `opts`)
+    trans_options: &CustomOptions,
+) -> TransliterationFnOptions {
     opts.use_native_numerals &= !trans_options.normal_to_brahmic_keep_ascii_numerals;
     opts.include_inherent_vowel |= trans_options.normal_to_brahmic_include_inherent_vowel;
+    opts
+}
+
+/// A plain transliteration (not [`needs_generic_path`]), with the streaming loops of
+/// `fast_paths.rs`: the output and the context length (typing)
+#[inline]
+fn transliterate_plain<E: Encoding>(
+    text: &E::Text,
+    from: &ScriptData,
+    to: &ScriptData,
+    opts: TransliterationFnOptions,
+) -> (E::Buffer, usize) {
     let TransliterationFnOptions {
         typing_mode,
         use_native_numerals,
         include_inherent_vowel,
     } = opts;
-
-    let text = if typing_mode {
-        // (only called with `Normal` as the input, by `typing.rs`)
-        apply_typing_input_aliases(text, to)
-    } else {
-        Cow::Borrowed(text)
-    };
-
-    if !custom_rules.is_empty()
-        || from.is(ScriptListEnum::TamilExtended)
-        // (`Normal` has no typing map)
-        || (typing_mode && to.is(ScriptListEnum::Normal))
-        || trans_options.normal_to_all_use_typing_chars
-        || trans_options.all_to_normal_preserve_specific_chars
-        || trans_options.all_to_sinhala_use_conjunct_enabling_halant
-    {
-        let text = apply_custom_replace_rules(text, from, custom_rules, CheckInEnum::Input);
-        let mut result = transliterate_generic(&text, from, to, trans_options, custom_rules, opts);
-        let output = Cow::Owned(result.output);
-        result.output =
-            apply_custom_replace_rules(output, to, custom_rules, CheckInEnum::Output).into_owned();
-        return result;
-    }
-
-    // Plain transliterations: direct UTF-8 streaming, and mode-specialized inner loops.
-    let out = String::new();
-    let (output, context_length) = match (from.is_brahmic(), to.is_brahmic()) {
+    let out = E::Buffer::default();
+    let prev = PrevContextBuilder::new();
+    match (from.is_brahmic(), to.is_brahmic()) {
         (true, to_brahmic) => {
             let transliterate = if to_brahmic {
-                transliterate_from_brahmic_fast::<false>
+                transliterate_from_brahmic_fast::<E, false>
             } else {
-                transliterate_from_brahmic_fast::<true>
+                transliterate_from_brahmic_fast::<E, true>
             };
-            (transliterate(&text, from, to, use_native_numerals, out), 0)
+            (transliterate(text, from, to, use_native_numerals, out), 0)
         }
         (false, true) => {
             let transliterate = if typing_mode {
-                transliterate_other_to_brahmic_fast::<true, true, false>
+                transliterate_other_to_brahmic_fast::<E, true, true, false>
             } else {
-                transliterate_other_to_brahmic_fast::<false, false, false>
+                transliterate_other_to_brahmic_fast::<E, false, false, false>
             };
-            let prev = PrevContextBuilder::new();
             let (output, result) = transliterate(
-                &text,
+                text,
                 0,
                 prev,
                 from,
@@ -439,14 +440,13 @@ pub fn transliterate_text_core(
         }
         (false, false) => {
             let transliterate = if typing_mode {
-                transliterate_other_to_other_fast::<true, true>
+                transliterate_other_to_other_fast::<E, true, true>
             } else {
-                transliterate_other_to_other_fast::<false, false>
+                transliterate_other_to_other_fast::<E, false, false>
             };
-            let prev = PrevContextBuilder::new();
             let om_only_at_word_start = is_om_only_at_word_start(from, to);
             let (output, result) = transliterate(
-                &text,
+                text,
                 0,
                 prev,
                 from,
@@ -457,11 +457,76 @@ pub fn transliterate_text_core(
             );
             (output, result.context_length)
         }
+    }
+}
+
+/// The generic path and the plain replace rules before and after it
+fn transliterate_with_rules(
+    text: Cow<str>,
+    from: &ScriptData,
+    to: &ScriptData,
+    trans_options: &CustomOptions,
+    custom_rules: &[Rule],
+    opts: TransliterationFnOptions,
+) -> TransliterationOutput {
+    let text = apply_custom_replace_rules(text, from, custom_rules, CheckInEnum::Input);
+    let mut result = transliterate_generic(&text, from, to, trans_options, custom_rules, opts);
+    let output = Cow::Owned(result.output);
+    result.output =
+        apply_custom_replace_rules(output, to, custom_rules, CheckInEnum::Output).into_owned();
+    result
+}
+
+/// Synchronous core transliterator
+pub fn transliterate_text_core(
+    text: &str,
+    from: &ScriptData,
+    to: &ScriptData,
+    trans_options: &CustomOptions,
+    custom_rules: &[Rule],
+    opts: TransliterationFnOptions,
+) -> TransliterationOutput {
+    let opts = with_custom_options(opts, trans_options);
+    let typing_mode = opts.typing_mode;
+    let text = if typing_mode {
+        // (only called with `Normal` as the input, by `typing.rs`)
+        apply_typing_input_aliases(text, to)
+    } else {
+        Cow::Borrowed(text)
     };
+    if needs_generic_path(from, to, trans_options, custom_rules, typing_mode) {
+        return transliterate_with_rules(text, from, to, trans_options, custom_rules, opts);
+    }
+    let (output, context_length) = transliterate_plain::<Utf8>(&text, from, to, opts);
     TransliterationOutput {
         output,
         context_length,
     }
+}
+
+/// [`transliterate_text`] of a UTF-16 text. Only a plain transliteration is done in UTF-16, for
+/// the others the text is converted.
+pub fn transliterate_utf16(
+    text: &[u16],
+    from: ScriptListEnum,
+    to: ScriptListEnum,
+    custom_options: Option<&CustomOptions>,
+) -> Vec<u16> {
+    let from = ScriptData::get_script_data(&from);
+    let to = ScriptData::get_script_data(&to);
+    let ResolvedTransliterationRules {
+        trans_options,
+        custom_rules,
+    } = resolve_transliteration_rules(from, to, custom_options);
+    let opts = with_custom_options(TransliterationFnOptions::default(), &trans_options);
+    if needs_generic_path(from, to, &trans_options, &custom_rules, false) {
+        let text = Cow::Owned(String::from_utf16_lossy(text));
+        let result = transliterate_with_rules(text, from, to, &trans_options, &custom_rules, opts);
+        let mut output = Vec::new();
+        push_utf16(&mut output, &result.output);
+        return output;
+    }
+    transliterate_plain::<Utf16>(text, from, to, opts).0
 }
 
 pub fn transliterate_text(
@@ -519,7 +584,6 @@ pub(crate) fn transliterate_plain_generic(
 #[cfg(test)]
 mod fast_path_parity_tests {
     use super::*;
-    use alloc::vec::Vec;
 
     fn run_generic(
         text: &str,
@@ -786,6 +850,52 @@ mod fast_path_parity_tests {
     /// script pair (one-shot)
     #[test]
     fn one_shot_fast_paths_match_generic_path_fuzz() {
+        for_random_texts(60, |text, from, to, opts| {
+            assert_fast_matches_generic(text, from, to, opts);
+        });
+    }
+
+    /// The UTF-16 fast paths give what the UTF-8 ones give, also with a surrogate which is alone
+    /// (it is U+FFFD) and with the options which are done by the generic path
+    #[test]
+    fn utf16_matches_utf8() {
+        let mut count = 0u32;
+        for_random_texts(40, |text, from, to, opts| {
+            let mut units: Vec<u16> = text.encode_utf16().collect();
+            count += 1;
+            if count.is_multiple_of(4) {
+                // the text cut inside a character, or a surrogate somewhere in it
+                let at = count as usize / 4 % (units.len() + 1);
+                match count % 3 {
+                    0 => units.truncate(at),
+                    1 => units.insert(at, 0xD801),
+                    _ => units.insert(at, 0xDC01),
+                }
+            }
+            let options = CustomOptions {
+                normal_to_brahmic_keep_ascii_numerals: !opts.use_native_numerals,
+                normal_to_brahmic_include_inherent_vowel: opts.include_inherent_vowel,
+                normal_to_all_use_typing_chars: count.is_multiple_of(7),
+                all_to_normal_preserve_specific_chars: count.is_multiple_of(7),
+                ..Default::default()
+            };
+            let utf8 = String::from_utf16_lossy(&units);
+            let expected = transliterate_text(&utf8, from, to, Some(&options), None).output;
+            let output = transliterate_utf16(&units, from, to, Some(&options));
+            assert_eq!(
+                String::from_utf16(&output).ok(),
+                Some(expected),
+                "mismatch {from:?}->{to:?} {options:?} input={units:x?}"
+            );
+        });
+    }
+
+    /// Calls `check` with `texts` random texts for every script pair, each with the options that
+    /// the fast paths have
+    fn for_random_texts(
+        texts: usize,
+        mut check: impl FnMut(&str, ScriptListEnum, ScriptListEnum, TransliterationFnOptions),
+    ) {
         let mut seed: u64 = 0xD1B5_4A32_D192_ED03;
         let mut next = move || {
             seed ^= seed << 13;
@@ -816,7 +926,7 @@ mod fast_path_parity_tests {
                 if from == to {
                     continue;
                 }
-                for _ in 0..60 {
+                for _ in 0..texts {
                     let mut text = String::new();
                     for _ in 0..(1 + next() % 12) {
                         text.push_str(parts[(next() % parts.len() as u64) as usize]);
@@ -829,7 +939,7 @@ mod fast_path_parity_tests {
                             use_native_numerals,
                             include_inherent_vowel,
                         };
-                        assert_fast_matches_generic(&text, from, to, opts);
+                        check(&text, from, to, opts);
                     }
                 }
             }

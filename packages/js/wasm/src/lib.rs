@@ -1,7 +1,7 @@
 //! The WASM binding, made to be small: `no_std` (the panic hook of `std` and the formatting of its
 //! messages stay out of the binary), an allocator of its own, and one entry which takes numbers
-//! only. The texts go through two buffers in the linear memory that `core.ts` reads and writes, so
-//! none of the string conversions of wasm-bindgen are needed.
+//! only. The texts go through two buffers in the linear memory that `core.ts` reads and writes, in
+//! UTF-16 like the strings of JS: nothing is converted, by wasm-bindgen or by the engine.
 
 #![cfg_attr(target_arch = "wasm32", no_std)]
 
@@ -10,7 +10,6 @@ extern crate alloc;
 #[cfg(target_arch = "wasm32")]
 mod allocator;
 
-use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use lipilekhika::CustomOptions;
@@ -25,10 +24,10 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 }
 
 struct Buffers {
-    input: Vec<u8>,
-    output: String,
+    input: Vec<u16>,
+    output: Vec<u16>,
     /// Address of the output, read by `core.ts` from the memory (see [`output_address`])
-    output_ptr: *const u8,
+    output_ptr: *const u16,
 }
 
 struct Global(UnsafeCell<Buffers>);
@@ -39,7 +38,7 @@ unsafe impl Sync for Global {}
 
 static BUFFERS: Global = Global(UnsafeCell::new(Buffers {
     input: Vec::new(),
-    output: String::new(),
+    output: Vec::new(),
     output_ptr: core::ptr::null(),
 }));
 
@@ -51,13 +50,13 @@ fn buffers() -> &'static mut Buffers {
 
 /// The address of the pointer to the output of the last call. It is always the same.
 #[wasm_bindgen]
-pub fn output_address() -> *const *const u8 {
+pub fn output_address() -> *const *const u16 {
     &raw const buffers().output_ptr
 }
 
-/// Makes the input buffer `size` bytes long and returns its address
+/// Makes the input buffer `size` UTF-16 units long and returns its address
 #[wasm_bindgen]
-pub fn input_buffer(size: usize) -> *mut u8 {
+pub fn input_buffer(size: usize) -> *mut u16 {
     let input = &mut buffers().input;
     // (the old one is freed first)
     *input = Vec::new();
@@ -65,11 +64,10 @@ pub fn input_buffer(size: usize) -> *mut u8 {
     input.as_mut_ptr()
 }
 
-/// Transliterates the first `length` bytes of the input buffer. Returns the length of the output
-/// (UTF-8), its address is at [`output_address`] until the next call.
+/// Transliterates the first `length` units of the input buffer. Returns the length of the output in
+/// units, its address is at [`output_address`] until the next call.
 ///
-/// Called by `core.ts` with the ids of two scripts and `length` bytes of UTF-8 that
-/// `TextEncoder.encodeInto` wrote.
+/// Called by `core.ts` with the ids of two (different) scripts.
 #[wasm_bindgen]
 pub fn transliterate(length: usize, from_id: u8, to_id: u8, options_mask: u32) -> usize {
     let buffers = buffers();
@@ -80,12 +78,11 @@ pub fn transliterate(length: usize, from_id: u8, to_id: u8, options_mask: u32) -
     ) else {
         panic!();
     };
-    // SAFETY: `TextEncoder` wrote it, which gives only valid UTF-8.
-    let text = unsafe { core::str::from_utf8_unchecked(text) };
     let options = (options_mask != 0).then(|| CustomOptions::from_bitmask(options_mask));
     // (the last output is freed first)
-    buffers.output = String::new();
-    buffers.output = lipilekhika::transliterate(text, from, to, options.as_ref()).into_owned();
+    buffers.output = Vec::new();
+    buffers.output =
+        lipilekhika::transliterate_utf16(text, from, to, options.as_ref()).into_owned();
     buffers.output_ptr = buffers.output.as_ptr();
     buffers.output.len()
 }

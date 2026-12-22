@@ -8,6 +8,7 @@ use indexmap::IndexMap as IndexMapImpl;
 use serde::{Deserialize, Serialize};
 
 use super::store::{Columns, Overflow};
+use crate::transliterate::encoding::push_utf16;
 
 type IndexMap<K, V> = IndexMapImpl<K, V, IndexMapHasher>;
 
@@ -69,6 +70,12 @@ impl KramaMeta {
         ((self.0 >> 14) & 0x1F) as usize
     }
 
+    /// This with the text at another place
+    pub fn with_text(self, offset: usize, len: usize) -> KramaMeta {
+        debug_assert!(offset <= 0x3FFF && len <= 0x1F);
+        KramaMeta(self.0 & !0x7_FFFF | (len as u32) << 14 | offset as u32)
+    }
+
     /// [`Self::kind`] as its number, `0` if none. The loops compare it: the `match` of `kind` is
     /// a jump table there.
     #[inline(always)]
@@ -127,6 +134,53 @@ impl ShortText {
             word: u64::from_le_bytes(word),
             len: text.len() as u8,
         })
+    }
+}
+
+/// The krama texts of a script in UTF-16, for the transliterations of UTF-16 texts
+#[derive(Debug)]
+pub struct Utf16Kramas {
+    /// `ScriptData::krama_meta`, the places of the texts are in `blob`
+    pub meta: Vec<KramaMeta>,
+    /// the texts, and 8 units after the last one (they are read 8 units at a time)
+    pub blob: Vec<u16>,
+    /// `ScriptData::joiner`: the 4 units of the text
+    pub joiner: ShortText,
+}
+
+impl Utf16Kramas {
+    pub(super) fn of<'a>(
+        krama_meta: &[KramaMeta],
+        text_of: impl Fn(KramaMeta) -> &'a str,
+        joiner: ShortText,
+    ) -> Utf16Kramas {
+        let mut blob = Vec::with_capacity(krama_meta.len() * 4);
+        let meta = krama_meta
+            .iter()
+            .map(|&km| {
+                let start = blob.len();
+                push_utf16(&mut blob, text_of(km));
+                km.with_text(start, blob.len() - start)
+            })
+            .collect();
+        // the joiner (the longest is a halant outside the BMP, 2 units), read there and replaced
+        // by the 8 units after the last text
+        let end = blob.len();
+        let joiner_bytes = joiner.word.to_le_bytes();
+        let joiner_text = core::str::from_utf8(&joiner_bytes[..joiner.len as usize]);
+        push_utf16(&mut blob, joiner_text.unwrap_or_default());
+        let (mut word, mut len) = (0, 0);
+        for &unit in &blob[end..] {
+            word |= u64::from(unit) << (16 * len);
+            len += 1;
+        }
+        blob.truncate(end);
+        blob.resize(end + 8, 0);
+        Utf16Kramas {
+            meta,
+            blob,
+            joiner: ShortText { word, len },
+        }
     }
 }
 
