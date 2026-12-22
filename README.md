@@ -61,33 +61,33 @@ Benchmarks on the shared [`test_data`](./test_data) corpus. **Speed** is how man
 
 | Implementation          | Time (ms) |      Speed |
 | ----------------------- | --------: | ---------: |
-| **Rust**, multi-thread  |       1.5 | **12.24×** |
-| Go, multi-thread        |       2.5 |      7.11× |
-| **Rust**                |       5.4 |  **3.35×** |
-| N-API ¹², Node.js       |       7.3 |      2.47× |
-| Kotlin ¹, JVM/JNI       |       7.9 |      2.28× |
-| Go                      |       8.6 |      2.11× |
-| Python ¹²               |       9.4 |      1.92× |
-| Dart ¹, FFI             |       9.8 |      1.84× |
-| WebAssembly ¹, Node.js  |      10.1 |      1.78× |
-| N-API ¹², Bun           |      10.1 |      1.78× |
-| WebAssembly ¹, Bun      |      12.0 |      1.50× |
-| JavaScript, Bun         |      13.7 |      1.31× |
-| **JavaScript**, Node.js |      18.0 |      1.00× |
+| **Rust**, multi-thread  |       1.4 | **11.47×** |
+| Go, multi-thread        |       2.6 |      6.18× |
+| **Rust**                |       5.2 |  **3.04×** |
+| N-API ¹², Node.js       |       7.2 |      2.20× |
+| Kotlin ¹, JVM/JNI       |       7.6 |      2.08× |
+| Go                      |       8.8 |      1.80× |
+| Python ¹²               |       9.0 |      1.77× |
+| Dart ¹, FFI             |       9.8 |      1.63× |
+| WebAssembly ¹, Node.js  |      10.1 |      1.57× |
+| N-API ¹², Bun           |      10.2 |      1.56× |
+| WebAssembly ¹, Bun      |      11.5 |      1.38× |
+| JavaScript, Bun         |      13.9 |      1.14× |
+| **JavaScript**, Node.js |      15.9 |      1.00× |
 
 **Typing** (the 4,010 `Normal` cases, typed key by key)
 
 | Implementation          | Time (ms) |     Speed |
 | ----------------------- | --------: | --------: |
-| **Rust**                |      20.9 | **6.90×** |
-| Go                      |      52.7 |     2.74× |
-| N-API ¹², Node.js       |      84.0 |     1.72× |
-| Kotlin ¹, JVM/JNI       |      85.8 |     1.68× |
-| Dart ¹, FFI             |      90.0 |     1.60× |
-| Python ¹²               |     123.4 |     1.17× |
-| **JavaScript**, Node.js |     144.3 |     1.00× |
-| N-API ¹², Bun           |     156.7 |     0.92× |
-| JavaScript, Bun         |     158.3 |     0.91× |
+| **Rust**                |      21.6 | **5.74×** |
+| Go                      |      51.3 |     2.41× |
+| Kotlin ¹, JVM/JNI       |      81.8 |     1.51× |
+| N-API ¹², Node.js       |      86.9 |     1.42× |
+| Dart ¹, FFI             |      90.0 |     1.38× |
+| Python ¹²               |     117.3 |     1.06× |
+| **JavaScript**, Node.js |     123.8 |     1.00× |
+| N-API ¹², Bun           |     156.2 |     0.79× |
+| JavaScript, Bun         |     157.1 |     0.79× |
 
 ¹ via the Rust core. ² the released binaries are built with LLVM PGO, which makes them another 4–9% faster than the standard release builds measured here (see [docs/PERFORMANCE.md](./docs/PERFORMANCE.md#6-llvm-pgo--what-we-tested-and-skipped)).
 

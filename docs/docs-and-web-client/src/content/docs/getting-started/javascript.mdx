@@ -164,7 +164,7 @@ For an environment-agnostic guide to implementing real-time typing in any enviro
  
 ## Node.js Native Module
 
-The package also ships a native Rust-based N-API binding accessible via `lipilekhika/node`. It is the fastest way to transliterate on Node.js (about 2.5× faster than `transliterate`), without the overhead of WASM instantiation.
+The package also ships a native Rust-based N-API binding accessible via `lipilekhika/node`. It is the fastest way to transliterate on Node.js (about 2.2× faster than `transliterate`), without the overhead of WASM instantiation.
 
 ```ts
 import { transliterate_node, preloadNode } from 'lipilekhika/node';

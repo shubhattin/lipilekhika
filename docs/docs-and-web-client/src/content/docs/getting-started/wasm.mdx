@@ -80,7 +80,7 @@ This means a full-stack app (e.g., Astro on Cloudflare) can use the same import 
 
 ### In the Browser
 
-`lipilekhika/wasm` fetches the `.wasm` file via `new URL('../lipilekhika.wasm', import.meta.url)`—33 KB gzipped instead of 44 KB of base64, independently cacheable, and streaming-compiled as it downloads. If the file cannot be loaded, it falls back to the embedded module and logs a warning.
+`lipilekhika/wasm` fetches the `.wasm` file via `new URL('../lipilekhika.wasm', import.meta.url)`—31 KB gzipped instead of 42 KB of base64, independently cacheable, and streaming-compiled as it downloads. If the file cannot be loaded, it falls back to the embedded module and logs a warning.
 
 | Setup | Extra config |
 | --- | --- |
@@ -206,7 +206,7 @@ Loads the module from `wasm`: a `WebAssembly.Module`, bytes (`BufferSource`), a 
 
 ## WASM or JavaScript?
 
-In benchmarks, WASM transliterates the test corpus (2.4 MB) in 10 ms on Node.js and 12 ms on Bun, compared to 18 ms and 14 ms for `transliterate`. In browsers, where strings are copied to the module in a slower way, the difference is about 1.2×. Both are fast enough for most apps, so choose WASM for bulk transliteration, and `transliterate` when you want a synchronous API with nothing to load.
+In benchmarks, WASM transliterates the test corpus (2.4 MB) in 10 ms on Node.js and 11.5 ms on Bun, compared to 16 ms and 14 ms for `transliterate`. In browsers, where strings are copied to the module in a slower way, the difference is about 1.2×. Both are fast enough for most apps, so choose WASM for bulk transliteration, and `transliterate` when you want a synchronous API with nothing to load.
 
 <Aside type="tip" title="One load, every script ready">
   The WASM module bundles all script data, so it loads once (a single asynchronous cold start),
