@@ -14,6 +14,8 @@ Lipi Lekhika offers a high-performance, type-safe transliteration library for Ru
 
 The crate is **`no_std` compatible** by default: it uses `alloc` and does not require the Rust standard library, which suits WASM, embedded, and other constrained targets.
 
+The script data is embedded in the binary (84 KB, read in place). If the size of the binary matters more than the first call of a script, the **`compact-data`** feature embeds it as compact text (15 KB) that is decoded on first use. The API and the output are the same.
+
 ## Installation
 
 The recommended way to install is using `cargo add`:

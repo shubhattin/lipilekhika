@@ -4,6 +4,7 @@
 
 - New `get_script_input_texts(script)`: returns every input token a script recognizes, including alternate spellings (e.g., ITRANS `R^i` for `RRi`)
 - Faster transliteration (~1.8×, 37.4 → 20.9 ms) and typing (~1.3×, 250 → 188 ms) via the optimized Rust core ([#247](https://github.com/shubhattin/lipilekhika/pull/247))
+- Faster transliteration again (~1.8×, 19.3 → 10.9 ms) and typing (~1.2×, 150 → 126 ms) from the Rust core (without PGO)
 - Lower PyO3 FFI overhead (fast `None`/empty options path, 2 KB GIL-detach threshold, single-char typing fast path, interned empty `TypingDiff` text) plus LLVM PGO release wheels: transliteration `20.7 → 19.1 ms`, typing `187 → 168 ms` ([#249](https://github.com/shubhattin/lipilekhika/pull/249))
 - Python 3.15 support and single stable-ABI wheels: wheels now target `cp310-abi3` (PyO3 0.30), so one wheel per OS/arch covers every CPython from 3.10 onward (including 3.15+ without a new release). Android remains a Python 3.14 wheel since Android extensions link against a specific `libpython` version
 - Free-threaded Python (no-GIL) support: ships a `cp314t` wheel for CPython 3.14t and an `abi3t` wheel (PEP 803) for 3.15t+; importing `lipilekhika` keeps the GIL disabled so threads transliterate in parallel

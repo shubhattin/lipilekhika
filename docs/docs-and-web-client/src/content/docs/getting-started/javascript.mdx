@@ -41,7 +41,7 @@ const result = transliterate('na jAyatE mriyatE vA', 'Normal', 'Devanagari');
 console.log(result); // न जायते म्रियते वा
 ```
 
-All script data is bundled directly into the package (across ESM, CommonJS, and UMD). Nothing is fetched or loaded asynchronously—each script's data is initialized on first use. Even with all scripts included, the full UMD build is ~23 KB gzipped (~20 KB brotli); see the [bundle sizes](https://github.com/shubhattin/lipilekhika/tree/main/packages/js#-bundle-size) for each entry point.
+All script data is bundled directly into the package (across ESM, CommonJS, and UMD). Nothing is fetched or loaded asynchronously—each script's data is initialized on first use. Even with all scripts included, the full UMD build is ~19 KB gzipped (~17 KB brotli); see the [bundle sizes](https://github.com/shubhattin/lipilekhika/tree/main/packages/js#-bundle-size) for each entry point.
 
 <Aside type="note" title="Upgrading from 1.x">
   Starting in **2.0**, `transliterate`, `getAllOptions`, `getSchwaStatusForScript`, and the typing
@@ -70,7 +70,7 @@ All script data is bundled directly into the package (across ESM, CommonJS, and 
 
 ### Web Assembly
 
-The package includes a blazing-fast 🦀 Rust-based WASM implementation that works across JavaScript environments with no setup (Node.js, browsers, Deno, Bun). Use `transliterate_wasm()` for improved performance and `preloadWasm()` to avoid initial loading delays. On Cloudflare Workers and Vercel Edge, import it from [`lipilekhika/wasm`](/getting-started/wasm/#cloudflare-workers-and-vercel-edge).
+The package includes the 🦀 Rust engine compiled to WASM, which works across JavaScript environments with no setup (Node.js, browsers, Deno, Bun): `transliterate_wasm()`, and `preloadWasm()` to avoid initial loading delays. It is about as fast as `transliterate`. On Cloudflare Workers and Vercel Edge, import it from [`lipilekhika/wasm`](/getting-started/wasm/#cloudflare-workers-and-vercel-edge).
 
 <LinkCard
   title="Web Assembly Guide"
@@ -164,7 +164,7 @@ For an environment-agnostic guide to implementing real-time typing in any enviro
  
 ## Node.js Native Module
 
-The package also ships a native Rust-based N-API binding accessible via `lipilekhika/node`. This gives you near-native performance without the overhead of WASM instantiation.
+The package also ships a native Rust-based N-API binding accessible via `lipilekhika/node`. It is the fastest way to transliterate on Node.js (about 1.5× faster than `transliterate`), without the overhead of WASM instantiation.
 
 ```ts
 import { transliterate_node, preloadNode } from 'lipilekhika/node';

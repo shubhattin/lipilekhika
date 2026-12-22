@@ -51,7 +51,7 @@ The script data that every package uses is defined in [`lipi_script_data`](lipi_
 | Package | Gets | Committed |
 | --- | --- | --- |
 | JS | `packages/js/src/script_data/index.ts` (the compact encoded data of all scripts and delta-encoded shared typing maps, embedded in every build and decoded per script on first use), `src/custom_options.json` | no |
-| Rust | `src/generated/lipi_data.bin` (written by `make-script-data` itself), and the JSON in `packages/rust/data/`, from which `lipilekhika-datagen` writes `src/scripts.rs`, `src/custom_options.rs` | the generated files |
+| Rust | `src/generated/lipi_data.bin` and `src/generated/script_data.txt` (written by `make-script-data` itself), and the JSON in `packages/rust/data/`, from which `lipilekhika-datagen` writes `src/scripts.rs`, `src/custom_options.rs` | the generated files |
 | Go | `packages/go/lipilekhika/data/lipi_data.bin` and `internal/scriptdata/script_list_gen.go` (written by `make-script-data` itself) | yes |
 | Python | `packages/python/lipilekhika/types.py` | yes |
 
@@ -104,7 +104,7 @@ The workspace uses TypeScript 7 (the native `tsc`; the docs & web client, outsid
 
 `get_bindings.sh` builds both:
 
-- **WASM** — `wasm/gen_wasm.sh` → `wasm/pkg/`
+- **WASM** — `wasm/gen_wasm.sh` → `wasm/pkg/`. The crate is made to be small: `no_std` with its own allocator, the `compact-data` feature of the Rust crate, and one entry point that takes numbers (`wasm/core.ts` reads and writes the texts in the linear memory)
 - **N-API** — `binding/gen_node_bind.sh` → `binding/pkg/`
 
 ## Rust package (`packages/rust`)
@@ -116,6 +116,7 @@ From `packages/rust`:
 ```sh
 cargo check
 cargo test              # or cargo test --release
+cargo test --features compact-data   # the other source of the script data (the WASM build)
 cargo bench             # statistical benchmark suite (criterion), see Benchmarks below
 ```
 
@@ -124,6 +125,7 @@ cargo bench             # statistical benchmark suite (criterion), see Benchmark
 The crate embeds generated files that are **committed to git**:
 
 - `src/generated/lipi_data.bin` — the data of all scripts and the custom option rules, with their lookup tables, in the layout the crate reads in place (no decoding, no heap: see [`lipi_data_bin.ts`](lipi_script_data/src/lipi_data_bin.ts) for the format)
+- `src/generated/script_data.txt` — the same data as compact text (the encoding of the JS package, described at `write_js_script_data` of [`make_output_script_data.ts`](lipi_script_data/src/make_output_script_data.ts)), embedded instead of `lipi_data.bin` with the `compact-data` feature and decoded per script on first use (`src/script_data/compact.rs`)
 - `src/scripts.rs` — the `Script` / `ScriptListEnum` enums and the script/language/alias lists
 - `src/custom_options.rs` — the `CustomOptions` struct and its builder
 
