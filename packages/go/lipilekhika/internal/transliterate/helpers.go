@@ -53,12 +53,8 @@ type resultStringBuilder struct {
 	trackPieces bool
 }
 
-// newResultStringBuilder reuses `buf`'s allocation (its contents are discarded).
-func newResultStringBuilder(buf []byte, capacity int, trackPieces bool) resultStringBuilder {
-	if cap(buf) < capacity {
-		buf = make([]byte, 0, capacity)
-	}
-	r := resultStringBuilder{buf: buf[:0], trackPieces: trackPieces}
+func newResultStringBuilder(capacity int, trackPieces bool) resultStringBuilder {
+	r := resultStringBuilder{buf: make([]byte, 0, capacity), trackPieces: trackPieces}
 	if trackPieces {
 		// mostly we will be dealing with 3 bytes per character
 		r.offsets = make([]int, 0, capacity/3+1)
@@ -278,6 +274,18 @@ func (p *prevContextBuilder) push(text string, kind scriptdata.ListKind, isNuqta
 	}
 }
 
+// pushKind is push for an item which has a text
+func (p *prevContextBuilder) pushKind(kind scriptdata.ListKind, isNuqta bool) {
+	tag := uint32(kind)
+	if isNuqta {
+		tag |= prevNuqtaBit
+	}
+	p.state = p.state<<8&0x00FFFFFF | tag
+	if p.len < prevContextMaxLen {
+		p.len++
+	}
+}
+
 type cursorChar struct {
 	r   rune
 	off int // byte offset in the text
@@ -292,13 +300,9 @@ type inputCursor struct {
 	pos   int
 }
 
-// newInputCursor reuses `buf`'s allocation for the char table (its contents are discarded).
-func newInputCursor(text string, buf []cursorChar) inputCursor {
+func newInputCursor(text string) inputCursor {
 	// len(text) is an upper bound for the rune count
-	if cap(buf) < len(text)+1 {
-		buf = make([]cursorChar, 0, len(text)+1)
-	}
-	chars := buf[:0]
+	chars := make([]cursorChar, 0, len(text)+1)
 	for off, r := range text {
 		chars = append(chars, cursorChar{r: r, off: off})
 	}

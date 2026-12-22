@@ -79,7 +79,7 @@ func resolveTransliterationRules(
 	// The overwhelmingly common API call has no custom options. Avoid scanning
 	// custom-option data when every option is necessarily disabled.
 	if inputOptions == nil {
-		return ResolvedRules{TransOptions: map[string]bool{}}
+		return ResolvedRules{}
 	}
 	tOpts := getActiveCustomOptions(fromData, toData, customOptionsMap, inputOptions)
 	// Rules are applied in the canonical option order (rule order can change the output
@@ -124,16 +124,6 @@ func orderedCustomOptionKeys(opts map[string]bool) []string {
 	}
 	sort.Strings(unknown)
 	return append(keys, unknown...)
-}
-
-// ResolveTransliterationRules is an exported wrapper around resolveTransliterationRules.
-// It enables other packages (like typing) to reuse the same rule resolution logic.
-func ResolveTransliterationRules(
-	fromData, toData *scriptdata.ScriptData,
-	customOptionsMap map[string]scriptdata.CustomOption,
-	inputOptions map[string]bool,
-) ResolvedRules {
-	return resolveTransliterationRules(fromData, toData, customOptionsMap, inputOptions)
 }
 
 func transOpt(m map[string]bool, key string) bool {
