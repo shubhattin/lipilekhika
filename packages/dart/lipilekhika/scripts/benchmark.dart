@@ -84,7 +84,8 @@ List<Map<dynamic, dynamic>> getTestData() {
     if (rawData is YamlList) {
       for (final item in rawData) {
         if (item is Map) {
-          data.add(item);
+          // (a plain map: the lookups in a `YamlMap` are slow)
+          data.add({...item});
         }
       }
     }
@@ -106,7 +107,8 @@ List<Map<dynamic, dynamic>> getTypingTestData() {
     if (rawData is YamlList) {
       for (final item in rawData) {
         if (item is Map) {
-          data.add(item);
+          // (a plain map: the lookups in a `YamlMap` are slow)
+          data.add({...item});
         }
       }
     }
@@ -136,7 +138,7 @@ String emulateTyping(
   }
 
   final ctx = createTypingContext(typingLang: script, options: typingOptions);
-  var resultRunes = <int>[];
+  final resultRunes = <int>[];
 
   // Iterate over Unicode code points
   for (final rune in text.runes) {
@@ -147,7 +149,7 @@ String emulateTyping(
     if (diff.toDeleteCharsCount.toInt() > 0) {
       final deleteCount = diff.toDeleteCharsCount.toInt();
       if (deleteCount <= resultRunes.length) {
-        resultRunes = resultRunes.sublist(0, resultRunes.length - deleteCount);
+        resultRunes.length -= deleteCount;
       }
     }
 
@@ -178,7 +180,34 @@ Future<void> benchmark() async {
   print('$_bold${_cyan}Transliteration Cases:$_reset');
   preloadData();
 
-  final translitStart = DateTime.now();
+  _timePasses(() => _transliterateAll(testData));
+
+  // Typing Emulation
+  print('$_bold${_cyan}Typing Emulation:$_reset');
+  final normalToOthers =
+      testData.where((td) => td['from'] == 'Normal').toList();
+  _timePasses(() => _typeAll(normalToOthers, typingTestData));
+}
+
+/// Runs [pass] a few times and prints the time of the first one (with the compilation of the Dart
+/// code), the average of the others and the fastest one.
+void _timePasses(void Function() pass) {
+  const passes = 20;
+  final times = <double>[];
+  for (var i = 0; i <= passes; i++) {
+    final watch = Stopwatch()..start();
+    pass();
+    times.add(watch.elapsedMicroseconds / 1000);
+  }
+  String ms(double time) => '$_yellow${time.toStringAsFixed(2)} ms$_reset';
+  final warm = times.sublist(1);
+  final average = warm.reduce((a, b) => a + b) / passes;
+  final fastest = warm.reduce((a, b) => a < b ? a : b);
+  print('first pass ${ms(times.first)}, '
+      'then ($passes passes) average ${ms(average)}, min ${ms(fastest)}\n');
+}
+
+void _transliterateAll(List<Map<dynamic, dynamic>> testData) {
   for (final test in testData) {
     // Convert options from YamlMap to Map<String, bool> if present
     Map<String, bool>? options;
@@ -199,20 +228,11 @@ Future<void> benchmark() async {
       options: options,
     );
   }
-  final translitEnd = DateTime.now();
-  final translitElapsed =
-      translitEnd.difference(translitStart).inMicroseconds / 1000;
-  print(
-      'Time taken: $_yellow${translitElapsed.toStringAsFixed(2)} ms$_reset\n');
+}
 
-  // Typing Emulation
-  print('$_bold${_cyan}Typing Emulation:$_reset');
-
+void _typeAll(List<Map<dynamic, dynamic>> normalToOthers,
+    List<Map<dynamic, dynamic>> typingTestData) {
   // 1. Emulate on Normal to others
-  final normalToOthers =
-      testData.where((td) => td['from'] == 'Normal').toList();
-
-  final typingStart = DateTime.now();
   for (final test in normalToOthers) {
     emulateTyping(
       test['input'] as String,
@@ -240,9 +260,6 @@ Future<void> benchmark() async {
       options: options,
     );
   }
-  final typingEnd = DateTime.now();
-  final typingElapsed = typingEnd.difference(typingStart).inMicroseconds / 1000;
-  print('Time taken: $_yellow${typingElapsed.toStringAsFixed(2)} ms$_reset\n');
 }
 
 Future<void> main() async {
