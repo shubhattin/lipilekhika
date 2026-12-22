@@ -1192,7 +1192,8 @@ const JS_BRAHMIC_ALPHABET_SET = new Set(JS_BRAHMIC_ALPHABET);
  *   (top 86 offsets) or 2-byte `~X` (remaining offsets) ASCII, turning 3/4-byte UTF-8 into 1 byte
  *   and aligning ISCII scripts so gzip/brotli deduplicate them across scripts
  * - `next` continuation strings are omitted (derived in O(n) from keys) and losslessly
- *   reconstructable ancestor prefixes in `text_to_krama_map` are omitted (rebuilt & re-sorted)
+ *   reconstructable ancestor prefixes in `text_to_krama_map` are omitted (rebuilt & re-sorted), as
+ *   are the krama texts of more than one character (read as that krama, unless they are listed)
  * - `custom_script_chars_arr` is deduplicated onto its shared `typing_map_ref`, and the 7 shared
  *   typing maps are delta-encoded against their best subset parent
  */
@@ -1393,7 +1394,8 @@ function write_js_script_data() {
       })
       .join(',');
 
-  // 3. Encode each script as "flags baseHex tmRef kramaStr mapStr"
+  // 3. Encode each script as "flags baseHex tmRef kramaStr mapStr" (flags: `0` not a brahmic
+  // script, `1`, `2` with the schwa property, `3` and `4` the same without `VOCALIC_KRAMAS`)
   const scriptLines: string[] = [];
   const typingMapNames = Object.keys(typingMaps).sort();
   /** a typing map in `script_data.txt`: its index in `typingMapNames`, not its name */
@@ -1401,7 +1403,6 @@ function write_js_script_data() {
   const rustScriptLines = new Map<string, string>();
   const rustTypingMapLines: string[] = [];
   for (const s of scripts) {
-    const flags = s.script_type === 'other' ? 0 : s.schwa_property ? 2 : 1;
     const base = scriptBase[s.script_name] ?? 0;
     const kramaTexts = s.krama_text_arr.map((e) => (typeof e === 'string' ? e : e[0]));
     const kramaLookup = new Map<string, number>();
@@ -1409,7 +1410,22 @@ function write_js_script_data() {
       if (!kramaLookup.has(t)) kramaLookup.set(t, i);
     });
 
-    // Losslessly omit ancestor prefix entries in text_to_krama_map:
+    // The krama texts of more than one character are in the map, but for the vocalic r and l of the
+    // scripts without letters for them (Tamil ரு is read as ர + ு)
+    const mapTexts = new Set(s.text_to_krama_map.map((e) => e[0]));
+    const isMultiChar = (text: string) => [...text].length > 1;
+    const notInMap = kramaTexts.flatMap((text, i) =>
+      isMultiChar(text) && !mapTexts.has(text) ? [i] : []
+    );
+    const withoutVocalic = notInMap.length > 0;
+    if (withoutVocalic && JSON.stringify(notInMap) !== JSON.stringify(VOCALIC_KRAMAS)) {
+      throw new Error(`Krama texts of ${s.script_name} missing in its map: ${notInMap.join()}`);
+    }
+    const flags =
+      s.script_type === 'other' ? 0 : (s.schwa_property ? 2 : 1) + (withoutVocalic ? 2 : 0);
+
+    // Losslessly omit the krama texts of more than one character and ancestor prefix entries in
+    // text_to_krama_map:
     // - krama == null is omitted only when `text` is NOT in kramaLookup (so decode rebuilds [text])
     // - single krama matching kramaLookup.get(text) is omitted (so decode rebuilds [text, krama])
     // Prefix entries with krama == null whose text IS in kramaLookup are kept explicitly so they
@@ -1417,6 +1433,9 @@ function write_js_script_data() {
     const compactMap = s.text_to_krama_map.filter((e) => {
       const [text, krama, next, fb] = e;
       const hasChild = next != null && next.length > 0;
+      if (fb == null && typeof krama === 'number' && isMultiChar(text)) {
+        if (kramaLookup.get(text) === krama) return false;
+      }
       if (hasChild && fb == null) {
         if (
           krama == null
@@ -1532,6 +1551,9 @@ function write_js_script_data() {
     ].join('\n')
   );
 }
+
+/** The kramas of the vocalic r and l (`R` to the mAtrA of `lRR`) */
+const VOCALIC_KRAMAS = [37, 38, 39, 40, 41, 42, 43, 44];
 
 /**
  * A custom option as `from to rules`:

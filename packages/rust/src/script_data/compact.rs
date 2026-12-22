@@ -37,6 +37,8 @@ const KRAMA_VOWELS: core::ops::RangeInclusive<usize> = 1..=44;
 const KRAMA_HALANT: usize = 49;
 const KRAMA_NUQTA: usize = 50;
 const KRAMA_VYANJANAS: core::ops::RangeInclusive<usize> = 52..=100;
+/// The vocalic r and l
+const KRAMA_VOCALIC: core::ops::RangeInclusive<usize> = 37..=44;
 
 /// The items of a list, separated by one ASCII character. It is an iterator, of its own type and
 /// not generic so that there is one copy of its code: no item for an empty text, and `field` (an
@@ -467,7 +469,8 @@ fn read_customs(index: usize) -> CustomChars {
 /// Additional, of the romanizations (ṛ ṭ ḍ ṇ ṣ ...)
 const DEFAULT_BLOCK: u32 = 0x1e00;
 
-/// `flags block typing_map kramas entries`
+/// `flags block typing_map kramas entries` (flags: `0` not a brahmic script, `1`, `2` with the schwa
+/// property, `3` and `4` the same without letters for the vocalic r and l)
 fn read_script(index: usize) -> ScriptData {
     let mut parts = items(line(FIRST_SCRIPT_LINE + index), b' ');
     let (flags, block, typing) = (digit(parts.field()), parts.field(), parts.field());
@@ -531,24 +534,38 @@ fn read_script(index: usize) -> ScriptData {
 
     let mut entries = Vec::new();
     read_entries(&mut entries, parts.remaining(), block);
-    // The entries on the way to a longer text which are what their text is in the krama texts are
-    // left out: here they are added again.
-    let mut i = 0;
-    while i < entries.len() {
-        let (head, _) = split_last_char(entries[i].text);
-        if !head.is_empty() && entries.binary_search_by_key(&head, |e| e.text).is_err() {
+    // The entries which are what their text is in the krama texts are left out: here they are added
+    // again. These are the kramas of more than one character...
+    let add = |entries: &mut Vec<Entry>, text: &'static str| {
+        let is_new = entries.binary_search_by_key(&text, |e| e.text).is_err();
+        if is_new {
             let entry = Entry {
-                text: head,
-                krama: krama_index(head).map(|k| &*Vec::leak(Vec::from([k as i16]))),
+                text,
+                krama: krama_index(text).map(|k| &*Vec::leak(Vec::from([k as i16]))),
                 kind: None,
                 custom_back_ref: -1,
             };
-            // (it goes before this one, which is read again for the ones on the way to it)
-            insert(&mut entries, entry);
-            i = 0;
-            continue;
+            insert(entries, entry);
         }
-        i += 1;
+        is_new
+    };
+    for (i, text) in kramas().enumerate() {
+        // (Tamil ரு is ர + ு, not the vocalic r)
+        let is_read = flags <= 2 || !KRAMA_VOCALIC.contains(&i);
+        if is_read && !split_last_char(text).0.is_empty() {
+            add(&mut entries, text);
+        }
+    }
+    // ...and the starts of longer texts
+    let mut i = 0;
+    while i < entries.len() {
+        let (head, _) = split_last_char(entries[i].text);
+        // (a new one goes before this one, which is read again for the ones on the way to it)
+        i = if !head.is_empty() && add(&mut entries, head) {
+            0
+        } else {
+            i + 1
+        };
     }
 
     let table_block = if block == 0 { DEFAULT_BLOCK } else { block };
@@ -597,7 +614,7 @@ fn read_script(index: usize) -> ScriptData {
     if is_brahmic {
         ScriptData::Brahmic {
             common_script_attr,
-            schwa_property: flags == 2,
+            schwa_property: flags % 2 == 0,
             halant,
             nuqta,
         }

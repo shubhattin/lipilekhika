@@ -30,6 +30,8 @@ const KRAMA_HALANT_IDX = 49;
 const KRAMA_NUQTA_IDX = 50;
 const KRAMA_VYANJANA_START = 52;
 const KRAMA_VYANJANA_END = 100;
+/** The vocalic r and l, up to `KRAMA_SVARA_MATRA_END` */
+const KRAMA_VOCALIC_START = 37;
 
 export const KRAMA_FLAG_HALANT = 1;
 export const KRAMA_FLAG_NUQTA = 2;
@@ -201,7 +203,8 @@ const build_text_map = (
 };
 
 /** Format: `flags base typing_map_ref krama_texts map` (`base` in hex, flags: `0` not a brahmic
- * script, `2` with the schwa property) */
+ * script, `1`, `2` with the schwa property, `3` and `4` the same without letters for the vocalic r
+ * and l) */
 const decode_script_data = (script_name: script_list_type): ScriptData => {
   const [flags, base_hex, typing_map_ref, krama_data, map_data] =
     SCRIPT_DATA[script_name].split(' ');
@@ -235,9 +238,16 @@ const decode_script_data = (script_name: script_list_type): ScriptData => {
   });
 
   const entries = decode_entries(map_data, base);
-  // The starts of longer texts are only in the data if they are read as something else than the
-  // krama with the same text. (The loop goes on to the ones it adds.)
   const texts = new Set(entries.map(([text]) => text));
+  // The krama texts of more than one character are only in the data if they are read as something
+  // else. (Tamil ரு is ர + ு, not the vocalic r.)
+  krama_texts.forEach((text, i) => {
+    if (prefix_of(text) === '' || texts.has(text)) return;
+    if (Number(flags) > 2 && i >= KRAMA_VOCALIC_START && i <= KRAMA_SVARA_MATRA_END) return;
+    texts.add(text);
+    entries.push([text, [i], LIST_KIND_NONE, -1]);
+  });
+  // The same for the starts of longer texts. (The loop goes on to the ones it adds.)
   for (const [text] of entries) {
     const prefix = prefix_of(text);
     if (prefix === '' || texts.has(prefix)) continue;
@@ -254,7 +264,7 @@ const decode_script_data = (script_name: script_list_type): ScriptData => {
     script_type: is_brahmic ? 'brahmic' : 'other',
     halant,
     nuqta,
-    schwa_property: flags === '2',
+    schwa_property: is_brahmic && Number(flags) % 2 === 0,
     schwa_character: is_brahmic ? '' : krama_texts[KRAMA_SCHWA_IDX],
     typing_map_ref,
     typing_map: null,
