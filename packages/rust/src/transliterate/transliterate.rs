@@ -1,54 +1,45 @@
 //! The transliteration core.
 //!
-//! [`transliterate_text_core_with`] reads the input once, character by character:
+//! Plain transliterations take the streaming loops of `fast_paths.rs`. Everything else (custom
+//! rules, from Tamil-Extended, the options that read or write the typing characters) is
+//! [`transliterate_generic`], which reads the input once, character by character:
 //!
-//! 1. The input is prepared: the typing aliases, then the custom rules that are a plain replace
-//!    on the input (`apply_custom_replace_rules`).
-//! 2. A character that is copied as it is (space, punctuation, an ASCII digit when native
+//! 1. A character that is copied as it is (space, punctuation, an ASCII digit when native
 //!    numerals are off, a preserved custom character) is emitted and the loop goes on.
-//! 3. Step 1 (`matcher.rs`): the longest text of the text to krama map at this position.
+//! 2. Step 1 (`matcher.rs`): the longest text of the text to krama map at this position.
 //!    `emit_match` writes its krama in the target script.
-//! 4. Step 2 (`emit_krama_char`): a character without a match (or a match without a krama of its
-//!    own) is looked up in the krama array directly. An unknown character is copied.
-//! 5. Before every item is written `prev_context_cleanup` (`context.rs`) looks at the last items
-//!    (`prev_context`): between a brahmic and an `other` script the inherent vowel, the halant
-//!    and the mAtrA form of a vowel depend on what came before (`ContextMode`).
-//! 6. After every match the custom rules of the enabled options are applied on the end of the
-//!    result (`custom_rules.rs`), and at the end the ones that are a plain replace on the output.
+//! 3. Step 2 (`emit_krama_text`): a character without a match (or a match without a krama of its
+//!    own) is the krama with the same text. An unknown character is copied.
+//! 4. Before every item is written `prev_context_cleanup` (`context.rs`) looks at the last items:
+//!    between a brahmic and an `other` script the inherent vowel, the halant and the mAtrA form
+//!    of a vowel depend on what came before (`ContextMode`).
+//! 5. After every match the custom rules of the enabled options are applied on the end of the
+//!    result (`custom_rules.rs`). The ones that are a plain replace are applied on the input
+//!    before, and on the output at the end.
 //!
 //! Tamil-Extended has its own handling in Step 1 and when writing (`tamil_ext.rs`).
 //!
-//! ## Inlining
-//!
-//! The steps are separate functions to be read, not to be called: the ones that run for every
-//! character are `#[inline(always)]`, so the compiled loop is one function as before the split.
-//! As calls, the fields of the context have to be reloaded after each of them, and the copy of
-//! the core in the typing context is not specialised for its fixed options (measured: 6 to 13%
-//! slower). The rare cases (Tamil-Extended, NFD, ॐ inside a word, unknown characters, the
-//! in-match rules) are `#[inline(never)]`, to keep them out of that loop. Run `cargo bench`
-//! before and after changing any of these attributes.
+//! It is also the reference of the behaviour that the fast paths are tested against, so it is
+//! written to be read, not to be fast.
 
-use super::context::{ContextMode, TransliterateCtx, context_text_of_match};
+use super::context::{ContextMode, Item, TransliterateCtx};
 use super::custom_rules::apply_custom_replace_rules;
 use super::fast_paths::{
     transliterate_from_brahmic_fast, transliterate_other_to_brahmic_fast,
     transliterate_other_to_other_fast,
 };
 use super::helpers::{
-    self, InputTextCursor, PrevContextBuilder, ResultStringBuilder, ZWJ, ZWNJ, char_eq_str,
-    emit_krama_pieces, is_script_tamil_ext, is_skip_char, is_standard_scheme,
-    is_ta_ext_superscript_tail,
+    PrevContextBuilder, ZWJ, ZWNJ, apply_typing_input_aliases, char_at, is_om_only_at_word_start,
+    is_superscript,
 };
-use super::matcher::only_read_in_longer_text;
+use super::matcher::{TextMatch, only_read_in_longer_text};
 use crate::custom_options::CustomOptions;
 use crate::script_data::{
-    CheckInEnum, KramaKind, ListKind, ListMeta, Rule, ScriptData, TextToKramaMap,
+    CheckInEnum, DIRECT_KRAMA_FLAG, KramaKind, ListKind, Rule, SKIP_CHAR_TAG, ScriptData,
 };
 use crate::scripts::ScriptListEnum;
 use alloc::borrow::Cow;
 use alloc::string::String;
-use alloc::vec::Vec;
-use core::borrow::Borrow;
 
 pub use super::options::{
     ResolvedTransliterationRules, get_active_custom_options, resolve_transliteration_rules,
@@ -83,760 +74,390 @@ pub struct TransliterationOutput {
     pub context_length: usize,
 }
 
-#[inline]
-#[allow(dead_code)]
-fn is_single_ascii_digit(s: &str) -> bool {
-    s.len() == 1 && s.chars().next().is_some_and(|c| c.is_ascii_digit())
-}
-
-/// Where [`transliterate_text_core_with`] gets its working buffers from and returns them to.
-///
-/// Generic (rather than always passing a scratch struct) so that the plain one-shot path
-/// monomorphizes to exactly the allocate-fresh code, with no reuse bookkeeping.
-pub trait CoreBuffers {
-    /// Buffer for the input char table (contents are discarded).
-    fn take_chars(&mut self) -> Vec<(char, usize)>;
-    /// Buffer for the output (contents are discarded).
-    fn take_out(&mut self) -> String;
-    /// Hands the char-table buffer back after the call.
-    fn put_chars(&mut self, chars: Vec<(char, usize)>);
-}
-
-/// Allocates fresh buffers on every call (the one-shot transliteration path).
-pub struct FreshBuffers;
-
-impl CoreBuffers for FreshBuffers {
-    #[inline(always)]
-    fn take_chars(&mut self) -> Vec<(char, usize)> {
-        Vec::new()
-    }
-    #[inline(always)]
-    fn take_out(&mut self) -> String {
-        String::new()
-    }
-    #[inline(always)]
-    fn put_chars(&mut self, _chars: Vec<(char, usize)>) {}
-}
-
-/// Reusable buffers, so repeated calls (typing mode re-transliterates the context on
-/// every key) avoid per-call allocations. Give an output allocation back via `out`.
-#[derive(Debug, Default)]
-pub struct TransliterateScratch {
-    /// char table of the input (see `InputTextCursor`)
-    chars: Vec<(char, usize)>,
-    /// Spare allocation used for the next call's output.
-    pub out: String,
-}
-
-impl CoreBuffers for &mut TransliterateScratch {
-    #[inline(always)]
-    fn take_chars(&mut self) -> Vec<(char, usize)> {
-        core::mem::take(&mut self.chars)
-    }
-    #[inline(always)]
-    fn take_out(&mut self) -> String {
-        core::mem::take(&mut self.out)
-    }
-    #[inline(always)]
-    fn put_chars(&mut self, chars: Vec<(char, usize)>) {
-        self.chars = chars;
-    }
-}
-
-impl<'a, R> TransliterateCtx<'a, R>
-where
-    R: Borrow<Rule>,
-{
-    /// The superscript of a Tamil-Extended match that was read with it (see
-    /// `ta_ext_skip_index`)
-    #[cfg_attr(not(feature = "compact-data"), inline(always))]
-    fn skip_consumed_ta_ext_superscript(&mut self, text_index: usize) -> bool {
-        if self.ta_ext_skip_index == -1 || (text_index as isize) < self.ta_ext_skip_index {
-            return false;
-        }
-        self.ta_ext_skip_index = -1;
-        self.cursor.advance(1);
-        true
-    }
-
-    /// skip certain chars (preserve as-is), they also end the context
-    fn emit_skip_char(&mut self, ch: char) {
-        self.cursor.advance(1);
-        if self.mode != ContextMode::None {
-            self.prev_context_cleanup((Some(" "), ListMeta::EMPTY), false);
-            self.prev_context.clear();
-        }
-        self.result.emit_char(ch);
-    }
-
-    /// latin digits passthrough if native numerals disabled
-    #[inline(never)]
-    fn emit_ascii_digit(&mut self, ch: char) {
-        self.cursor.advance(1);
-        if self.mode != ContextMode::None {
-            const DIGIT_STRS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
-            let digit_str = DIGIT_STRS[(ch as u8 - b'0') as usize];
-            // cleanup first, so a pending halant/schwa goes before the digit (k0 -> क्0)
-            let _ = self.prev_context_cleanup((Some(digit_str), ListMeta::EMPTY), false);
-        }
-        self.result.emit_char(ch);
-    }
-
+impl<'a> TransliterateCtx<'a> {
     /// Preserve mode: custom script chars when converting to Normal
     /// (unless it starts a longer text, the Sinhala ZWJ + al-lakuna `‍්` is a halant)
     ///
-    /// Returns `true` when the character was a custom script character (written as its Normal
-    /// key)
-    #[inline(never)]
-    fn emit_preserved_custom_char(&mut self, ch: char, text_index: usize) -> bool {
-        let from_script_data = self.from_script_data;
-        let mut ch_buf = [0u8; 4];
-        let ch_str = ch.encode_utf8(&mut ch_buf);
-        let Some(custom_idx) = from_script_data.custom_script_char_index_of_text(ch_str) else {
+    /// Returns `true` when the character `text` was a custom script character (written as its
+    /// Normal key)
+    fn emit_preserved_custom_char(&mut self, text: &'a str) -> bool {
+        let from = self.from;
+        let Some(index) = from.custom_script_char_index_of_text(text) else {
             return false;
         };
-        if only_read_in_longer_text(from_script_data, self.cursor, text_index) {
+        if only_read_in_longer_text(from, self.text, self.pos) {
             return false;
         }
-        let (custom_text, kind_opt, back_ref_opt) =
-            from_script_data.custom_script_chars_arr.at(custom_idx);
-        let list_meta = kind_opt.map_or(ListMeta::EMPTY, ListMeta::of_kind);
-        self.prev_context_cleanup((Some(custom_text), list_meta), false);
-
-        let typing_map = from_script_data.typing_map();
-        let normal_text = back_ref_opt
-            .map(|i| i as usize)
-            .filter(|&i| i < typing_map.len())
-            .map(|i| typing_map.text(i))
-            .unwrap_or_default();
-        self.result.emit(normal_text);
-        self.cursor.advance(custom_text.chars().count());
+        let (_, kind, back_ref) = from.custom_script_chars_arr.at(index);
+        self.prev_context_cleanup(Item {
+            kind,
+            ..Item::of_text(text)
+        });
+        let typing_map = from.typing_map();
+        if let Some(key) = back_ref.map(|i| i as usize)
+            && key < typing_map.len()
+        {
+            self.result.emit(typing_map.text(key));
+        }
         true
     }
 
-    /// The characters that are copied as they are (not looked up in the script data).
-    ///
-    /// Returns `true` when the character was one of them (it is emitted and advanced over)
-    #[cfg_attr(not(feature = "compact-data"), inline(always))]
-    fn emit_passthrough_char(&mut self, ch: char, text_index: usize) -> bool {
-        if is_skip_char(ch) && !(ch == '~' && self.tilde_is_text) {
-            self.emit_skip_char(ch);
-            return true;
-        }
-        if ch.is_ascii_digit() && !self.use_native_numerals {
-            self.emit_ascii_digit(ch);
-            return true;
-        }
-        self.preserve_specific_chars && self.emit_preserved_custom_char(ch, text_index)
-    }
-
-    /// brahmic -> other: the list metadata (type info) that stands for a match of the brahmic text
-    #[cfg_attr(not(feature = "compact-data"), inline(always))]
-    fn source_list_meta_of_match(&self, map: &TextToKramaMap, krama: &[i16]) -> ListMeta {
-        let from_script_data = self.from_script_data;
-        // pick a brahmic list item (from-script) if available
-        if !self.use_typing_chars
-            && let Some(kind) = map.fallback_list_kind
-        {
-            return ListMeta::of_kind(kind);
-        }
-        if krama.is_empty() {
-            return ListMeta::EMPTY;
-        }
+    /// brahmic -> other: the kind that stands for a match of the brahmic text
+    fn source_kind_of_match(&self, krama: &[i16]) -> Option<ListKind> {
+        let kind_of = |k: Option<&i16>| self.from.krama_kind(*k?);
         if self.is_from_tamil_ext {
-            let any_is = |test: fn(ListKind) -> bool| {
-                krama
-                    .iter()
-                    .any(|&k| from_script_data.krama_kind(k).is_some_and(test))
-            };
+            let any_is =
+                |kind: Option<ListKind>| krama.iter().any(|&k| self.from.krama_kind(k) == kind);
             // a mixture of vyanjana and mAtrA is an anya
-            if any_is(ListKind::is_matra) && any_is(ListKind::is_vyanjana) {
-                return ListMeta::ANYA;
+            if any_is(Some(ListKind::Matra)) && any_is(Some(ListKind::Vyanjana)) {
+                return Some(ListKind::Anya);
             }
-            if krama.len() > 1
-                && krama
-                    .iter()
-                    .any(|&k| from_script_data.krama_kind(k).is_none())
-            {
-                return krama
-                    .last()
-                    .map_or(ListMeta::EMPTY, |&k| from_script_data.krama_list_meta(k));
+            if any_is(None) {
+                return kind_of(krama.last());
             }
         }
-        krama
-            .first()
-            .map_or(ListMeta::EMPTY, |&k| from_script_data.krama_list_meta(k))
+        kind_of(krama.first())
     }
 
-    /// other -> brahmic: the context update for a match, the item is of the brahmic target
-    #[cfg_attr(not(feature = "compact-data"), inline(always))]
-    fn update_context_for_brahmic_target(
-        &mut self,
-        matched_text: &'a str,
-        map: &TextToKramaMap,
+    /// The item of a match with a krama
+    fn item_of_match(
+        &self,
+        text: &'a str,
         krama: &[i16],
-    ) -> bool {
-        let to_script_data = self.to_script_data;
-        let item: ListMeta = if let Some(kind) = map.fallback_list_kind {
-            ListMeta::of_kind(kind)
-        } else {
-            krama
-                .first()
-                .map_or(ListMeta::EMPTY, |&k| to_script_data.krama_list_meta(k))
+        fallback_kind: Option<ListKind>,
+    ) -> Item<'a> {
+        let brahmic_side = match self.mode {
+            ContextMode::BrahmicToOther => self.from,
+            ContextMode::OtherToBrahmic => self.to,
+            ContextMode::TypingToOther | ContextMode::None => return Item::of_text(text),
         };
-
-        let typing_from_normal = self.typing_mode && *self.from_script == ScriptListEnum::Normal;
-        let next_list = typing_from_normal && map.has_next;
-        // The halant typed by its own key (`.h`) is passed as the halant
-        // itself, so that the cleanup does not add a second one after a
-        // vyanjana (k.h -> क्, not क््)
-        let item_text =
-            context_text_of_match(to_script_data, krama, matched_text, self.brahmic_halant);
-        let emits_ta_ext_superscript_tail = typing_from_normal
-            && self.is_to_tamil_ext
+        let first = brahmic_side.krama_meta_of(krama.first().map_or(-1, |&k| k));
+        // A match which is the halant is passed as the halant itself, so that the cleanup does not
+        // add an inherent vowel or a second halant before it: a halant variant matched as a whole
+        // (Sinhala al-lakuna + ZWJ `්‍`, ක්‍ෂ -> kSha, not kaSha), or the halant typed by its own
+        // key (`.h`, k.h -> क्, not क््)
+        let is_halant = krama.len() == 1 && first.is_halant();
+        let mut item = Item::of_krama(if is_halant { self.halant } else { text }, first);
+        if fallback_kind.is_some() {
+            item.kind = fallback_kind;
+            item.matra = -1;
+        } else if self.mode == ContextMode::BrahmicToOther {
+            item.kind = self.source_kind_of_match(krama);
+        }
+        item.ends_with_superscript = self.is_to_tamil_ext
             && krama.last().is_some_and(|&k| {
-                is_ta_ext_superscript_tail(to_script_data.krama_text_or_empty(k).chars().last())
+                is_superscript(self.to.krama_text_or_empty(k).chars().next_back())
             });
-        self.prev_context_cleanup_ext(
-            (Some(item_text), item),
-            next_list,
-            emits_ta_ext_superscript_tail,
-        )
+        item
     }
 
-    /// The context update for a match with a krama, by the mode.
-    ///
-    /// Returns `true` when the cleanup already wrote the item (as the mAtrA of the vyanjana
-    /// before)
-    #[cfg_attr(not(feature = "compact-data"), inline(always))]
-    fn update_context_for_match(
-        &mut self,
-        matched_text: &'a str,
-        map: &TextToKramaMap,
-        krama: &[i16],
-    ) -> bool {
-        match self.mode {
-            ContextMode::BrahmicToOther => {
-                let item = self.source_list_meta_of_match(map, krama);
-                // A halant variant matched as a whole (Sinhala al-lakuna + ZWJ `්‍`)
-                // is passed as the halant itself, so that the cleanup does not add an
-                // inherent vowel before it (ක්‍ෂ -> kSha, not kaSha)
-                let item_text = context_text_of_match(
-                    self.from_script_data,
-                    krama,
-                    matched_text,
-                    self.brahmic_halant,
-                );
-                self.prev_context_cleanup((Some(item_text), item), false)
-            }
-            ContextMode::OtherToBrahmic => {
-                self.update_context_for_brahmic_target(matched_text, map, krama)
-            }
-            ContextMode::TypingToOther => {
-                self.prev_context_cleanup((Some(matched_text), ListMeta::EMPTY), map.has_next)
-            }
-            ContextMode::None => false,
+    /// Writes the krama of a match (which are not in the context already). The rules that can
+    /// apply inside a match see every piece of it, not only the last: Romanized sh (स्ह) ->
+    /// ස්‍හ with the Sinhala conjunct ZWJ, Sinhala ඟ (ङ्ग) -> nga, or -> ंग with the anusvAra option
+    fn emit_krama(&mut self, krama: &[i16], match_start: usize) {
+        if self.result_ends_with_superscript() {
+            self.emit_krama_after_superscript(krama);
+            return;
         }
-    }
-
-    /// Emits the krama piece by piece, the rules that can apply inside a match see every piece
-    /// of it, not only the last: Romanized sh (स्ह) -> ස්‍හ with the Sinhala conjunct
-    /// ZWJ, Sinhala ඟ (ङ्ग) -> nga, or -> ंग with the anusvAra option
-    #[inline(never)]
-    fn emit_krama_with_in_match_rules(&mut self, krama: &[i16], match_start: usize) {
-        let to_script_data = self.to_script_data;
         for (i, &k) in krama.iter().enumerate() {
-            if k < 0 {
-                continue;
-            }
-            let piece = to_script_data.krama_text_or_empty(k);
+            let piece = self.to.krama_text_or_empty(k);
             self.result.emit(piece);
-            if !piece.is_empty() && i + 1 < krama.len() {
-                let next_index = self.cursor.pos() as isize;
-                self.apply_custom_trans_rules(
-                    match_start as isize,
-                    next_index,
-                    &krama[..=i],
-                    Some(krama[i + 1]),
-                );
+            if self.has_in_match_rules && !piece.is_empty() && i + 1 < krama.len() {
+                self.apply_custom_trans_rules(match_start, &krama[..=i], Some(krama[i + 1]));
             }
         }
     }
 
-    /// A match with a krama (at least one entry is not `-1`): emitted directly
-    #[cfg_attr(not(feature = "compact-data"), inline(always))]
-    fn emit_match_krama(
-        &mut self,
-        matched_text: &'a str,
-        map: &TextToKramaMap,
-        krama: &[i16],
-        match_start: usize,
-    ) {
-        let to_script_data = self.to_script_data;
-        // prev-context bookkeeping
-        let result_concat_status = self.update_context_for_match(matched_text, map, krama);
-        if !result_concat_status {
-            // Tamil-Extended output reorder (matra/halant after superscript)
-            if let ScriptData::Brahmic {
-                halant: to_halant, ..
-            } = to_script_data
-                && self.result_ends_with_ta_ext_superscript()
-            {
-                self.emit_krama_after_ta_ext_superscript(krama, to_halant);
-            } else if self.has_in_match_rules && krama.len() > 1 {
-                self.emit_krama_with_in_match_rules(krama, match_start);
-            } else {
-                emit_krama_pieces(self.result, to_script_data, krama);
-            }
-        }
-
-        if !self.custom_rules.is_empty() {
-            let next_index = self.cursor.pos() as isize;
-            self.apply_custom_trans_rules(match_start as isize, next_index, krama, None);
-        }
-    }
-
-    /// krama contains -1 entries: emit raw match
-    /// (prefix-only entries like `c` of `ch` or `S` of `Sh`)
-    #[inline(never)]
-    fn emit_prefix_only_match(&mut self, matched_text: &'a str, has_next: bool) {
-        // cleanup first, so a pending halant goes before the text (kc -> क्c)
-        if self.typing_mode {
-            self.prev_context_cleanup((Some(matched_text), ListMeta::EMPTY), has_next);
-        } else if self.mode != ContextMode::None {
-            // like an unknown character (see Step 2), `kca` -> क्cअ
-            self.prev_context_cleanup((Some(matched_text), ListMeta::EMPTY), false);
-            self.prev_context.clear();
-        }
-        self.result.emit(matched_text);
-    }
-
-    /// Writes the match of Step 1 and advances over it. The cursor is on the first character
-    /// of the match, `ch`.
+    /// Writes the match of Step 1 and advances over it.
     ///
     /// Returns `false` when the entry has no krama of its own: its text is read in Step 2
-    ///
-    /// - `superscript_detached`: see [`super::tamil_ext::TaExtSuperscript::detached`]
-    #[cfg_attr(not(feature = "compact-data"), inline(always))]
-    fn emit_match(&mut self, match_index: usize, superscript_detached: bool) -> bool {
-        let text_to_krama_map = self.text_to_krama_map;
-        let to_script_data = self.to_script_data;
-        let map = text_to_krama_map.get(match_index);
-        let matched_text = map.text;
-        let map = &map;
-        let match_start = self.cursor.pos();
-        let matched_char_count = map.char_len as usize;
-        let matched_len_units = matched_char_count
-            - self.ta_ext_unconsumed_superscript_units(
-                superscript_detached,
-                matched_text,
-                matched_char_count,
-                map,
-            );
-        self.cursor.advance(matched_len_units);
+    fn emit_match(&mut self, index: usize, text_match: TextMatch) -> bool {
+        let map = self.map;
+        let entry = map.entry_ref(index);
+        let matched_text = map.text(index);
+        let krama = map.krama(index);
+        let match_start = self.pos;
+        let is_superscript_later =
+            self.ta_ext_superscript_is_later(text_match.superscript, matched_text, krama);
+        // (counted in characters: with a skipped superscript inside the match, that one stands for
+        // the last one of the match, which then is the one that is skipped)
+        for _ in usize::from(is_superscript_later)..usize::from(entry.char_len()) {
+            self.pos += char_at(self.text, self.pos).map_or(0, char::len_utf8);
+        }
 
-        if self.use_typing_chars
-            && let Some(custom_back_ref) = map.custom_back_ref
-            && custom_back_ref >= 0
-            && (custom_back_ref as usize) < to_script_data.custom_script_chars_arr.len()
+        let mut item = Item::of_text(matched_text);
+        item.has_next = entry.has_next();
+        let customs = self.to.custom_script_chars_arr;
+        if self.reads_typing_map
+            && let Ok(custom) = usize::try_from(entry.custom_back_ref)
+            && custom < customs.len()
         {
-            let custom_item = to_script_data
-                .custom_script_chars_arr
-                .at(custom_back_ref as usize);
-            let list_meta = custom_item.1.map_or(ListMeta::EMPTY, ListMeta::of_kind);
+            // A key that is a custom character of the target script.
             // cleanup first, so a pending halant goes before the custom character
             // (kqq -> क्q, k.qSha -> क्‍ष)
             // custom characters are never svara/mAtrA, so cleanup never emits them itself
-            self.prev_context_cleanup((Some(matched_text), list_meta), map.has_next);
-            self.result.emit(custom_item.0);
+            let (text, kind, _) = customs.at(custom);
+            item.kind = kind;
+            self.prev_context_cleanup(item);
+            self.result.emit(text);
             return true;
         }
 
-        match map.krama_kind {
-            KramaKind::HasOutput => {
-                let krama = map.krama.unwrap_or_default();
-                self.emit_match_krama(matched_text, map, krama, match_start);
-                true
+        match (entry.krama_kind(), krama) {
+            (KramaKind::HasOutput, Some(krama)) => {
+                item = Item {
+                    has_next: item.has_next,
+                    ..self.item_of_match(matched_text, krama, entry.fallback_list_kind)
+                };
+                if !self.prev_context_cleanup(item) {
+                    self.emit_krama(krama, match_start);
+                }
+                self.apply_custom_trans_rules(match_start, krama, None);
             }
-            KramaKind::PrefixOnly => {
-                self.emit_prefix_only_match(matched_text, map.has_next);
-                true
+            (KramaKind::PrefixOnly, _) => {
+                // Only the start of longer texts (like `c` of `ch` or `S` of `Sh`), emitted as it
+                // is. Cleanup first, so a pending halant goes before the text (kc -> क्c)
+                if self.typing_mode {
+                    self.prev_context_cleanup(item);
+                } else {
+                    self.end_context(matched_text);
+                }
+                self.result.emit(matched_text);
             }
-            KramaKind::None => false,
+            _ => return false,
         }
+        true
     }
 
-    /// text not matched so ignore and return as it is
-    #[inline(never)]
-    fn emit_unknown_char(&mut self, text: &'a str) {
-        // A ZWJ / ZWNJ only changes how a Brahmic text is shown (a conjunct, half form or
-        // the eyelash ra र‍्), it is not written in Normal / Romanized and does not end the
-        // syllable: क्‍ष and क‍्ष are kSha (were k‍Sha and ka‍Sha)
-        if self.mode == ContextMode::BrahmicToOther
-            && (char_eq_str(ZWJ, text) || char_eq_str(ZWNJ, text))
-        {
-            return;
-        }
-        if self.mode != ContextMode::None {
-            self.prev_context_cleanup((Some(text), ListMeta::EMPTY), false);
-            self.prev_context.clear();
-        }
-        self.result.emit(text);
-    }
-
-    /// The context update for the krama entry `index` read in Step 2, by the mode
-    #[cfg_attr(not(feature = "compact-data"), inline(always))]
-    fn update_context_for_krama_char(
-        &mut self,
-        text: &'a str,
-        index: usize,
-        has_next: bool,
-    ) -> bool {
-        match self.mode {
-            ContextMode::BrahmicToOther => {
-                let from_script_data = self.from_script_data;
-                let item = from_script_data.krama_list_meta_of_index(index);
-                self.prev_context_cleanup((Some(text), item), false)
-            }
-            ContextMode::OtherToBrahmic => {
-                let to_script_data = self.to_script_data;
-                let item = to_script_data.krama_list_meta_of_index(index);
-                self.prev_context_cleanup((Some(text), item), false)
-            }
-            ContextMode::TypingToOther => {
-                // Typing into an `other` script: a key with no krama in the typing map (Romanized
-                // `sh` / `ch`, prefixes of `shh` / `sh^` / `chh`) is resolved here. Pass its `next`
-                // as in Step 1, so the context is kept while more keys can follow (else `shh` at
-                // the start of a word comes out as `śh`), and cleared like in Step 1 when none can.
-                self.prev_context_cleanup((Some(text), ListMeta::EMPTY), has_next);
-                false
-            }
-            ContextMode::None => false,
-        }
-    }
-
-    /// Step 2: Search in krama_text_arr
+    /// Step 2: a text without a match, or without a krama of its own, read as the krama with the
+    /// same text. It is already advanced over.
     ///
-    /// The cursor is already after the character `ch` (or after the match without krama,
-    /// `match_index`).
-    #[cfg_attr(not(feature = "compact-data"), inline(always))]
-    fn emit_krama_char(&mut self, ch: char, match_index: Option<usize>) {
-        let from_script_data = self.from_script_data;
-        let to_script_data = self.to_script_data;
-        let text_to_krama_map = self.text_to_krama_map;
-        let text_to_krama_item = match_index.map(|i| (i, text_to_krama_map.entry(i)));
-        let char_to_search: &'a str = match text_to_krama_item {
-            Some((i, _)) => text_to_krama_map.text(i),
-            None => self
-                .cursor
-                .peek_at_str(self.cursor.pos().saturating_sub(1))
-                // pos - 1 as fallback consumed(advanced 1) the previous character
-                .unwrap_or_default(),
-        };
-
-        let idx = match text_to_krama_item {
-            None => from_script_data.krama_index_of_char(ch),
-            Some((_, map)) if map.krama_kind() == KramaKind::None => {
-                (map.fallback_krama_idx >= 0).then_some(map.fallback_krama_idx as usize)
+    /// - `has_next`: longer keys start with it (typing)
+    fn emit_krama_text(&mut self, text: &'a str, krama_index: Option<usize>, has_next: bool) {
+        let Some(krama_index) = krama_index.map(|i| i as i16) else {
+            // text not matched so ignore and return as it is
+            // A ZWJ / ZWNJ only changes how a Brahmic text is shown (a conjunct, half form or
+            // the eyelash ra र‍्), it is not written in Normal / Romanized and does not end the
+            // syllable: क्‍ष and क‍्ष are kSha (were k‍Sha and ka‍Sha)
+            if self.mode == ContextMode::BrahmicToOther
+                && matches!(char_at(text, 0), Some(ZWJ | ZWNJ))
+            {
+                return;
             }
-            Some(_) => from_script_data.krama_index_of_text(char_to_search),
-        };
-        let Some(index) = idx else {
-            self.emit_unknown_char(char_to_search);
+            self.end_context(text);
+            self.result.emit(text);
             return;
         };
-
-        let result_concat_status = self.update_context_for_krama_char(
-            char_to_search,
-            index,
-            text_to_krama_item.is_some_and(|(_, m)| m.has_next()),
-        );
-        if !result_concat_status {
-            if let ScriptData::Brahmic {
-                halant: to_halant, ..
-            } = to_script_data
-                && self.result_ends_with_ta_ext_superscript()
-            {
-                self.emit_piece_after_ta_ext_superscript(index, to_halant);
-            } else {
-                self.result
-                    .emit(to_script_data.krama_text_or_empty(index as i16));
+        let item = match self.mode {
+            ContextMode::BrahmicToOther => {
+                Item::of_krama(text, self.from.krama_meta_of(krama_index))
             }
+            ContextMode::OtherToBrahmic => Item::of_krama(text, self.to.krama_meta_of(krama_index)),
+            // Typing into an `other` script: a key with no krama in the typing map (Romanized
+            // `sh` / `ch`, prefixes of `shh` / `sh^` / `chh`) is resolved here. Pass its `next`
+            // as in Step 1, so the context is kept while more keys can follow (else `shh` at
+            // the start of a word comes out as `śh`), and cleared like in Step 1 when none can.
+            ContextMode::TypingToOther | ContextMode::None => Item {
+                has_next,
+                ..Item::of_text(text)
+            },
+        };
+        if self.prev_context_cleanup(item) {
+            return;
+        }
+        if self.result_ends_with_superscript() {
+            self.emit_krama_after_superscript(&[krama_index]);
+        } else {
+            self.result.emit(self.to.krama_text_or_empty(krama_index));
+        }
+    }
+
+    /// Reads the text at `pos`: one character or one match
+    fn step(&mut self, ch: char) {
+        let input = self.text;
+        let start = self.pos;
+        let end = start + ch.len_utf8();
+        let char_text = input.get(start..end).unwrap_or_default();
+
+        // a Tamil-Extended superscript that was read with a match before it
+        if self
+            .skipped_superscript
+            .is_some_and(|skipped| start >= skipped)
+        {
+            self.skipped_superscript = None;
+            self.pos = end;
+            return;
+        }
+        let first_index = self.chars.get_raw(ch);
+        if first_index == SKIP_CHAR_TAG {
+            // blank spaces and punctuation, they also end the context
+            self.pos = end;
+            self.end_context(char_text);
+            self.result.emit(char_text);
+            return;
+        }
+        if !self.use_native_numerals && ch.is_ascii_digit() {
+            self.pos = end;
+            // cleanup first, so a pending halant/schwa goes before the digit (k0 -> क्0)
+            self.prev_context_cleanup(Item::of_text(char_text));
+            self.result.emit(char_text);
+            return;
+        }
+        if self.preserve_specific_chars && self.emit_preserved_custom_char(char_text) {
+            self.pos = end;
+            return;
         }
 
-        // (the start given to the rules is one character before the cursor, as it always was:
-        // for a match of several characters without krama that is not the start of the match)
-        if !self.custom_rules.is_empty() {
-            let next_index = self.cursor.pos() as isize;
-            self.apply_custom_trans_rules(next_index - 1, next_index, &[index as i16], None);
+        // Step 1: Search for the character in the text to krama map
+        let text_match = self.match_text_to_krama(first_index, end);
+        // a Tamil-Extended superscript read with the match is skipped when the loop gets there
+        if let Some(superscript) = text_match.superscript {
+            self.skipped_superscript = Some(superscript.pos);
         }
+        let (text, krama_index, has_next) = match text_match.index {
+            Some(index) => {
+                if self.emit_match(index, text_match) {
+                    return;
+                }
+                let entry = self.map.entry_ref(index);
+                let krama_index = usize::try_from(entry.fallback_krama_idx).ok();
+                (self.map.text(index), krama_index, entry.has_next())
+            }
+            None => {
+                self.pos = end;
+                let krama_index = if (DIRECT_KRAMA_FLAG..SKIP_CHAR_TAG).contains(&first_index) {
+                    Some(usize::from(first_index & !DIRECT_KRAMA_FLAG))
+                } else {
+                    self.from.krama_index_of_char(ch)
+                };
+                (char_text, krama_index, false)
+            }
+        };
+        // Step 2: Search for it in the krama texts
+        self.emit_krama_text(text, krama_index, has_next);
+        // (the start given to the rules is one character before the end, as it always was: for a
+        // match of several characters without krama that is not the start of the match)
+        if let Some(krama_index) = krama_index {
+            let read = input.get(..self.pos).unwrap_or_default();
+            let last_len = read.chars().next_back().map_or(0, char::len_utf8);
+            self.apply_custom_trans_rules(self.pos - last_len, &[krama_index as i16], None);
+        }
+    }
+}
+
+/// The generic path (see the module docs), on the prepared input
+fn transliterate_generic(
+    text: &str,
+    from: &ScriptData,
+    to: &ScriptData,
+    trans_options: &CustomOptions,
+    custom_rules: &[Rule],
+    opts: TransliterationFnOptions,
+) -> TransliterationOutput {
+    let mut ctx = TransliterateCtx::new(text, from, to, trans_options, custom_rules, opts);
+    while let Some(ch) = char_at(text, ctx.pos) {
+        ctx.step(ch);
+    }
+    // the inherent vowel / halant of a last vyanjana
+    ctx.flush_prev_context();
+    TransliterationOutput {
+        context_length: ctx.prev.length(),
+        output: ctx.result.into_string(),
     }
 }
 
 /// Synchronous core transliterator
-#[allow(clippy::too_many_arguments)]
 pub fn transliterate_text_core(
     text: &str,
-    from_script: &ScriptListEnum,
-    to_script: &ScriptListEnum,
-    from_script_data: &ScriptData,
-    to_script_data: &ScriptData,
-    trans_options_in: &CustomOptions,
-    custom_rules: &[impl Borrow<Rule>],
-    options: Option<TransliterationFnOptions>,
+    from: &ScriptData,
+    to: &ScriptData,
+    trans_options: &CustomOptions,
+    custom_rules: &[Rule],
+    mut opts: TransliterationFnOptions,
 ) -> TransliterationOutput {
-    transliterate_text_core_with(
-        text,
-        from_script,
-        to_script,
-        from_script_data,
-        to_script_data,
-        trans_options_in,
-        custom_rules,
-        options,
-        FreshBuffers,
-    )
-}
-
-/// [`transliterate_text_core`] taking its working buffers from `buffers`.
-///
-/// `#[inline]`: the typing context calls it with fixed options (typing mode, from `Normal`), in
-/// its own copy the compiler drops the branches that never run there (measured: about 10% of the
-/// typing time).
-#[cfg_attr(not(feature = "compact-data"), inline(always))]
-#[allow(clippy::too_many_arguments)]
-pub fn transliterate_text_core_with(
-    text: &str,
-    from_script: &ScriptListEnum,
-    to_script: &ScriptListEnum,
-    from_script_data: &ScriptData,
-    to_script_data: &ScriptData,
-    trans_options_in: &CustomOptions,
-    custom_rules: &[impl Borrow<Rule>],
-    options: Option<TransliterationFnOptions>,
-    mut buffers: impl CoreBuffers,
-) -> TransliterationOutput {
-    let mut opts = options.unwrap_or_default();
     // the custom options turn these on too (the typing context passes them as `opts`)
-    opts.use_native_numerals &= !trans_options_in.normal_to_brahmic_keep_ascii_numerals;
-    opts.include_inherent_vowel |= trans_options_in.normal_to_brahmic_include_inherent_vowel;
+    opts.use_native_numerals &= !trans_options.normal_to_brahmic_keep_ascii_numerals;
+    opts.include_inherent_vowel |= trans_options.normal_to_brahmic_include_inherent_vowel;
+    let TransliterationFnOptions {
+        typing_mode,
+        use_native_numerals,
+        include_inherent_vowel,
+    } = opts;
 
-    if opts.typing_mode && *from_script != ScriptListEnum::Normal {
-        panic!("Typing mode is only supported with Normal script as the input");
-        // ^ this is just a assertion, this will never be done in this codebase
-        // as it is only called internally in `typing.rs` with from always being "Normal"
-    }
-
-    let trans_options = trans_options_in;
-
-    let text = if opts.typing_mode && *from_script == ScriptListEnum::Normal {
-        helpers::apply_typing_input_aliases(text, to_script)
+    let text = if typing_mode {
+        // (only called with `Normal` as the input, by `typing.rs`)
+        apply_typing_input_aliases(text, to)
     } else {
         Cow::Borrowed(text)
     };
 
-    let text = apply_custom_replace_rules(
-        text.as_ref(),
-        from_script_data,
-        custom_rules,
-        CheckInEnum::Input,
-    );
-
-    let mode = ContextMode::of(
-        from_script,
-        from_script_data,
-        to_script_data,
-        opts.typing_mode,
-    );
-    let track_result_pieces = !custom_rules.is_empty()
-        || (*to_script == ScriptListEnum::Sinhala
-            && trans_options.all_to_sinhala_use_conjunct_enabling_halant);
-
-    // Fast paths for plain transliterations without custom rules, not from Tamil-Extended:
-    // zero cursor allocation, direct UTF-8 streaming, and mode-specialized inner loops.
-    if !track_result_pieces && !is_script_tamil_ext(from_script) {
-        match mode {
-            ContextMode::None
-                if matches!(from_script_data, ScriptData::Brahmic { .. })
-                    && matches!(to_script_data, ScriptData::Brahmic { .. })
-                    && !opts.typing_mode
-                    && !trans_options.normal_to_all_use_typing_chars =>
-            {
-                return TransliterationOutput {
-                    output: transliterate_from_brahmic_fast::<false>(
-                        text.as_ref(),
-                        from_script_data,
-                        to_script_data,
-                        opts.use_native_numerals,
-                        buffers.take_out(),
-                    ),
-                    context_length: 0,
-                };
-            }
-            ContextMode::None
-                if matches!(from_script_data, ScriptData::Other { .. })
-                    && matches!(to_script_data, ScriptData::Other { .. })
-                    && !opts.typing_mode
-                    && !trans_options.normal_to_all_use_typing_chars
-                    && !(trans_options.all_to_normal_preserve_specific_chars
-                        && *to_script == ScriptListEnum::Normal) =>
-            {
-                let om_only_at_word_start =
-                    is_standard_scheme(from_script) || is_standard_scheme(to_script);
-                let (output, res) = transliterate_other_to_other_fast::<false, false>(
-                    text.as_ref(),
-                    0,
-                    PrevContextBuilder::new(),
-                    from_script_data,
-                    to_script_data,
-                    opts.use_native_numerals,
-                    om_only_at_word_start,
-                    buffers.take_out(),
-                );
-                return TransliterationOutput {
-                    output,
-                    context_length: res.context_length,
-                };
-            }
-            ContextMode::TypingToOther if *to_script != ScriptListEnum::Normal => {
-                let om_only_at_word_start =
-                    is_standard_scheme(from_script) || is_standard_scheme(to_script);
-                let (output, res) = transliterate_other_to_other_fast::<true, true>(
-                    text.as_ref(),
-                    0,
-                    PrevContextBuilder::new(),
-                    from_script_data,
-                    to_script_data,
-                    opts.use_native_numerals,
-                    om_only_at_word_start,
-                    buffers.take_out(),
-                );
-                return TransliterationOutput {
-                    output,
-                    context_length: res.context_length,
-                };
-            }
-            ContextMode::OtherToBrahmic
-                if opts.typing_mode || !trans_options.normal_to_all_use_typing_chars =>
-            {
-                let transliterate = if opts.typing_mode {
-                    transliterate_other_to_brahmic_fast::<true, true, false>
-                } else {
-                    transliterate_other_to_brahmic_fast::<false, false, false>
-                };
-                let (output, res) = transliterate(
-                    text.as_ref(),
-                    0,
-                    PrevContextBuilder::new(),
-                    from_script_data,
-                    to_script_data,
-                    opts.use_native_numerals,
-                    opts.include_inherent_vowel,
-                    buffers.take_out(),
-                );
-                return TransliterationOutput {
-                    output,
-                    context_length: res.context_length,
-                };
-            }
-            ContextMode::BrahmicToOther
-                if !opts.typing_mode
-                    && !trans_options.normal_to_all_use_typing_chars
-                    && !(trans_options.all_to_normal_preserve_specific_chars
-                        && *to_script == ScriptListEnum::Normal) =>
-            {
-                return TransliterationOutput {
-                    output: transliterate_from_brahmic_fast::<true>(
-                        text.as_ref(),
-                        from_script_data,
-                        to_script_data,
-                        opts.use_native_numerals,
-                        buffers.take_out(),
-                    ),
-                    context_length: 0,
-                };
-            }
-            _ => {}
-        }
+    if !custom_rules.is_empty()
+        || from.is(ScriptListEnum::TamilExtended)
+        // (`Normal` has no typing map)
+        || (typing_mode && to.is(ScriptListEnum::Normal))
+        || trans_options.normal_to_all_use_typing_chars
+        || trans_options.all_to_normal_preserve_specific_chars
+        || trans_options.all_to_sinhala_use_conjunct_enabling_halant
+    {
+        let text = apply_custom_replace_rules(text, from, custom_rules, CheckInEnum::Input);
+        let mut result = transliterate_generic(&text, from, to, trans_options, custom_rules, opts);
+        let output = Cow::Owned(result.output);
+        result.output =
+            apply_custom_replace_rules(output, to, custom_rules, CheckInEnum::Output).into_owned();
+        return result;
     }
-    // ^ as currently we are using rewrite_at only for sinhala target
-    let result_capacity = if mode == ContextMode::OtherToBrahmic {
-        text.len().saturating_mul(3)
-        // brahmic script usually use 3x more bytes
-    } else {
-        text.len()
-    };
-    let mut result =
-        ResultStringBuilder::new_in(buffers.take_out(), result_capacity, track_result_pieces);
-    let mut cursor = InputTextCursor::new_in(text.as_ref(), buffers.take_chars());
-    let mut prev_context = PrevContextBuilder::new();
 
-    let mut ctx = TransliterateCtx::new(
-        mode,
-        from_script,
-        to_script,
-        from_script_data,
-        to_script_data,
-        trans_options,
-        custom_rules,
-        opts,
-        &mut cursor,
-        &mut result,
-        &mut prev_context,
-    );
-
-    let chars_len = ctx.cursor.char_count();
-    while ctx.cursor.pos() < chars_len {
-        let text_index = ctx.cursor.pos();
-        let Some(ch) = ctx.cursor.peek() else {
-            break;
-        };
-
-        if ctx.skip_consumed_ta_ext_superscript(text_index) {
-            continue;
+    // Plain transliterations: direct UTF-8 streaming, and mode-specialized inner loops.
+    let out = String::new();
+    let (output, context_length) = match (from.is_brahmic(), to.is_brahmic()) {
+        (true, to_brahmic) => {
+            let transliterate = if to_brahmic {
+                transliterate_from_brahmic_fast::<false>
+            } else {
+                transliterate_from_brahmic_fast::<true>
+            };
+            (transliterate(&text, from, to, use_native_numerals, out), 0)
         }
-        if ctx.emit_passthrough_char(ch, text_index) {
-            continue;
+        (false, true) => {
+            let transliterate = if typing_mode {
+                transliterate_other_to_brahmic_fast::<true, true, false>
+            } else {
+                transliterate_other_to_brahmic_fast::<false, false, false>
+            };
+            let prev = PrevContextBuilder::new();
+            let (output, result) = transliterate(
+                &text,
+                0,
+                prev,
+                from,
+                to,
+                use_native_numerals,
+                include_inherent_vowel,
+                out,
+            );
+            (output, result.context_length)
         }
-
-        // Step 1: match text_to_krama_map / typing_text_to_krama_map
-        let text_match = ctx.match_text_to_krama(ch, text_index);
-        // a Tamil-Extended superscript read with the match is skipped when the cursor gets there
-        if let Some(superscript) = text_match.superscript {
-            ctx.ta_ext_skip_index = superscript.index as isize;
-        }
-        match text_match.index {
-            Some(match_index) => {
-                let detached = text_match.superscript.is_some_and(|s| s.detached);
-                if ctx.emit_match(match_index, detached) {
-                    continue;
-                }
-            }
-            None => ctx.cursor.advance(1),
-        }
-
-        // Step 2: Search in krama_text_arr
-        ctx.emit_krama_char(ch, text_match.index);
-    }
-    // the inherent vowel / halant of a last vyanjana
-    ctx.flush_prev_context();
-
-    let context_length = ctx.prev_context.length();
-    // (taken via `ctx`: `cursor` stays borrowed for its whole lifetime)
-    buffers.put_chars(ctx.cursor.take_buffer());
-
-    let output = result.into_string();
-    let output = if custom_rules.is_empty() {
-        output
-    } else {
-        // `Borrowed`: no rule changed the text, keep `output` instead of copying it
-        match apply_custom_replace_rules(&output, to_script_data, custom_rules, CheckInEnum::Output)
-        {
-            Cow::Owned(replaced) => replaced,
-            Cow::Borrowed(_) => output,
+        (false, false) => {
+            let transliterate = if typing_mode {
+                transliterate_other_to_other_fast::<true, true>
+            } else {
+                transliterate_other_to_other_fast::<false, false>
+            };
+            let prev = PrevContextBuilder::new();
+            let om_only_at_word_start = is_om_only_at_word_start(from, to);
+            let (output, result) = transliterate(
+                &text,
+                0,
+                prev,
+                from,
+                to,
+                use_native_numerals,
+                om_only_at_word_start,
+                out,
+            );
+            (output, result.context_length)
         }
     };
-
     TransliterationOutput {
         output,
         context_length,
@@ -850,109 +471,55 @@ pub fn transliterate_text(
     transliteration_input_options: Option<&CustomOptions>,
     options: Option<TransliterationFnOptions>,
 ) -> TransliterationOutput {
-    let text = text.as_ref();
-
-    let from_data = ScriptData::get_script_data(&from_script);
-    let to_data = ScriptData::get_script_data(&to_script);
+    let from = ScriptData::get_script_data(&from_script);
+    let to = ScriptData::get_script_data(&to_script);
 
     // Keep only the custom options active for this script pair and flatten the rules of the
     // enabled ones into one list: the core reads these, not the input options.
     let ResolvedTransliterationRules {
-        trans_options: active_resolved_trans_options,
-        custom_rules: resolved_custom_rules,
-    } = resolve_transliteration_rules(from_data, to_data, transliteration_input_options);
+        trans_options,
+        custom_rules,
+    } = resolve_transliteration_rules(from, to, transliteration_input_options);
 
     transliterate_text_core(
-        text,
-        &from_script,
-        &to_script,
-        from_data,
-        to_data,
-        &active_resolved_trans_options,
-        &resolved_custom_rules,
-        options,
+        text.as_ref(),
+        from,
+        to,
+        &trans_options,
+        &custom_rules,
+        options.unwrap_or_default(),
     )
 }
 
-/// The generic cursor path without the fast paths, with the default options and no custom
-/// rules: the reference the fast paths are tested against.
+/// The generic path with the default options and no custom rules: the reference the fast paths
+/// are tested against.
 #[cfg(test)]
-pub(crate) fn transliterate_generic(
+pub(crate) fn transliterate_plain_generic(
     text: &str,
     from: ScriptListEnum,
     to: ScriptListEnum,
     opts: TransliterationFnOptions,
 ) -> TransliterationOutput {
-    let from_data = ScriptData::get_script_data(&from);
-    let to_data = ScriptData::get_script_data(&to);
-    let trans_options = CustomOptions::default();
-    let custom_rules: &[&crate::script_data::Rule] = &[];
-    let prepared = if opts.typing_mode && from == ScriptListEnum::Normal {
-        helpers::apply_typing_input_aliases(text, &to)
+    let to = ScriptData::get_script_data(&to);
+    let text = if opts.typing_mode {
+        apply_typing_input_aliases(text, to)
     } else {
         Cow::Borrowed(text)
     };
-    let mode = ContextMode::of(&from, from_data, to_data, opts.typing_mode);
-    let cap = if mode == ContextMode::OtherToBrahmic {
-        prepared.len() * 3
-    } else {
-        prepared.len()
-    };
-    let mut result = ResultStringBuilder::new_in(String::new(), cap, false);
-    let mut cursor = InputTextCursor::new_in(prepared.as_ref(), alloc::vec::Vec::new());
-    let mut prev_context = PrevContextBuilder::new();
-    let mut ctx = TransliterateCtx::new(
-        mode,
-        &from,
-        &to,
-        from_data,
-        to_data,
-        &trans_options,
-        custom_rules,
+    transliterate_generic(
+        &text,
+        ScriptData::get_script_data(&from),
+        to,
+        &CustomOptions::default(),
+        &[],
         opts,
-        &mut cursor,
-        &mut result,
-        &mut prev_context,
-    );
-    let chars_len = ctx.cursor.char_count();
-    while ctx.cursor.pos() < chars_len {
-        let text_index = ctx.cursor.pos();
-        let Some(ch) = ctx.cursor.peek() else {
-            break;
-        };
-        if ctx.skip_consumed_ta_ext_superscript(text_index) {
-            continue;
-        }
-        if ctx.emit_passthrough_char(ch, text_index) {
-            continue;
-        }
-        let text_match = ctx.match_text_to_krama(ch, text_index);
-        if let Some(superscript) = text_match.superscript {
-            ctx.ta_ext_skip_index = superscript.index as isize;
-        }
-        match text_match.index {
-            Some(match_index) => {
-                let detached = text_match.superscript.is_some_and(|s| s.detached);
-                if ctx.emit_match(match_index, detached) {
-                    continue;
-                }
-            }
-            None => ctx.cursor.advance(1),
-        }
-        ctx.emit_krama_char(ch, text_match.index);
-    }
-    ctx.flush_prev_context();
-    let context_length = ctx.prev_context.length();
-    TransliterationOutput {
-        output: result.into_string(),
-        context_length,
-    }
+    )
 }
 
 #[cfg(test)]
 mod fast_path_parity_tests {
     use super::*;
-    use crate::scripts::ScriptListEnum;
+    use alloc::vec::Vec;
 
     fn run_generic(
         text: &str,
@@ -960,7 +527,7 @@ mod fast_path_parity_tests {
         to: ScriptListEnum,
         opts: TransliterationFnOptions,
     ) -> TransliterationOutput {
-        transliterate_generic(text, from, to, opts)
+        transliterate_plain_generic(text, from, to, opts)
     }
 
     /// The same output, in typing mode the same context length too
@@ -1277,7 +844,7 @@ mod fast_path_parity_tests {
         let is_vowel = |k: i16| {
             vowels
                 .krama_kind(k)
-                .is_some_and(|k| k.is_svara() || k.is_matra())
+                .is_some_and(|k| matches!(k, ListKind::Svara | ListKind::Matra))
         };
         for script in all_scripts() {
             let data = ScriptData::get_script_data(&script);
@@ -1323,10 +890,10 @@ mod fast_path_parity_tests {
                 let entry = map.entry(i);
                 let krama = i16::from(entry.single_krama & entry.fallback_krama_idx);
                 if map.text(i) == *halant {
-                    assert!(data.krama_is_halant(krama), "{script:?}");
+                    assert!(data.krama_meta_of(krama).is_halant(), "{script:?}");
                 }
                 if Some(map.text(i)) == *nuqta {
-                    assert!(data.krama_meta_of(krama as usize).is_nuqta(), "{script:?}");
+                    assert!(data.krama_meta_of(krama).is_nuqta(), "{script:?}");
                 }
                 if entry.krama_kind() == KramaKind::None {
                     assert!(entry.fallback_list_kind.is_none(), "{script:?}");

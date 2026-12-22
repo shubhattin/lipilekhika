@@ -1,7 +1,7 @@
 //! The streaming fast paths: plain transliterations (no custom rules, not from Tamil-Extended, no
 //! Sinhala conjunct-enabling halant) read the UTF-8 input and write the output directly, with no
 //! char table of the input and no context object. They are tested against the generic path
-//! (`transliterate_text_core_with`), which stays the reference of the behaviour.
+//! (`transliterate_generic`), which stays the reference of the behaviour.
 //!
 //! What keeps the loops small:
 //!
@@ -13,10 +13,10 @@
 //! - The rare cases are calls that take the state by value and return it.
 
 use super::helpers::{
-    OM_KRAMA_INDEX, PrevContextBuilder, ZWJ, ZWNJ, decode_utf8_brahmic_unchecked,
-    decode_utf8_unchecked, is_fully_read_krama, is_latin_combining_mark,
-    is_ta_ext_superscript_tail, is_vedic_svara_tail, is_word_char, with_tail,
+    OM_KRAMA_INDEX, PrevContextBuilder, ZWJ, ZWNJ, char_at, decode_utf8_brahmic_unchecked,
+    decode_utf8_unchecked, is_superscript, is_vedic_svara,
 };
+use super::matcher::{self, sign_has_base, split_om_inside_word};
 use crate::ScriptListEnum;
 use crate::script_data::usual_chars::{self as usual, UsualChars};
 use crate::script_data::{
@@ -287,39 +287,6 @@ fn capacity_for(input_len: usize, num: usize) -> usize {
 // From a brahmic script
 // ---------------------------------------------------------------------------------------------
 
-/// Whether the text before `byte_pos` is a syllable base for a dead-consonant sign
-/// (Tamil anusvAra ம்), operating directly on `&str` without a cursor buffer.
-#[inline(never)]
-fn sign_has_base_str(script_data: &ScriptData, text: &str, byte_pos: usize) -> bool {
-    let Some(mut prefix) = text.get(..byte_pos) else {
-        return false;
-    };
-    while let Some(c) = prefix.chars().next_back() {
-        if is_vedic_svara_tail(Some(c)) {
-            let Some(next) = prefix.get(..prefix.len() - c.len_utf8()) else {
-                return false;
-            };
-            prefix = next;
-        } else {
-            break;
-        }
-    }
-    let Some(prev) = prefix.chars().next_back() else {
-        return false;
-    };
-    let krama_index = script_data.krama_index_of_char(prev).or_else(|| {
-        let prev_start = prefix.len() - prev.len_utf8();
-        let prev2 = prefix.get(..prev_start)?.chars().next_back()?;
-        let start = prev_start - prev2.len_utf8();
-        let map_index = script_data.text_to_krama_map_index(prefix.get(start..)?, false)?;
-        usize::try_from(*script_data.text_to_krama_map.krama(map_index)?.last()?).ok()
-    });
-    krama_index
-        .and_then(|i| script_data.krama_meta.get(i))
-        .and_then(|m| m.kind())
-        .is_some_and(|k| k.is_vyanjana() || k.is_svara() || k.is_matra())
-}
-
 /// brahmic -> other: what the inherent vowel depends on, the last item(s) read. (The other parts
 /// of the context, which `PrevContextBuilder` has, are only seen in typing.)
 mod base {
@@ -388,7 +355,7 @@ fn move_before_superscript(out: Out, start: usize, kind: u32, halant: ShortText)
     let mut text = out.into_string();
     let superscript_at = text.get(..start).and_then(|before| {
         let last = before.chars().next_back();
-        let is_superscript = is_ta_ext_superscript_tail(last);
+        let is_superscript = is_superscript(last);
         is_superscript.then(|| start - last.map_or(0, char::len_utf8))
     });
     if let Some(superscript_at) = superscript_at
@@ -400,7 +367,7 @@ fn move_before_superscript(out: Out, start: usize, kind: u32, halant: ShortText)
         let is_halant_first = item.as_bytes().starts_with(halant);
         let moved = if is_halant_first && (kind == MATRA || item.len() == halant_len) {
             halant_len
-        } else if kind == MATRA || is_vedic_svara_tail(item.chars().next_back()) {
+        } else if kind == MATRA || is_vedic_svara(item.chars().next_back()) {
             item.len()
         } else {
             0
@@ -438,7 +405,7 @@ fn may_be_tamil_ext(script_data: &ScriptData) -> bool {
 }
 
 fn is_tamil_ext(script_data: &ScriptData) -> bool {
-    ScriptListEnum::from_id(script_data.script_id) == Some(ScriptListEnum::TamilExtended)
+    script_data.is(ScriptListEnum::TamilExtended)
 }
 
 /// The texts of the kramas `krama` (`-1` has none), by value (see the module docs)
@@ -612,7 +579,7 @@ fn from_brahmic<const TO_OTHER: bool, const MAY_BE_TAMIL_EXT: bool>(
             }
 
             let single = krama_of_entry(entry);
-            if index == dead_consonant_sign && !sign_has_base_str(from_script_data, text, pos) {
+            if index == dead_consonant_sign && !sign_has_base(from_script_data, text, pos) {
                 // Tamil ம் without a syllable to go with: only the consonant is read here
                 match from_script_data.krama_index_of_char(ch) {
                     Some(i) => krama_index = i,
@@ -643,7 +610,7 @@ fn from_brahmic<const TO_OTHER: bool, const MAY_BE_TAMIL_EXT: bool>(
                 if TO_OTHER {
                     let kind = match (has_output, entry.fallback_kind_tag(), krama.first()) {
                         (true, 0, Some(&k)) if k >= 0 => {
-                            from_script_data.krama_meta_of(k as usize).kind_tag()
+                            from_script_data.krama_meta_of(k).kind_tag()
                         }
                         (true, kind, _) => kind,
                         _ => 0,
@@ -719,37 +686,6 @@ pub(crate) struct CheckpointResult {
     pub(crate) checkpoint: TypingCheckpoint,
 }
 
-/// Decomposed (NFD) split helper directly over `&str` (cold path: only runs when a multi-char
-/// match is immediately followed by a Unicode combining diacritical mark U+0300..=U+036F).
-#[inline(never)]
-fn nfd_split_before_marked_letter_str(
-    lookup_data: &ScriptData,
-    text_to_krama_map: &MapTable,
-    use_typing_map: bool,
-    match_index: usize,
-    matched_text: &str,
-    mark: char,
-) -> Option<usize> {
-    if !is_latin_combining_mark(mark)
-        || text_to_krama_map
-            .next_transitions(match_index)
-            .contains(mark)
-    {
-        return None;
-    }
-    let last = matched_text.chars().next_back()?;
-    let head = matched_text.get(..matched_text.len() - last.len_utf8())?;
-    let head_index = lookup_data.text_to_krama_map_index(head, use_typing_map)?;
-    if !is_fully_read_krama(text_to_krama_map.krama(head_index)) {
-        return None;
-    }
-    lookup_data.text_to_krama_map_index(
-        &with_tail(last.encode_utf8(&mut [0u8; 4]), Some(mark)),
-        use_typing_map,
-    )?;
-    Some(head_index)
-}
-
 /// A match of Step 1: the entry of the map, up to the byte `end` of the input
 #[derive(Clone, Copy)]
 struct Match {
@@ -779,7 +715,7 @@ fn retract_to_vowel(
         let is_vowel = entry.single_krama >= 0
             && to_script_data
                 .krama_kind(i16::from(entry.single_krama))
-                .is_some_and(|k| k.is_svara() || k.is_matra());
+                .is_some_and(|k| matches!(k, ListKind::Svara | ListKind::Matra));
         if is_vowel {
             vowel = Some((entry, matched_text.len() - chars.as_str().len()));
         } else if vowel.is_some() && first_krama.is_some_and(|k| k >= 0) {
@@ -789,24 +725,16 @@ fn retract_to_vowel(
     }
 }
 
-/// [`nfd_split_before_marked_letter_str`] at the end of the match `matched_text` of `text`
+/// [`matcher::split_before_mark`] at the end `end` of the match `matched_text` of `text`
 #[inline(never)]
 fn split_before_mark(
     lookup_data: &ScriptData,
     typing: bool,
-    entry: &'static CompactMapEntry,
     matched_text: &str,
-    rest: &str,
+    next: Option<char>,
 ) -> Option<(&'static CompactMapEntry, usize)> {
     let (_, map) = map_of(lookup_data, typing);
-    let index = nfd_split_before_marked_letter_str(
-        lookup_data,
-        map,
-        typing,
-        map.index_of(entry),
-        matched_text,
-        rest.chars().next()?,
-    )?;
+    let index = matcher::split_before_mark(lookup_data, typing, map, matched_text, next)?;
     Some((map.entry_ref(index), map.text(index).len()))
 }
 
@@ -856,8 +784,7 @@ unsafe fn longest_match(
         }
         // the combining marks U+0300..=U+036F start with the byte 0xCC or 0xCD
         if shorter.is_none() && end < bytes.len() && bytes[end] & 0xFE == 0xCC {
-            let rest = unsafe { text.get_unchecked(end..) };
-            shorter = split_before_mark(lookup_data, typing, entry, matched_text, rest);
+            shorter = split_before_mark(lookup_data, typing, matched_text, char_at(text, end));
         }
         if let Some((entry, len)) = shorter {
             return Match {
@@ -1070,7 +997,7 @@ fn emit_other_match<const TYPING_MODE: bool>(
         item.ends_with_superscript = joiner.is_tamil_ext
             && krama.last().is_some_and(|&k| {
                 let text = to_script_data.krama_text_or_empty(k);
-                is_ta_ext_superscript_tail(text.chars().next_back())
+                is_superscript(text.chars().next_back())
             });
     }
     if item.kind.is_none() {
@@ -1423,35 +1350,6 @@ fn other_to_brahmic<
     )
 }
 
-/// ॐ inside a word (`split_om_inside_word` of the matcher) directly over `&str`: the longest
-/// fully read part of the text of the ॐ match `match_index` at `byte_pos`, when the character
-/// before is a letter (cold path: only runs for a match of ॐ).
-#[inline(never)]
-fn split_om_inside_word_str(
-    lookup_data: &ScriptData,
-    text_to_krama_map: &MapTable,
-    use_typing_map: bool,
-    match_index: usize,
-    text: &str,
-    byte_pos: usize,
-) -> Option<usize> {
-    let prev = text.get(..byte_pos)?.chars().next_back()?;
-    if !is_word_char(prev) || text_to_krama_map.krama(match_index) != Some(&[OM_KRAMA_INDEX]) {
-        return None;
-    }
-    let matched_text = text_to_krama_map.text(match_index);
-    matched_text
-        .char_indices()
-        .rev()
-        .map(|(end, _)| end)
-        .filter(|&end| end > 0)
-        .find_map(|end| {
-            lookup_data
-                .text_to_krama_map_index(matched_text.get(..end)?, use_typing_map)
-                .filter(|&index| is_fully_read_krama(text_to_krama_map.krama(index)))
-        })
-}
-
 /// Plain Other -> Other (not to `Normal` with `preserve_specific_chars`, no `use_typing_chars`):
 /// one-shot (`TYPING_MODE = false`, no context) and typing into an `other` script
 /// (`TYPING_MODE = true`, `TypingToOther`: only the typing context clear is used, there is no
@@ -1561,10 +1459,10 @@ pub(crate) fn transliterate_other_to_other_fast<
         }
         if om_only_at_word_start
             && i16::from(m.entry.single_krama) == OM_KRAMA_INDEX
-            && let Some(index) = split_om_inside_word_str(
+            && let Some(index) = split_om_inside_word(
                 lookup_data,
-                map,
                 TYPING_MODE,
+                map,
                 map.index_of(m.entry),
                 text,
                 pos,

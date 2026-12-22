@@ -1,75 +1,46 @@
 use crate::custom_options::CustomOptions;
-use crate::script_data::{CustomOptionScriptTypeEnum, Rule, ScriptData};
+use crate::script_data::{
+    CustomOptionScriptTypeEnum, Rule, ScriptData, TextList, get_custom_options,
+};
 use alloc::vec::Vec;
 
-/// maps the ScriptData type to Custom Option Script Type
-fn custom_option_script_type_of(
+/// Whether an option is for a script: of the type (`All`: every one) or one of the names
+fn is_for_script(
     script_data: &ScriptData,
-) -> crate::script_data::CustomOptionScriptTypeEnum {
-    if script_data.is_brahmic() {
-        crate::script_data::CustomOptionScriptTypeEnum::Brahmic
-    } else {
-        crate::script_data::CustomOptionScriptTypeEnum::Other
-    }
-}
-/// also consider the all case for matching
-fn custom_option_script_type_matches(
-    expected: CustomOptionScriptTypeEnum,
-    actual: CustomOptionScriptTypeEnum,
+    script_type: Option<CustomOptionScriptTypeEnum>,
+    names: Option<&TextList>,
 ) -> bool {
-    matches!(expected, CustomOptionScriptTypeEnum::All) || expected == actual
+    let is_type = match script_type {
+        Some(CustomOptionScriptTypeEnum::All) => true,
+        Some(CustomOptionScriptTypeEnum::Brahmic) => script_data.is_brahmic(),
+        Some(CustomOptionScriptTypeEnum::Other) => !script_data.is_brahmic(),
+        None => false,
+    };
+    is_type || names.is_some_and(|names| names.iter().any(|n| n == script_data.script_name))
 }
+
 pub fn get_active_custom_options(
-    from_script_data: &ScriptData,
-    to_script_data: &ScriptData,
+    from: &ScriptData,
+    to: &ScriptData,
     input_options: Option<&CustomOptions>,
 ) -> CustomOptions {
-    let Some(input_options) = input_options else {
-        return CustomOptions::default();
-    };
-
-    let from_script_name = from_script_data.script_name;
-    let to_script_name = to_script_data.script_name;
-    let input_mask = input_options.as_bitmask();
+    let input_mask = input_options.map_or(0, CustomOptions::as_bitmask);
     if input_mask == 0 {
         return CustomOptions::default();
     }
     let mut active_mask = 0u32;
-
-    let from_type = custom_option_script_type_of(from_script_data);
-    let to_type = custom_option_script_type_of(to_script_data);
-    let all_options = crate::script_data::get_custom_options();
-
-    for (i, option_info) in all_options.iter().enumerate() {
-        let bit = 1u32 << i;
-        if (input_mask & bit) == 0 {
-            continue;
-        }
-
-        let from_matches = option_info
-            .from_script_type
-            .is_some_and(|t| custom_option_script_type_matches(t, from_type))
-            || option_info
-                .from_script_name
-                .as_ref()
-                .is_some_and(|names| names.iter().any(|n| n == from_script_name));
-        if !from_matches {
-            continue;
-        }
-
-        let to_matches = option_info
-            .to_script_type
-            .is_some_and(|t| custom_option_script_type_matches(t, to_type))
-            || option_info
-                .to_script_name
-                .as_ref()
-                .is_some_and(|names| names.iter().any(|n| n == to_script_name));
-
-        if to_matches {
-            active_mask |= bit;
+    for (i, option) in get_custom_options().iter().enumerate() {
+        if input_mask & (1 << i) != 0
+            && is_for_script(
+                from,
+                option.from_script_type,
+                option.from_script_name.as_ref(),
+            )
+            && is_for_script(to, option.to_script_type, option.to_script_name.as_ref())
+        {
+            active_mask |= 1 << i;
         }
     }
-
     CustomOptions::from_bitmask(active_mask)
 }
 
@@ -80,35 +51,21 @@ pub struct ResolvedTransliterationRules {
 }
 /// Resolves active options once and flattens enabled rules into a single list.
 pub fn resolve_transliteration_rules(
-    from_script_data: &ScriptData,
-    to_script_data: &ScriptData,
-    transliteration_input_options: Option<&CustomOptions>,
+    from: &ScriptData,
+    to: &ScriptData,
+    input_options: Option<&CustomOptions>,
 ) -> ResolvedTransliterationRules {
-    // The overwhelmingly common API call has no custom options. Avoid loading
-    // and scanning custom-option data when every option is necessarily disabled.
-    if transliteration_input_options.is_none() {
-        return ResolvedTransliterationRules {
-            trans_options: CustomOptions::default(),
-            custom_rules: Vec::new(),
-        };
-    }
-
-    let trans_options = get_active_custom_options(
-        from_script_data,
-        to_script_data,
-        transliteration_input_options,
-    );
-
-    let mut custom_rules: Vec<Rule> = Vec::new();
+    // (without options the ones of the scripts are not even read)
+    let trans_options = get_active_custom_options(from, to, input_options);
     let active_mask = trans_options.as_bitmask();
+    let mut custom_rules = Vec::new();
     if active_mask != 0 {
-        for (i, opt) in crate::script_data::get_custom_options().iter().enumerate() {
-            if (active_mask & (1u32 << i)) != 0 {
-                custom_rules.extend(opt.rules());
+        for (i, option) in get_custom_options().iter().enumerate() {
+            if active_mask & (1 << i) != 0 {
+                custom_rules.extend(option.rules());
             }
         }
     }
-
     ResolvedTransliterationRules {
         trans_options,
         custom_rules,

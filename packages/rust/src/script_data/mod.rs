@@ -19,7 +19,7 @@ pub use custom_options::*;
 pub use schema::*;
 pub use script_data::ScriptData;
 pub use script_list::*;
-pub use store::{Rule, ToReplace};
+pub use store::{Rule, TextList};
 
 use crate::scripts::Script;
 

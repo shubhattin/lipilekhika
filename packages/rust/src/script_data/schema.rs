@@ -12,7 +12,7 @@ use super::store::{Columns, Overflow};
 type IndexMap<K, V> = IndexMapImpl<K, V, IndexMapHasher>;
 
 /*
-The runtime records below (`KramaMeta`, `ListMeta`, `CompactMapEntry`) are `#[repr(C)]`: they are
+The runtime records below (`KramaMeta`, `CompactMapEntry`) are `#[repr(C)]`: they are
 read in place from `lipi_data.bin` (written by `lipi_script_data/src/lipi_data_bin.ts`, which
 lays them out byte for byte), after `blob.rs` checked every enum byte of them once at load.
 */
@@ -30,7 +30,7 @@ pub enum ListKind {
     Svara = 4,
 }
 
-// `KramaMeta` / `ListMeta` / `CompactMapEntry` are cast from the bytes of `lipi_data.bin`,
+// `KramaMeta` / `CompactMapEntry` are cast from the bytes of `lipi_data.bin`,
 // where `0` is a `None` kind: the compiler must lay `Option<ListKind>` out that way.
 const _: () = {
     use core::mem::transmute;
@@ -44,53 +44,6 @@ const _: () = {
         assert!(transmute::<Option<ListKind>, u8>(Some(ListKind::Svara)) == 4);
     }
 };
-
-impl ListKind {
-    #[inline(always)]
-    pub fn is_anya(self) -> bool {
-        self == ListKind::Anya
-    }
-    #[inline(always)]
-    pub fn is_vyanjana(self) -> bool {
-        self == ListKind::Vyanjana
-    }
-    #[inline(always)]
-    pub fn is_matra(self) -> bool {
-        self == ListKind::Matra
-    }
-    #[inline(always)]
-    pub fn is_svara(self) -> bool {
-        self == ListKind::Svara
-    }
-}
-
-/// Compact per-`list` metadata (2 bytes) for hot-path lookups.
-#[derive(Debug, Clone, Copy, Default)]
-#[repr(C)]
-pub struct ListMeta {
-    pub kind: Option<ListKind>,
-    /// For a svara, the first entry of its `mAtrA_krama_ref`, else `-1`.
-    pub matra_krama_idx: i8,
-}
-
-impl ListMeta {
-    pub const EMPTY: Self = Self {
-        kind: None,
-        matra_krama_idx: -1,
-    };
-    pub const ANYA: Self = Self {
-        kind: Some(ListKind::Anya),
-        matra_krama_idx: -1,
-    };
-
-    #[inline(always)]
-    pub const fn of_kind(kind: ListKind) -> Self {
-        Self {
-            kind: Some(kind),
-            matra_krama_idx: -1,
-        }
-    }
-}
 
 pub const KRAMA_FLAG_HALANT: u32 = 1 << 29;
 pub const KRAMA_FLAG_NUQTA: u32 = 1 << 30;
@@ -152,14 +105,6 @@ impl KramaMeta {
     #[inline(always)]
     pub const fn is_halant_or_nuqta(self) -> bool {
         (self.0 & (KRAMA_FLAG_HALANT | KRAMA_FLAG_NUQTA)) != 0
-    }
-
-    #[inline(always)]
-    pub const fn list_meta(self) -> ListMeta {
-        ListMeta {
-            kind: self.kind(),
-            matra_krama_idx: self.matra_krama_idx(),
-        }
     }
 }
 
@@ -276,50 +221,14 @@ impl CompactMapEntry {
     }
 }
 
-/// The single-char trie transitions of an entry of the map (`next_char -> next_map_index`).
-#[derive(Debug, Clone, Copy)]
-pub struct NextTransitions {
-    entry: &'static CompactMapEntry,
-    overflow: Overflow,
-}
-
-impl NextTransitions {
-    #[inline(always)]
-    pub fn is_empty(&self) -> bool {
-        !self.entry.has_transitions()
-    }
-
-    #[inline(always)]
-    pub fn get(&self, ch: char) -> Option<usize> {
-        self.entry.next_target(ch, &self.overflow)
-    }
-
-    #[inline(always)]
-    pub fn contains(&self, ch: char) -> bool {
-        self.get(ch).is_some()
-    }
-}
-
-/// An entry of `text_to_krama_map` / `typing_text_to_krama_map` (see [`MapTable::get`]).
+/// An entry of `text_to_krama_map` / `typing_text_to_krama_map` (see [`MapTable::iter`]).
 #[derive(Debug, Clone, Copy)]
 pub struct TextToKramaMap {
     /// The key
     pub text: &'static str,
     pub krama: Option<&'static [i16]>,
-    pub fallback_list_kind: Option<ListKind>,
     /// only in `typing_text_to_krama_map`
     pub custom_back_ref: Option<i16>,
-    /// Direct single-char trie transitions `(next_char -> next_map_index)`.
-    pub next_transitions: NextTransitions,
-    /// Exact character count of the key.
-    pub char_len: u8,
-    /// Precomputed classification of `krama` (`None`, `HasOutput`, or `PrefixOnly`).
-    pub krama_kind: KramaKind,
-    /// When `krama` has exactly one non-negative entry, that index; otherwise `-1`.
-    pub single_krama: i16,
-    /// For entries with `KramaKind::None`: precomputed index of the key in the `krama_text_arr`
-    /// (of `Normal` for the typing map), or `-1` if absent.
-    pub fallback_krama_idx: i16,
     /// Whether `next` is non-empty: longer keys start with this one.
     pub has_next: bool,
 }
@@ -358,14 +267,6 @@ impl MapTable {
         self.columns.krama(i)
     }
 
-    #[inline(always)]
-    pub fn next_transitions(&self, i: usize) -> NextTransitions {
-        NextTransitions {
-            entry: &self.compact[i],
-            overflow: self.overflow,
-        }
-    }
-
     /// The hot fields of entry `i`
     #[inline(always)]
     pub fn entry(&self, i: usize) -> CompactMapEntry {
@@ -391,31 +292,18 @@ impl MapTable {
         offset / core::mem::size_of::<CompactMapEntry>()
     }
 
-    /// Entry `i`
-    #[inline(always)]
-    pub fn get(&self, i: usize) -> TextToKramaMap {
-        let entry = &self.compact[i];
-        TextToKramaMap {
-            text: self.text(i),
-            krama: self.krama(i),
-            fallback_list_kind: entry.fallback_list_kind,
-            custom_back_ref: (entry.custom_back_ref >= 0)
-                .then_some(i16::from(entry.custom_back_ref)),
-            next_transitions: NextTransitions {
-                entry,
-                overflow: self.overflow,
-            },
-            char_len: entry.char_len(),
-            krama_kind: entry.krama_kind(),
-            single_krama: i16::from(entry.single_krama),
-            fallback_krama_idx: i16::from(entry.fallback_krama_idx),
-            has_next: entry.has_next(),
-        }
-    }
-
     /// The entries in order
     pub fn iter(&self) -> impl Iterator<Item = TextToKramaMap> + '_ {
-        (0..self.len()).map(|i| self.get(i))
+        (0..self.len()).map(|i| {
+            let entry = &self.compact[i];
+            TextToKramaMap {
+                text: self.text(i),
+                krama: self.krama(i),
+                custom_back_ref: (entry.custom_back_ref >= 0)
+                    .then_some(i16::from(entry.custom_back_ref)),
+                has_next: entry.has_next(),
+            }
+        })
     }
 }
 

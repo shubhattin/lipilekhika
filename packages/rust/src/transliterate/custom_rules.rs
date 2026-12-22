@@ -1,222 +1,144 @@
 use super::context::TransliterateCtx;
-use super::helpers::{ZWJ, ZWNJ};
+use super::helpers::{ZWJ, ZWNJ, char_at};
 use crate::script_data::{CheckInEnum, Rule, ScriptData};
-use alloc::borrow::{Cow, ToOwned};
+use alloc::borrow::Cow;
 use alloc::string::String;
-use core::borrow::Borrow;
-use core::slice;
 
-impl Rule {
-    // helper check function
-    fn check_should_use_replace(&self, allowed: CheckInEnum) -> bool {
-        match self {
-            Rule::ReplacePrevKramaKeys {
-                use_replace,
-                check_in,
-                ..
-            }
-            | Rule::DirectReplace {
-                use_replace,
-                check_in,
-                ..
-            } => use_replace == &Some(true) && check_in == &Some(allowed),
-        }
-    }
+/// The texts of the kramas
+fn texts_of<'a>(krama: &'a [i16], script_data: &'a ScriptData) -> impl Iterator<Item = &'a str> {
+    krama.iter().map(|&k| script_data.krama_text_or_empty(k))
 }
 
-fn get_rule_replace_text(rule: &Rule, script_data: &ScriptData) -> String {
-    match rule {
-        Rule::ReplacePrevKramaKeys { replace_with, .. }
-        | Rule::DirectReplace { replace_with, .. } => {
-            replace_with
-                .iter()
-                .map(|&k| {
-                    if k < 0 {
-                        ""
-                    } else {
-                        script_data.krama_text_or_empty(k)
-                    }
-                })
-                // .collect::<Vec<&str>>()
-                // .join("")
-                .collect::<String>()
-        }
+fn text_of(krama: &[i16], script_data: &ScriptData) -> String {
+    let mut text = String::new();
+    for piece in texts_of(krama, script_data) {
+        text.push_str(piece);
     }
-}
-/// Finds the first byte index of `needle` in `haystack` (both valid UTF-8).
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return None;
-    }
-    let first = needle[0];
-    let last_start = haystack.len() - needle.len();
-    let mut i = 0;
-    while i <= last_start {
-        if haystack[i] == first && haystack[i..i + needle.len()] == *needle {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Replaces every non-overlapping occurrence of `pat` in `text` with `rep`, borrowing `text`
-/// unchanged when `pat` does not occur.
-fn replace_all_cow<'a>(text: Cow<'a, str>, pat: &str, rep: &str) -> Cow<'a, str> {
-    let hay = text.as_bytes();
-    let needle = pat.as_bytes();
-    let Some(first_match) = find_bytes(hay, needle) else {
-        return text;
-    };
-    let mut out = String::with_capacity(hay.len());
-    let mut pos = 0;
-    let mut m = first_match;
-    loop {
-        if let Some(seg) = text.get(pos..m) {
-            out.push_str(seg);
-        }
-        out.push_str(rep);
-        pos = m + needle.len();
-        match find_bytes(&hay[pos..], needle) {
-            Some(rel) => m = pos + rel,
-            None => break,
-        }
-    }
-    if let Some(tail) = text.get(pos..) {
-        out.push_str(tail);
-    }
-    Cow::Owned(out)
-}
-
-/// Only applies rules marked with `use_replace=true` (fast replaceAll pass).
-pub(super) fn apply_custom_replace_rules<'a, R: Borrow<Rule>>(
-    text: &'a str,
-    script_data: &ScriptData,
-    rules: &[R],
-    allowed_input_rule_type: CheckInEnum,
-) -> Cow<'a, str> {
-    if rules.is_empty() {
-        return Cow::Borrowed(text);
-    }
-
-    // Lazy clone: only allocate when a rule actually fires
-    let mut text: Cow<'a, str> = Cow::Borrowed(text);
-    for rule_ref in rules.iter() {
-        let rule = rule_ref.borrow();
-        if !rule.check_should_use_replace(allowed_input_rule_type) {
-            continue;
-        }
-
-        match rule {
-            Rule::ReplacePrevKramaKeys {
-                prev, following, ..
-            } => {
-                let prev_string = prev
-                    .iter()
-                    .map(|&p| script_data.krama_text_or_empty(p))
-                    .collect::<String>();
-
-                let repl_text = get_rule_replace_text(rule, script_data);
-
-                for &follow_krama_index in following.iter() {
-                    let follow_krama_string = script_data.krama_text_or_empty(follow_krama_index);
-                    if follow_krama_string.is_empty() {
-                        continue;
-                    }
-
-                    let search = {
-                        let mut s =
-                            String::with_capacity(prev_string.len() + follow_krama_string.len());
-                        s.push_str(&prev_string);
-                        s.push_str(follow_krama_string);
-                        s
-                    };
-                    if find_bytes(text.as_bytes(), search.as_bytes()).is_some() {
-                        let replace = {
-                            let mut s =
-                                String::with_capacity(repl_text.len() + follow_krama_string.len());
-                            s.push_str(&repl_text);
-                            s.push_str(follow_krama_string);
-                            s
-                        };
-                        text = replace_all_cow(text, &search, &replace);
-                    }
-                }
-            }
-            Rule::DirectReplace {
-                to_replace,
-                replace_text,
-                ..
-            } => {
-                // Use as_deref() to avoid cloning the Option<String>
-                let replace_with: Cow<str> = replace_text.as_deref().map_or_else(
-                    || Cow::Owned(get_rule_replace_text(rule, script_data)),
-                    Cow::Borrowed,
-                );
-
-                for grp in to_replace.iter() {
-                    let to_replace_string = grp
-                        .iter()
-                        .map(|&k| script_data.krama_text_or_empty(k))
-                        .collect::<String>();
-
-                    if !to_replace_string.is_empty() {
-                        text = replace_all_cow(text, &to_replace_string, &replace_with);
-                    }
-                }
-            }
-        }
-    }
-
     text
 }
 
-impl<'a, R> TransliterateCtx<'a, R>
-where
-    R: Borrow<Rule>,
-{
+/// Replaces every `from` in `text` (nothing is replaced if it is empty)
+fn replace_all(text: &mut Cow<str>, from: &str, to: &str) {
+    let Some(&first) = from.as_bytes().first() else {
+        return;
+    };
+    let mut replaced = String::new();
+    // `text` is replaced up to `done`
+    let (mut done, mut pos) = (0, 0);
+    while pos < text.len() {
+        if text.as_bytes()[pos] == first && text.as_bytes()[pos..].starts_with(from.as_bytes()) {
+            replaced.push_str(text.get(done..pos).unwrap_or_default());
+            replaced.push_str(to);
+            pos += from.len();
+            done = pos;
+        } else {
+            pos += 1;
+        }
+    }
+    if done > 0 {
+        replaced.push_str(text.get(done..).unwrap_or_default());
+        *text = Cow::Owned(replaced);
+    }
+}
+
+/// Applies the rules that are a plain replace on the text (`use_replace`)
+pub(super) fn apply_custom_replace_rules<'a>(
+    text: Cow<'a, str>,
+    script_data: &ScriptData,
+    rules: &[Rule],
+    side: CheckInEnum,
+) -> Cow<'a, str> {
+    let mut text = text;
+    for rule in rules {
+        match *rule {
+            Rule::ReplacePrevKramaKeys {
+                use_replace: Some(true),
+                check_in,
+                prev,
+                following,
+                replace_with,
+            } if check_in == Some(side) => {
+                let mut from = text_of(prev, script_data);
+                let mut to = text_of(replace_with, script_data);
+                let (from_len, to_len) = (from.len(), to.len());
+                for following in texts_of(following, script_data).filter(|t| !t.is_empty()) {
+                    from.push_str(following);
+                    to.push_str(following);
+                    replace_all(&mut text, &from, &to);
+                    from.truncate(from_len);
+                    to.truncate(to_len);
+                }
+            }
+            Rule::DirectReplace {
+                use_replace: Some(true),
+                check_in,
+                to_replace,
+                replace_with,
+                replace_text,
+            } if check_in == Some(side) => {
+                let replaced = text_of(replace_with, script_data);
+                for group in to_replace.iter() {
+                    let from = text_of(group, script_data);
+                    replace_all(&mut text, &from, replace_text.unwrap_or(&replaced));
+                }
+            }
+            _ => {}
+        }
+    }
+    text
+}
+
+impl TransliterateCtx<'_> {
     /// Applies the custom rules after a match (`next_in_match` is `None`), or between two pieces
     /// of one match (only the rules that can apply there: `direct_replace` and the input side
     /// `replace_prev_krama_keys`), `next_in_match` then is the krama of the next piece.
     ///
-    /// - `match_start`: index of the first character of the match in the input
-    /// - `next_index`: index of the character after the match (read when `next_in_match` is
-    ///   `None`)
-    /// - `match_krama`: the krama of the match read so far (all of it after the match)
+    /// - `match_start`: the byte of the first character of the match in the input
+    /// - `match_krama`: the krama of the match read so far (all of it after the match, `pos` is
+    ///   after it)
     pub(super) fn apply_custom_trans_rules(
         &mut self,
-        match_start: isize,
-        next_index: isize,
+        match_start: usize,
         match_krama: &[i16],
         next_in_match: Option<i16>,
     ) {
-        let custom_rules = self.custom_rules;
-        for rule_ref in custom_rules.iter() {
-            match rule_ref.borrow() {
+        if self.custom_rules.is_empty() {
+            return;
+        }
+        let next_char = char_at(self.text, self.pos);
+        for rule in self.custom_rules {
+            match *rule {
                 Rule::ReplacePrevKramaKeys {
                     use_replace,
                     prev,
                     following,
                     replace_with,
                     check_in,
-                } => {
-                    // Bail out if any prev index is negative
-                    if use_replace == &Some(true) || prev.iter().any(|&n| n < 0) {
-                        continue;
-                    }
-                    if !matches!(check_in, Some(CheckInEnum::Output)) {
-                        self.apply_prev_krama_rule_on_input(
-                            prev,
-                            following,
-                            replace_with,
-                            match_start,
-                            next_index,
-                            match_krama,
-                            next_in_match,
-                        );
-                    } else if next_in_match.is_none() {
-                        // the output side rule sees whole matches only, not the pieces of one
-                        self.apply_prev_krama_rule_on_output(prev, following, replace_with);
+                } if use_replace != Some(true) => {
+                    // `prev` was read (or written) before, a `following` comes next
+                    let is_following =
+                        |k: Option<usize>| k.is_some_and(|k| following.contains(&(k as i16)));
+                    if check_in != Some(CheckInEnum::Output) {
+                        let next = match next_in_match {
+                            Some(k) => usize::try_from(k).ok(),
+                            None => next_char.and_then(|c| self.from.krama_index_of_char(c)),
+                        };
+                        if is_following(next)
+                            && self.prev_krama_matches_input(prev, match_krama, match_start)
+                        {
+                            self.rewrite_last(prev.len(), replace_with, self.to);
+                        }
+                    } else if next_in_match.is_none()
+                        // the output side rule sees whole matches only, not the pieces of one: the
+                        // last one is the `following`
+                        && let Some(last) = self.result.nth_last(0)
+                        && let last = self.to.krama_index_of_text(last)
+                        && is_following(last)
+                        && self.result_ends_with_krama(prev, self.to, 1)
+                    {
+                        self.rewrite_last(prev.len() + 1, replace_with, self.to);
+                        let last = last.map_or(-1, |k| k as i16);
+                        self.result.emit(self.to.krama_text_or_empty(last));
                     }
                 }
                 Rule::DirectReplace {
@@ -225,21 +147,56 @@ where
                     replace_with,
                     replace_text,
                     check_in,
-                } => {
-                    if use_replace == &Some(true) {
+                } if use_replace != Some(true) => {
+                    // a joiner is not added next to one already in the text (the Sinhala
+                    // conjunct ZWJ before a ZWJ, or before a ZWNJ asking for no conjunct)
+                    if next_in_match.is_none()
+                        && matches!(next_char, Some(ZWJ | ZWNJ))
+                        && replace_text.is_some_and(|t| t.ends_with(ZWJ))
+                    {
                         continue;
                     }
-                    self.apply_direct_replace_rule(
-                        *to_replace,
-                        replace_with,
-                        *replace_text,
-                        matches!(check_in, Some(CheckInEnum::Output)),
-                        next_index,
-                        next_in_match,
-                    );
+                    let script_data = match check_in {
+                        Some(CheckInEnum::Output) => self.to,
+                        _ => self.from,
+                    };
+                    let mut groups = to_replace.iter();
+                    if let Some(group) =
+                        groups.find(|group| self.result_ends_with_krama(group, script_data, 0))
+                    {
+                        if let Some(text) = replace_text {
+                            // (a text is not krama specific for a certain script)
+                            self.result.remove_last(group.len());
+                            self.result.emit(text);
+                        } else {
+                            self.rewrite_last(group.len(), replace_with, script_data);
+                        }
+                    }
                 }
+                _ => {}
             }
         }
+    }
+
+    /// Writes the texts of `krama` in place of the last `count` pieces of the result
+    fn rewrite_last(&mut self, count: usize, krama: &[i16], script_data: &ScriptData) {
+        self.result.remove_last(count);
+        for piece in texts_of(krama, script_data) {
+            self.result.emit(piece);
+        }
+    }
+
+    /// Whether the pieces of the result before the last `skipped` ones are the texts of `krama`
+    fn result_ends_with_krama(
+        &self,
+        krama: &[i16],
+        script_data: &ScriptData,
+        skipped: usize,
+    ) -> bool {
+        krama.iter().rev().enumerate().all(|(i, &k)| {
+            let piece = self.result.nth_last(i + skipped);
+            piece.and_then(|t| script_data.krama_index_of_text(t)) == usize::try_from(k).ok()
+        })
     }
 
     /// Whether `prev` (krama indexes) is what was read before the end of the match.
@@ -251,137 +208,18 @@ where
         &self,
         prev: &[i16],
         match_krama: &[i16],
-        match_start: isize,
+        match_start: usize,
     ) -> bool {
-        let mut match_krama_rev = match_krama.iter().rev().filter(|&&k| k >= 0);
-        let mut input_index = match_start;
+        let mut match_krama = match_krama.iter().rev().filter(|&&k| k >= 0);
+        let mut chars_before = self.text.get(..match_start).unwrap_or_default().chars();
         prev.iter().rev().all(|&expected| {
-            if let Some(&got) = match_krama_rev.next() {
-                return got == expected;
-            }
-            input_index -= 1;
-            input_index >= 0
-                && self
-                    .cursor
-                    .peek_at_str(input_index as usize)
-                    .and_then(|s| self.from_script_data.krama_index_of_text(s))
-                    .is_some_and(|got| got == expected as usize)
+            let got = match match_krama.next() {
+                Some(&k) => usize::try_from(k).ok(),
+                None => chars_before
+                    .next_back()
+                    .and_then(|c| self.from.krama_index_of_char(c)),
+            };
+            got.is_some() && got == usize::try_from(expected).ok()
         })
-    }
-
-    /// `replace_prev_krama_keys` checked in the input: `prev` read before, a `following` read next
-    #[allow(clippy::too_many_arguments)]
-    fn apply_prev_krama_rule_on_input(
-        &mut self,
-        prev: &[i16],
-        following: &[i16],
-        replace_with: &[i16],
-        match_start: isize,
-        next_index: isize,
-        match_krama: &[i16],
-        next_in_match: Option<i16>,
-    ) {
-        if match_start < 0 || next_index < 0 {
-            return;
-        }
-        if !self.prev_krama_matches_input(prev, match_krama, match_start) {
-            return;
-        }
-        let next_krama = match next_in_match {
-            Some(next) => Some(next),
-            None => self
-                .cursor
-                .peek_at(next_index as usize)
-                .and_then(|next_ch| {
-                    // char buffer to store utf-8 (no heap allocation)
-                    let mut buf = [0u8; 4];
-                    let next_ch_str = next_ch.encode_utf8(&mut buf);
-                    self.from_script_data
-                        .krama_index_of_text(next_ch_str)
-                        .map(|i| i as i16)
-                }),
-        };
-        if next_krama.is_some_and(|next| following.contains(&next)) {
-            let pieces = self.to_script_data.replace_with_pieces(replace_with);
-            self.result.rewrite_tail_pieces(prev.len(), &pieces);
-        }
-    }
-
-    /// `replace_prev_krama_keys` checked in the output: the last piece is a `following`, `prev`
-    /// is before it
-    fn apply_prev_krama_rule_on_output(
-        &mut self,
-        prev: &[i16],
-        following: &[i16],
-        replace_with: &[i16],
-    ) {
-        let to_script_data = self.to_script_data;
-        let Some(last_piece) = self.result.last_piece() else {
-            return;
-        };
-        let Some(following_idx) = to_script_data.krama_index_of_text(last_piece) else {
-            return;
-        };
-        if !following.contains(&(following_idx as i16)) {
-            return;
-        }
-        let prev_match =
-            to_script_data.match_prev_krama_sequence(|i| self.result.peek_at(i), -2, prev);
-        if prev_match.matched {
-            let last_piece_owned = last_piece.to_owned();
-            let mut pieces = to_script_data.replace_with_pieces(replace_with);
-            pieces.push(last_piece_owned.as_str()); // instead [...pices, last_piece]
-            self.result
-                .rewrite_tail_pieces(prev_match.matched_len + 1, &pieces);
-        }
-    }
-
-    /// `direct_replace`: the end of the result is one of the `to_replace` groups
-    fn apply_direct_replace_rule(
-        &mut self,
-        to_replace: crate::script_data::ToReplace,
-        replace_with: &[i16],
-        replace_text: Option<&'static str>,
-        check_in_output: bool,
-        next_index: isize,
-        next_in_match: Option<i16>,
-    ) {
-        let lookup_data = if check_in_output {
-            self.to_script_data
-        } else {
-            self.from_script_data
-        };
-        // a joiner is not added next to one already in the text (the Sinhala
-        // conjunct ZWJ before a ZWJ, or before a ZWNJ asking for no conjunct)
-        if next_in_match.is_none()
-            && replace_text.is_some_and(|t| t.ends_with(ZWJ))
-            && next_index >= 0
-            && self
-                .cursor
-                .peek_at(next_index as usize)
-                .is_some_and(|c| c == ZWJ || c == ZWNJ)
-        {
-            return;
-        }
-
-        for search_group in to_replace.iter() {
-            if search_group.iter().any(|&n| n < 0) {
-                continue;
-            }
-            let matched =
-                lookup_data.match_prev_krama_sequence(|i| self.result.peek_at(i), -1, search_group);
-            if !matched.matched {
-                continue;
-            }
-            if let Some(replace_text) = replace_text {
-                self.result
-                    .rewrite_tail_pieces(matched.matched_len, slice::from_ref(&replace_text));
-            } else {
-                let pieces = lookup_data.replace_with_pieces(replace_with);
-                self.result
-                    .rewrite_tail_pieces(matched.matched_len, &pieces);
-            }
-            return;
-        }
     }
 }
