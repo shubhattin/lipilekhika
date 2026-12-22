@@ -1,4 +1,4 @@
-//! The streaming fast paths: plain transliterations (no custom rules, not Tamil-Extended, no
+//! The streaming fast paths: plain transliterations (no custom rules, not from Tamil-Extended, no
 //! Sinhala conjunct-enabling halant) read the UTF-8 input and write the output directly, with no
 //! char table of the input and no context object. They are tested against the generic path
 //! (`transliterate_text_core_with`), which stays the reference of the behaviour.
@@ -14,9 +14,10 @@
 
 use super::helpers::{
     OM_KRAMA_INDEX, PrevContextBuilder, ZWJ, ZWNJ, decode_utf8_brahmic_unchecked,
-    decode_utf8_unchecked, is_fully_read_krama, is_latin_combining_mark, is_vedic_svara_tail,
-    is_word_char, with_tail,
+    decode_utf8_unchecked, is_fully_read_krama, is_latin_combining_mark,
+    is_ta_ext_superscript_tail, is_vedic_svara_tail, is_word_char, with_tail,
 };
+use crate::ScriptListEnum;
 use crate::script_data::usual_chars::{self as usual, UsualChars};
 use crate::script_data::{
     CharIndexTable, CompactMapEntry, DIRECT_KRAMA_FLAG, KramaKind, KramaMeta, ListKind, MapTable,
@@ -158,6 +159,20 @@ impl Out {
             core::ptr::copy_nonoverlapping(text.as_ptr(), self.at, text.len());
             self.at = self.at.add(text.len());
         }
+    }
+
+    /// Whether the text ends with a Tamil-Extended superscript (² ³ ⁴)
+    #[inline(always)]
+    fn ends_with_superscript(&self) -> bool {
+        // SAFETY: the first `len` bytes were written, a superscript has at least two.
+        self.len() >= 2
+            && unsafe {
+                match (*self.at.sub(2), *self.at.sub(1)) {
+                    (0xC2, 0xB2 | 0xB3) => true,             // ² ³
+                    (0x81, 0xB4) => *self.at.sub(3) == 0xE2, // ⁴ (0x81 is not the first byte of a char)
+                    _ => false,
+                }
+            }
     }
 
     /// The text of a krama. `ROOM` bytes are free after it if they were before the step.
@@ -364,6 +379,40 @@ impl UsualChar {
     }
 }
 
+/// To Tamil-Extended, after an item of the kind `kind` was written from the byte `start` on, by
+/// value (see the module docs): if a superscript is before it, a mAtrA / halant or a Vedic svara
+/// goes before the superscript, and of a mAtrA which starts with the halant (்ரு²) only that.
+#[inline(never)]
+fn move_before_superscript(out: Out, start: usize, kind: u32, halant: ShortText) -> Out {
+    // (the bytes written are the ones of a `String` until it is put together again)
+    let mut text = out.into_string();
+    let superscript_at = text.get(..start).and_then(|before| {
+        let last = before.chars().next_back();
+        let is_superscript = is_ta_ext_superscript_tail(last);
+        is_superscript.then(|| start - last.map_or(0, char::len_utf8))
+    });
+    if let Some(superscript_at) = superscript_at
+        && let Some(item) = text.get(start..)
+        && !item.is_empty()
+    {
+        let halant_len = halant.len as usize;
+        let halant = &halant.word.to_le_bytes()[..halant_len];
+        let is_halant_first = item.as_bytes().starts_with(halant);
+        let moved = if is_halant_first && (kind == MATRA || item.len() == halant_len) {
+            halant_len
+        } else if kind == MATRA || is_vedic_svara_tail(item.chars().next_back()) {
+            item.len()
+        } else {
+            0
+        };
+        // SAFETY: whole chars change places.
+        unsafe {
+            text.as_bytes_mut()[superscript_at..start + moved].rotate_left(start - superscript_at);
+        }
+    }
+    Out::of(&mut ManuallyDrop::new(text.into_bytes()))
+}
+
 /// Whether `next` can make a longer text with the character of `item`, or `item` is one for the
 /// general step (`slow_bits`)
 #[inline(always)]
@@ -372,6 +421,24 @@ fn is_unusual(item: u32, next: usize, slow_bits: u32) -> bool {
     (next == item & usual::NEXT_0_MASK)
         | (next == item >> usual::NEXT_1_SHIFT & 0xff)
         | (item & (slow_bits | (next << 18 & usual::NEXT_NO_INDEX)) != 0)
+}
+
+/// The kind of the last one of the kramas `krama`
+fn last_kind(script_data: &ScriptData, krama: &[i16]) -> u32 {
+    let last = krama.last().map_or(-1, |&k| k);
+    let km = script_data.krama_meta.get(last as usize);
+    km.map_or(0, |km| km.kind_tag())
+}
+
+/// The loops have a copy for this target, so that the others do not look for a superscript after
+/// every item. With the `compact-data` feature there is only that copy, which checks what the
+/// target is.
+fn may_be_tamil_ext(script_data: &ScriptData) -> bool {
+    cfg!(feature = "compact-data") || is_tamil_ext(script_data)
+}
+
+fn is_tamil_ext(script_data: &ScriptData) -> bool {
+    ScriptListEnum::from_id(script_data.script_id) == Some(ScriptListEnum::TamilExtended)
 }
 
 /// The texts of the kramas `krama` (`-1` has none), by value (see the module docs)
@@ -391,8 +458,32 @@ fn put_kramas(mut out: Out, to_script_data: &ScriptData, krama: &[i16]) -> Out {
 /// Plain Brahmic -> Brahmic (`TO_OTHER = false`: one item after the other, no context) and
 /// Brahmic -> Other (`TO_OTHER = true`: the inherent vowel `schwa` is written after a vyanjana
 /// without a mAtrA / halant; not with the preserve specific chars option).
-#[inline(never)]
+///
+/// To Tamil-Extended the loop of the usual characters stops after a superscript, the general step
+/// writes the next item (see [`move_before_superscript`]).
 pub(super) fn transliterate_from_brahmic_fast<const TO_OTHER: bool>(
+    text: &str,
+    from_script_data: &ScriptData,
+    to_script_data: &ScriptData,
+    use_native_numerals: bool,
+    out: String,
+) -> String {
+    let transliterate = if !TO_OTHER && may_be_tamil_ext(to_script_data) {
+        from_brahmic::<TO_OTHER, true>
+    } else {
+        from_brahmic::<TO_OTHER, false>
+    };
+    transliterate(
+        text,
+        from_script_data,
+        to_script_data,
+        use_native_numerals,
+        out,
+    )
+}
+
+#[inline(never)]
+fn from_brahmic<const TO_OTHER: bool, const MAY_BE_TAMIL_EXT: bool>(
     text: &str,
     from_script_data: &ScriptData,
     to_script_data: &ScriptData,
@@ -413,6 +504,7 @@ pub(super) fn transliterate_from_brahmic_fast<const TO_OTHER: bool>(
     let dead_consonant_sign = from_script_data
         .dead_consonant_sign_index
         .unwrap_or(usize::MAX);
+    let is_tamil_ext = MAY_BE_TAMIL_EXT && is_tamil_ext(to_script_data);
     let mut base = base::NONE;
     let usual: &UsualChars = from_script_data.usual_chars();
     let slow_bits = if use_native_numerals {
@@ -428,8 +520,9 @@ pub(super) fn transliterate_from_brahmic_fast<const TO_OTHER: bool>(
     // is read and only advance by whole chars, so they are char boundaries of `text`. `ROOM`
     // bytes are free at the start of a step. The indexes come from the tables of the scripts.
     while pos < len {
+        let after_superscript = is_tamil_ext && out.ends_with_superscript();
         // The usual characters, while the 4 bytes of one and of the next can be read
-        if pos + 8 <= len {
+        if pos + 8 <= len && !after_superscript {
             let mut c = unsafe { UsualChar::read(bytes.as_ptr().add(pos), usual.block_key) };
             while pos + 8 <= len {
                 let item = unsafe { *usual.items.get_unchecked(c.index) };
@@ -452,10 +545,17 @@ pub(super) fn transliterate_from_brahmic_fast<const TO_OTHER: bool>(
                 }
                 pos += c.len;
                 c = next;
+                if is_tamil_ext && out.ends_with_superscript() {
+                    break;
+                }
+            }
+            if is_tamil_ext && out.ends_with_superscript() {
+                continue;
             }
         }
 
         out.make_room(ROOM);
+        let start = out.len();
         let b0 = unsafe { *bytes.get_unchecked(pos) };
         let (ch, ch_len, raw);
         if b0 < 0x80 {
@@ -555,6 +655,10 @@ pub(super) fn transliterate_from_brahmic_fast<const TO_OTHER: bool>(
                 }
                 if has_output {
                     out = put_kramas(out, to_script_data, krama);
+                    if after_superscript {
+                        let kind = last_kind(to_script_data, krama);
+                        out = move_before_superscript(out, start, kind, to_script_data.joiner);
+                    }
                 } else {
                     out.put_str(map.text(index));
                 }
@@ -574,7 +678,11 @@ pub(super) fn transliterate_from_brahmic_fast<const TO_OTHER: bool>(
             unsafe { out.put_short_if(schwa, owes_schwa) };
             base = base::after(base, kind, from_km.is_nuqta());
         }
-        unsafe { out.put_krama(kramas, kramas.get(krama_index)) };
+        let km = unsafe { kramas.get(krama_index) };
+        unsafe { out.put_krama(kramas, km) };
+        if after_superscript {
+            out = move_before_superscript(out, start, km.kind_tag(), to_script_data.joiner);
+        }
     }
 
     if TO_OTHER && base != base::NONE {
@@ -766,6 +874,9 @@ unsafe fn longest_match(
 struct Joiner {
     halant: ShortText,
     include_inherent_vowel: bool,
+    /// The script is Tamil-Extended: every item but the usual ones is written by the general
+    /// functions ([`emit_other_match`], [`emit_sign`]), see [`move_before_superscript`]
+    is_tamil_ext: bool,
 }
 
 /// An item to write in a brahmic script (the general case, see [`Joiner::join`])
@@ -779,9 +890,18 @@ struct Item<'a> {
     is_nuqta: bool,
     /// longer keys start with this one (typing)
     has_next: bool,
+    /// typing into Tamil-Extended: it ends with a superscript, a Vedic svara typed next goes
+    /// before that (the context is kept for it)
+    ends_with_superscript: bool,
 }
 
 impl Joiner {
+    /// [`move_before_superscript`] of the halant or mAtrA written from `start` on
+    fn move_sign(self, out: &mut Out, start: usize) {
+        let Out { start: s, at, end } = *out;
+        *out = move_before_superscript(Out { start: s, at, end }, start, MATRA, self.halant);
+    }
+
     /// Whether the vyanjana before the item takes a halant (the item is not its vowel)
     #[inline(always)]
     fn owes_halant(
@@ -807,6 +927,7 @@ impl Joiner {
         item: &Item,
     ) -> bool {
         out.make_room(ROOM);
+        let start = out.len();
         if item.kind == Some(ListKind::Anya) {
             prev.clear_if_vyanjana_matra();
         }
@@ -825,7 +946,13 @@ impl Joiner {
             // SAFETY: `ROOM` bytes are free.
             unsafe { out.put_short_if(self.halant, true) };
         }
-        if TYPING_MODE && !item.has_next && item.kind != Some(ListKind::Vyanjana) {
+        if self.is_tamil_ext {
+            self.move_sign(out, start);
+        }
+        let keeps_context =
+            self.is_tamil_ext && (item.ends_with_superscript || out.ends_with_superscript());
+        if TYPING_MODE && !item.has_next && item.kind != Some(ListKind::Vyanjana) && !keeps_context
+        {
             prev.clear();
         } else {
             prev.push_item(item.kind, item.is_nuqta);
@@ -890,6 +1017,7 @@ fn emit_other_match<const TYPING_MODE: bool>(
         is_halant: false,
         is_nuqta: false,
         has_next: entry.has_next(),
+        ends_with_superscript: false,
     };
 
     if TYPING_MODE
@@ -939,6 +1067,11 @@ fn emit_other_match<const TYPING_MODE: bool>(
     if entry.krama_kind() == KramaKind::HasOutput {
         item.is_halant = krama.len() == 1 && first.is_halant();
         item.kind = entry.fallback_list_kind;
+        item.ends_with_superscript = joiner.is_tamil_ext
+            && krama.last().is_some_and(|&k| {
+                let text = to_script_data.krama_text_or_empty(k);
+                is_ta_ext_superscript_tail(text.chars().next_back())
+            });
     }
     if item.kind.is_none() {
         item.kind = first.kind();
@@ -951,13 +1084,18 @@ fn emit_other_match<const TYPING_MODE: bool>(
         item.text = halant;
     }
     if !joiner.join::<TYPING_MODE>(&mut out, &mut prev, kramas, &item) {
+        let start = out.len();
         out = put_kramas(out, to_script_data, krama);
+        if joiner.is_tamil_ext {
+            let kind = last_kind(to_script_data, krama);
+            out = move_before_superscript(out, start, kind, joiner.halant);
+        }
     }
     (out, prev)
 }
 
 /// A char read in the krama texts (Step 2) that [`transliterate_other_to_brahmic_fast`] does not
-/// write itself: the halant, the nuqta or a mAtrA of the target script
+/// write itself: the halant, the nuqta or a mAtrA of the target script (to Tamil-Extended any)
 #[inline(never)]
 fn emit_sign<const TYPING_MODE: bool>(
     mut out: Out,
@@ -977,11 +1115,16 @@ fn emit_sign<const TYPING_MODE: bool>(
         is_halant: ch == to_script_data.halant_char,
         is_nuqta: ch == to_script_data.nuqta_char,
         has_next: false,
+        ends_with_superscript: false,
     };
     if !joiner.join::<TYPING_MODE>(&mut out, &mut prev, kramas, &item) {
         out.make_room(ROOM);
+        let start = out.len();
         // SAFETY: `ROOM` bytes are free.
         unsafe { out.put_krama(kramas, km) };
+        if joiner.is_tamil_ext {
+            out = move_before_superscript(out, start, km.kind_tag(), joiner.halant);
+        }
     }
     (out, prev)
 }
@@ -996,13 +1139,48 @@ fn emit_sign<const TYPING_MODE: bool>(
 /// - `TRACK_CHECKPOINT`: returns the checkpoint before the last token of `text`. A token is read
 ///   only from the text from its start (the longest match never looks back), and a vowel
 ///   retraction (`kAUM`) happens on a prefix of the match, so the next key can only change the
-///   last token: a match which got to the end of the text is the last token.
-#[inline(never)]
+///   last token: a match which got to the end of the text is the last token. (Tamil-Extended: a
+///   sign goes before a superscript already written, the checkpoint is not moved past one.)
 #[allow(clippy::too_many_arguments)]
+#[inline]
 pub(crate) fn transliterate_other_to_brahmic_fast<
     const TYPING_MODE: bool,
     const TRACK_CHECKPOINT: bool,
     const DEFAULT_OPTS: bool,
+>(
+    text: &str,
+    start_pos: usize,
+    start_prev_ctx: PrevContextBuilder,
+    from_script_data: &ScriptData,
+    to_script_data: &ScriptData,
+    use_native_numerals: bool,
+    include_inherent_vowel: bool,
+    out: String,
+) -> (String, CheckpointResult) {
+    let transliterate = if may_be_tamil_ext(to_script_data) {
+        other_to_brahmic::<TYPING_MODE, TRACK_CHECKPOINT, DEFAULT_OPTS, true>
+    } else {
+        other_to_brahmic::<TYPING_MODE, TRACK_CHECKPOINT, DEFAULT_OPTS, false>
+    };
+    transliterate(
+        text,
+        start_pos,
+        start_prev_ctx,
+        from_script_data,
+        to_script_data,
+        use_native_numerals,
+        include_inherent_vowel,
+        out,
+    )
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn other_to_brahmic<
+    const TYPING_MODE: bool,
+    const TRACK_CHECKPOINT: bool,
+    const DEFAULT_OPTS: bool,
+    const MAY_BE_TAMIL_EXT: bool,
 >(
     text: &str,
     start_pos: usize,
@@ -1028,7 +1206,9 @@ pub(crate) fn transliterate_other_to_brahmic_fast<
     let joiner = Joiner {
         halant: to_script_data.joiner,
         include_inherent_vowel: !DEFAULT_OPTS && include_inherent_vowel,
+        is_tamil_ext: MAY_BE_TAMIL_EXT && is_tamil_ext(to_script_data),
     };
+    let is_tamil_ext = MAY_BE_TAMIL_EXT && joiner.is_tamil_ext;
     let halant_char = to_script_data.halant_char;
     let nuqta_char = to_script_data.nuqta_char;
 
@@ -1062,6 +1242,7 @@ pub(crate) fn transliterate_other_to_brahmic_fast<
         // The usual ASCII characters (one-shot), while there is one after it
         while let Some(items) = usual_items
             && pos + 1 < len
+            && !(is_tamil_ext && out.ends_with_superscript())
         {
             let ch = unsafe { *bytes.get_unchecked(pos) };
             let next = unsafe { *bytes.get_unchecked(pos + 1) };
@@ -1096,7 +1277,8 @@ pub(crate) fn transliterate_other_to_brahmic_fast<
             break;
         }
 
-        if TRACK_CHECKPOINT {
+        let after_superscript = is_tamil_ext && out.ends_with_superscript();
+        if TRACK_CHECKPOINT && !after_superscript {
             checkpoint = TypingCheckpoint {
                 in_pos: pos,
                 out_len: out.len(),
@@ -1150,6 +1332,7 @@ pub(crate) fn transliterate_other_to_brahmic_fast<
                 || m.entry.fallback_list_kind.is_some()
                 || (TYPING_MODE && m.entry.custom_back_ref >= 0)
                 || km.kind_tag() == MATRA
+                || is_tamil_ext
             {
                 let match_text = unsafe { text.get_unchecked(pos..m.end) };
                 (out, prev) = emit_other_match::<TYPING_MODE>(
@@ -1170,6 +1353,7 @@ pub(crate) fn transliterate_other_to_brahmic_fast<
             km = unsafe { kramas.get((raw & !DIRECT_KRAMA_FLAG) as usize) };
             (has_next, is_halant) = (false, false);
             if km.kind_tag() == MATRA
+                || is_tamil_ext
                 || (ch_len > 1 && (ch as u32 == halant_char || ch as u32 == nuqta_char))
             {
                 let text = unsafe { text.get_unchecked(pos..pos + ch_len) };
@@ -1184,8 +1368,17 @@ pub(crate) fn transliterate_other_to_brahmic_fast<
             let owes = !joiner.include_inherent_vowel
                 && prev.last_is_vyanjana()
                 && ch as u32 != halant_char;
+            let start = out.len();
             unsafe { out.put_short_if(joiner.halant, owes) };
-            prev.clear();
+            if after_superscript {
+                joiner.move_sign(&mut out, start);
+            }
+            if after_superscript && !use_native_numerals && b0.is_ascii_digit() {
+                // (the context is kept for a Vedic svara typed after a superscript)
+                prev.push_tag(0, false);
+            } else {
+                prev.clear();
+            }
             if b0 < 0x80 {
                 unsafe { out.put_ascii(b0) };
             } else {
@@ -1214,7 +1407,11 @@ pub(crate) fn transliterate_other_to_brahmic_fast<
     }
     if !joiner.include_inherent_vowel && prev.last_is_vyanjana() {
         out.make_room(ROOM);
+        let start = out.len();
         unsafe { out.put_short_if(joiner.halant, true) };
+        if is_tamil_ext {
+            joiner.move_sign(&mut out, start);
+        }
     }
 
     (

@@ -652,10 +652,9 @@ pub fn transliterate_text_core_with(
         || (*to_script == ScriptListEnum::Sinhala
             && trans_options.all_to_sinhala_use_conjunct_enabling_halant);
 
-    // Fast paths for plain transliterations without custom rules or Tamil-Extended reordering:
+    // Fast paths for plain transliterations without custom rules, not from Tamil-Extended:
     // zero cursor allocation, direct UTF-8 streaming, and mode-specialized inner loops.
-    if !track_result_pieces && !is_script_tamil_ext(from_script) && !is_script_tamil_ext(to_script)
-    {
+    if !track_result_pieces && !is_script_tamil_ext(from_script) {
         match mode {
             ContextMode::None
                 if matches!(from_script_data, ScriptData::Brahmic { .. })

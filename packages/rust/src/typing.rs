@@ -138,7 +138,7 @@ pub struct TypingContext {
     to_script_data: &'static ScriptData,
     trans_options: CustomOptions,
     custom_rules: Vec<crate::script_data::Rule>,
-    /// `None`: the generic core (Tamil-Extended, `Normal`, custom rules)
+    /// `None`: the generic core (`Normal`, custom rules)
     fast_path: Option<TypingFastPath>,
     /// With a fast path: where the transliteration of the next key resumes. `curr_input` before
     /// `in_pos` gave `curr_output[..out_len]`, which the next key does not change, so only the
@@ -166,9 +166,7 @@ impl TypingContext {
 
         let resolved = resolve_transliteration_rules(from_script_data, to_script_data, None);
 
-        let fast_path = if !resolved.custom_rules.is_empty()
-            || typing_script == ScriptListEnum::TamilExtended
-        {
+        let fast_path = if !resolved.custom_rules.is_empty() {
             None
         } else {
             match to_script_data {
@@ -420,7 +418,12 @@ impl TypingContext {
             self.clear_context();
         }
 
-        self.curr_input.push(ch);
+        self.curr_input.push(match ch {
+            // the typing aliases of the Vedic svaras (`apply_typing_input_aliases`)
+            '\'' if self.typing_script == ScriptListEnum::TamilExtended => '↑',
+            '_' if self.typing_script == ScriptListEnum::TamilExtended => '↓',
+            _ => ch,
+        });
         self.curr_input_length += 1;
 
         let (to_delete_chars_count, context_length) = match self.fast_path {
