@@ -7,7 +7,7 @@ use foldhash::fast::RandomState as IndexMapHasher;
 use indexmap::IndexMap as IndexMapImpl;
 use serde::{Deserialize, Serialize};
 
-use super::blob::{Overflow, Pools};
+use super::store::{Columns, Overflow};
 
 type IndexMap<K, V> = IndexMapImpl<K, V, IndexMapHasher>;
 
@@ -324,18 +324,15 @@ pub struct TextToKramaMap {
     pub has_next: bool,
 }
 
-/// `text_to_krama_map` / `typing_text_to_krama_map` of a script, read in place.
+/// `text_to_krama_map` / `typing_text_to_krama_map` of a script.
 ///
 /// The hot fields of an entry are in `compact` ([`CompactMapEntry`]), the key and the `krama`
 /// list in columns of their own.
 #[derive(Debug, Clone, Copy)]
 pub struct MapTable {
     pub(super) compact: &'static [CompactMapEntry],
-    pub(super) text_off: &'static [u16],
-    pub(super) text_len: &'static [u8],
-    pub(super) krama: &'static [u16],
+    pub(super) columns: Columns,
     pub(crate) overflow: Overflow,
-    pub(super) pools: &'static Pools,
 }
 
 impl MapTable {
@@ -352,20 +349,13 @@ impl MapTable {
     /// The key of entry `i`
     #[inline(always)]
     pub fn text(&self, i: usize) -> &'static str {
-        // SAFETY: the columns of a `MapTable` are only built by `blob::load`, which checked every
-        // `(text_off, text_len)` pair (`check_texts`).
-        unsafe {
-            self.pools
-                .map_text(self.text_off[i] as usize, self.text_len[i] as usize)
-        }
+        self.columns.text(i)
     }
 
     /// The `krama` list of entry `i`
     #[inline(always)]
     pub fn krama(&self, i: usize) -> Option<&'static [i16]> {
-        // SAFETY: the columns of a `MapTable` are only built by `blob::load`, which checked every
-        // `map_krama` value (`check_texts`).
-        unsafe { self.pools.map_krama(self.krama[i]) }
+        self.columns.krama(i)
     }
 
     #[inline(always)]

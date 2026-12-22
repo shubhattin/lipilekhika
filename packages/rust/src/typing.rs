@@ -731,7 +731,7 @@ pub fn get_script_typing_data_map(typing_script: Script) -> ScriptTypingDataMap 
     let mut multi_krama_keys: Vec<TypingDataMapItem> = Vec::new();
 
     // Populate mappings from typing_text_to_krama_map
-    for item in script_data.typing_text_to_krama_map.iter() {
+    for item in script_data.typing_map().iter() {
         let normal_text_map = item.text;
         typing_map_texts.insert(normal_text_map);
         if normal_text_map.is_empty() {

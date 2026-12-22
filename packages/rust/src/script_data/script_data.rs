@@ -4,42 +4,37 @@ use once_cell::race::OnceBox;
 
 use crate::scripts::ScriptListEnum;
 
-use super::blob::{CustomChars, get_lipi_data, hash_lookup};
-use super::char_table::{CharIndexTable, CharIndexTableU8, DIRECT_KRAMA_FLAG};
+use super::char_table::{CharIndexTable, DIRECT_KRAMA_FLAG};
 use super::schema::{KramaMeta, ListKind, MapTable, ShortText};
+use super::store::{self, CustomChars, KramaChars, TextIndex, TypingRef};
 use super::usual_chars::UsualChars;
 
-/// The data of a script, read in place from the embedded `lipi_data.bin` (see `blob.rs`):
-/// every field is a view of it, the lookup tables included (built ahead of time by
-/// `lipi_data_bin.ts`).
+/// The data of a script: every field is a view of the embedded `lipi_data.bin`, the lookup tables
+/// included (see `blob.rs`), or of the memory it was decoded into on the first use of the script
+/// (`compact.rs`, with the `compact-data` feature).
 #[derive(Debug)]
 pub struct CommonScriptAttr {
     pub script_name: &'static str,
     pub script_id: u8,
     pub text_to_krama_map: MapTable,
-    pub typing_text_to_krama_map: MapTable,
+    /// `typing_text_to_krama_map` and its characters, see [`ScriptData::typing_map`]
+    pub(super) typing: TypingRef,
     pub custom_script_chars_arr: CustomChars,
 
-    pub krama_text_char_lookup: CharIndexTableU8,
+    pub krama_text_char_lookup: KramaChars,
     /// Combined single-char lookup for non-typing transliteration (also serves map-only lookups):
     /// - `0..DIRECT_KRAMA_FLAG`: index in `text_to_krama_map`
     /// - `DIRECT_KRAMA_FLAG..SKIP_CHAR_TAG`: direct index in `krama_text_arr` (low 15 bits)
     /// - `SKIP_CHAR_TAG`: passthrough skip char
     /// - `EMPTY`: not present in either table
     pub combined_char_lookup: CharIndexTable,
-    /// Combined single-char lookup for typing mode (`Normal -> self`):
-    /// - `0..DIRECT_KRAMA_FLAG`: index in `typing_text_to_krama_map`
-    /// - `DIRECT_KRAMA_FLAG..SKIP_CHAR_TAG`: direct index in `Normal`'s `krama_text_arr`
-    /// - `SKIP_CHAR_TAG`: passthrough skip char
-    /// - `EMPTY`: not present in either table
-    pub typing_combined_char_lookup: CharIndexTable,
     /// text -> first index, of the texts of more than one character (or none): one character
     /// is looked up in the char tables
-    pub(super) krama_hash: &'static [u8],
-    pub(super) map_hash: &'static [u8],
-    pub(super) typing_hash: &'static [u8],
+    pub(super) krama_index: TextIndex,
+    pub(super) map_index: TextIndex,
+    pub(super) typing_index: TextIndex,
     /// text -> first index, of all the texts
-    pub(super) custom_hash: &'static [u8],
+    pub(super) custom_index: TextIndex,
 
     /// Index in `text_to_krama_map` of a sign written as a consonant + halant (the Tamil
     /// anusvAra ம்). Where the sign cannot be it is that consonant + halant.
@@ -98,15 +93,31 @@ fn single_char(text: &str) -> Option<char> {
 }
 
 impl ScriptData {
-    /// Returns the data of `script` (all scripts are checked and viewed together on first use).
+    /// Returns the data of `script` (made ready on its first use).
     #[inline]
     pub fn get_script_data(script: &ScriptListEnum) -> &'static ScriptData {
-        &get_lipi_data().script_data[*script as usize]
+        store::get_script_data(*script as usize)
     }
 
     #[inline]
     pub fn is_brahmic(&self) -> bool {
         matches!(self, ScriptData::Brahmic { .. })
+    }
+
+    /// `typing_text_to_krama_map`: the keys typed for this script
+    #[inline(always)]
+    pub fn typing_map(&self) -> &MapTable {
+        &self.typing.get().map
+    }
+
+    /// Combined single-char lookup for typing mode (`Normal -> self`):
+    /// - `0..DIRECT_KRAMA_FLAG`: index in `typing_text_to_krama_map`
+    /// - `DIRECT_KRAMA_FLAG..SKIP_CHAR_TAG`: direct index in `Normal`'s `krama_text_arr`
+    /// - `SKIP_CHAR_TAG`: passthrough skip char
+    /// - `EMPTY`: not present in either table
+    #[inline(always)]
+    pub fn typing_chars(&self) -> &CharIndexTable {
+        &self.typing.get().chars
     }
 
     /// The action table of the usual characters when reading this script (not for typing)
@@ -137,12 +148,12 @@ impl ScriptData {
         match single_char(text) {
             Some(ch) => self.text_to_krama_map_char_index(ch, use_typing_map),
             None => {
-                let (map, hash) = if use_typing_map {
-                    (&self.typing_text_to_krama_map, self.typing_hash)
+                let (map, index) = if use_typing_map {
+                    (self.typing_map(), self.typing_index)
                 } else {
-                    (&self.text_to_krama_map, self.map_hash)
+                    (&self.text_to_krama_map, self.map_index)
                 };
-                hash_lookup(hash, text, |i| map.text(i))
+                index.find(text, map.len(), |i| map.text(i))
             }
         }
     }
@@ -150,7 +161,7 @@ impl ScriptData {
     #[inline]
     pub fn text_to_krama_map_char_index(&self, ch: char, use_typing_map: bool) -> Option<usize> {
         let v = if use_typing_map {
-            self.typing_combined_char_lookup.get_raw(ch)
+            self.typing_chars().get_raw(ch)
         } else {
             self.combined_char_lookup.get_raw(ch)
         };
@@ -159,7 +170,8 @@ impl ScriptData {
 
     pub fn custom_script_char_index_of_text(&self, text: &str) -> Option<usize> {
         let customs = self.custom_script_chars_arr;
-        hash_lookup(self.custom_hash, text, |i| customs.text(i))
+        self.custom_index
+            .find(text, customs.len(), |i| customs.text(i))
     }
 
     /// The first index of `text` in `krama_text_arr`
@@ -167,7 +179,9 @@ impl ScriptData {
     pub fn krama_index_of_text(&self, text: &str) -> Option<usize> {
         match single_char(text) {
             Some(ch) => self.krama_text_char_lookup.get(ch),
-            None => hash_lookup(self.krama_hash, text, |i| self.krama_text_static(i)),
+            None => self
+                .krama_index
+                .find(text, self.krama_meta.len(), |i| self.krama_text_static(i)),
         }
     }
 
@@ -220,7 +234,7 @@ mod tests {
             }
             for typing in [false, true] {
                 let map = if typing {
-                    data.typing_text_to_krama_map
+                    *data.typing_map()
                 } else {
                     data.text_to_krama_map
                 };

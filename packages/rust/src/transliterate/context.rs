@@ -132,7 +132,7 @@ where
             from_script_data
         };
         let text_to_krama_map = if use_typing_map {
-            to_script_data.typing_text_to_krama_map
+            *to_script_data.typing_map()
         } else {
             from_script_data.text_to_krama_map
         };

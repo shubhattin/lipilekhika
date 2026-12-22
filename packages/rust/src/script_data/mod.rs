@@ -1,21 +1,25 @@
-mod blob;
 mod char_table;
+// Where the script data comes from: `lipi_data.bin`, read in place, or with the `compact-data`
+// feature the compact text, decoded on first use. Both have the same items.
 mod custom_options;
 mod schema;
 #[allow(clippy::module_inception)]
 mod script_data;
 mod script_list;
+#[cfg_attr(not(feature = "compact-data"), path = "blob.rs")]
+#[cfg_attr(feature = "compact-data", path = "compact.rs")]
+mod store;
 pub mod usual_chars;
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
-pub use blob::{Rule, ToReplace};
 pub use char_table::{CharIndexTable, DIRECT_KRAMA_FLAG, SKIP_CHAR_TAG};
 pub use custom_options::*;
 pub use schema::*;
 pub use script_data::ScriptData;
 pub use script_list::*;
+pub use store::{Rule, ToReplace};
 
 use crate::scripts::Script;
 

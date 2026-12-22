@@ -2,6 +2,7 @@ const BLOCK_BITS: u32 = 7;
 pub(super) const BLOCK_SIZE: usize = 1 << BLOCK_BITS;
 const BLOCK_MASK: usize = BLOCK_SIZE - 1;
 pub const EMPTY: u16 = u16::MAX;
+#[cfg(not(feature = "compact-data"))]
 pub const EMPTY_U8: u8 = u8::MAX;
 /// Tag in `combined_char_lookup` for passthrough skip characters (`' '`, `'\n'`, `,`, etc.).
 pub const SKIP_CHAR_TAG: u16 = u16::MAX - 1;
@@ -63,6 +64,14 @@ impl CharIndexTable {
         }
     }
 
+    /// The index of `ch` in a table of plain indexes
+    #[cfg(feature = "compact-data")]
+    #[inline(always)]
+    pub fn get(&self, ch: char) -> Option<usize> {
+        let v = self.get_raw(ch);
+        (v != EMPTY).then_some(v as usize)
+    }
+
     /// [`Self::get_raw`] of an ASCII char
     #[inline(always)]
     pub fn get_ascii(&self, byte: u8) -> u16 {
@@ -85,6 +94,7 @@ impl CharIndexTable {
 
 /// Compact `char -> u8` lookup (`EMPTY_U8` = absent), used for `krama_chars` and
 /// large trie overflow transition tables.
+#[cfg(not(feature = "compact-data"))]
 #[derive(Debug, Clone, Copy)]
 pub struct CharIndexTableU8 {
     pub(super) ascii: &'static [u8; BLOCK_SIZE],
@@ -94,6 +104,7 @@ pub struct CharIndexTableU8 {
     pub(super) extra_vals: &'static [u8],
 }
 
+#[cfg(not(feature = "compact-data"))]
 impl CharIndexTableU8 {
     #[inline(never)]
     fn get_extra(&self, c: u32) -> u8 {

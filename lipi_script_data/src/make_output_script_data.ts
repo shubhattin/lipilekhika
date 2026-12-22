@@ -28,7 +28,7 @@ import { execSync } from 'child_process';
 import { BMP_CODE_LAST_INDEX, LEAD_SURROGATE_RANGE } from './utils/non_bmp';
 import { type TransOptionsType, CustomOptionsInput } from './custom_options_input';
 import { ALTERNATE_TO_SCRIPT_MAP } from './lang_list/script_normalization';
-import { encodeLipiData } from './lipi_data_bin';
+import { CHECK_IN, SCRIPT_TYPES, encodeLipiData } from './lipi_data_bin';
 import {
   lang_list_obj,
   script_list_obj,
@@ -1150,14 +1150,7 @@ function write_lipi_data_bin() {
     path.resolve(PACKAGES_DIR, 'rust/src/generated/lipi_data.bin'),
     path.resolve(PACKAGES_DIR, 'go/lipilekhika/data/lipi_data.bin')
   ]) {
-    const rel = path.relative(PACKAGES_DIR, target);
-    if (fs.existsSync(target) && Buffer.from(bin).equals(fs.readFileSync(target))) {
-      console.log(`unchanged  ${rel}`);
-      continue;
-    }
-    fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.writeFileSync(target, bin);
-    console.log(chalk.green(`updated    ${rel}`));
+    write_if_changed(target, bin);
   }
 }
 
@@ -1400,8 +1393,13 @@ function write_js_script_data() {
       })
       .join(',');
 
-  // 3. Encode each script as "flags;baseHex;tmRef;kramaStr;mapStr"
+  // 3. Encode each script as "flags baseHex tmRef kramaStr mapStr"
   const scriptLines: string[] = [];
+  const typingMapNames = Object.keys(typingMaps).sort();
+  /** a typing map in `script_data.txt`: its index in `typingMapNames`, not its name */
+  const typingMapIndex = (name: string) => (name ? String(typingMapNames.indexOf(name)) : '');
+  const rustScriptLines = new Map<string, string>();
+  const rustTypingMapLines: string[] = [];
   for (const s of scripts) {
     const flags = s.script_type === 'other' ? 0 : s.schwa_property ? 2 : 1;
     const base = scriptBase[s.script_name] ?? 0;
@@ -1435,12 +1433,15 @@ function write_js_script_data() {
       ','
     );
     const mapStr = encodeMapEntries(compactMap, base);
-    const encoded = `${flags} ${base ? base.toString(16) : ''} ${s.typing_map_ref ?? ''} ${kramaStr} ${mapStr}`;
+    const encode = (typing_map_ref: string) =>
+      `${flags} ${base ? base.toString(16) : ''} ${typing_map_ref} ${kramaStr} ${mapStr}`;
+    const encoded = encode(s.typing_map_ref ?? '');
+    rustScriptLines.set(s.script_name, encode(typingMapIndex(s.typing_map_ref ?? '')));
     scriptLines.push(`  ${JSON.stringify(s.script_name)}: ${js_string_literal(encoded)}`);
   }
 
   // 4. Delta-encode shared typing maps against their best subset parent + attach custom_script_chars_arr
-  const tmNames = Object.keys(typingMaps).sort();
+  const tmNames = typingMapNames;
   const stripForCompare = (e: TypingTextToKramaMapEntry) =>
     JSON.stringify([e[0], e[1] ?? null, e[3] ?? null, e[4] ?? null]);
   const tmEntryKeyMaps = new Map<string, Map<string, string>>();
@@ -1480,6 +1481,9 @@ function write_js_script_data() {
       .map((c) => (c[2] != null ? `${c[0]}:${c[1] ?? ''}:${c[2]}` : `${c[0]}:${c[1] ?? ''}`))
       .join(',');
     const encoded = `${bestParent} ${encodeMapEntries(bestDelta)} ${customStr}`;
+    rustTypingMapLines.push(
+      `${typingMapIndex(bestParent)} ${encodeMapEntries(bestDelta)} ${customStr}`
+    );
     tmLines.push(`  ${JSON.stringify(name)}: ${js_string_literal(encoded)}`);
   }
 
@@ -1506,6 +1510,67 @@ function write_js_script_data() {
   fs.mkdirSync(js_script_data, { recursive: true });
   fs.writeFileSync(path.resolve(js_script_data, 'index.ts'), source);
   fs.copyFileSync(CUSTOM_OPTIONS_OUT_FOLDER, path.resolve(js_src, 'custom_options.json'));
+
+  const custom_options: TransOptionsType = JSON.parse(
+    fs.readFileSync(CUSTOM_OPTIONS_OUT_FOLDER, 'utf-8')
+  );
+  // The same encoded data for the `compact-data` feature of the Rust crate (the WASM build), read
+  // by `script_data/compact.rs`: a line each for the two offset lists, every script (in script
+  // list order), every typing map (in name order) and every custom option.
+  write_if_changed(
+    path.resolve(PACKAGES_DIR, 'rust/src/generated/script_data.txt'),
+    [
+      topOffsets.join(','),
+      extOffsets.join(','),
+      ...Object.keys(script_list_obj).map((script) => {
+        const line = rustScriptLines.get(script);
+        if (line === undefined) throw new Error(`No encoded script data for "${script}"`);
+        return line;
+      }),
+      ...rustTypingMapLines,
+      ...Object.values(custom_options).map(encodeCustomOption)
+    ].join('\n')
+  );
+}
+
+/**
+ * A custom option as `from to rules`:
+ * - `from`, `to`: `type:names` of the scripts it applies to (the type as in `lipi_data.bin`)
+ * - `rules`, separated by `;`: `kind:use_replace:check_in:prev:following:replace_with:to_replace:replace_text`
+ *   (the first three as in `lipi_data.bin`)
+ *
+ * The items of a list are separated by `/`, the lists of `to_replace` by `,`.
+ */
+function encodeCustomOption(option: TransOptionsType[keyof TransOptionsType]): string {
+  const scripts = (type: keyof typeof SCRIPT_TYPES | undefined, names?: readonly string[]) =>
+    `${type ? SCRIPT_TYPES[type] : ''}:${(names ?? []).join('/')}`;
+  const rules = option.rules.map((rule) =>
+    [
+      rule.type === 'direct_replace' ? 1 : 0,
+      rule.use_replace === undefined ? 0 : rule.use_replace ? 2 : 1,
+      rule.check_in ? CHECK_IN[rule.check_in] : 0,
+      rule.type === 'direct_replace' ? '' : rule.prev.join('/'),
+      rule.type === 'direct_replace' ? '' : rule.following.join('/'),
+      rule.replace_with.join('/'),
+      rule.type === 'direct_replace' ? rule.to_replace.map((g) => g.join('/')).join(',') : '',
+      rule.type === 'direct_replace' ? (rule.replace_text ?? '') : ''
+    ].join(':')
+  );
+  const from = scripts(option.from_script_type, option.from_script_name);
+  const to = scripts(option.to_script_type, option.to_script_name);
+  return `${from} ${to} ${rules.join(';')}`;
+}
+
+/** Writes a committed file, only when its content changes */
+function write_if_changed(target: string, content: string | Uint8Array) {
+  const rel = path.relative(PACKAGES_DIR, target);
+  if (fs.existsSync(target) && Buffer.from(content).equals(fs.readFileSync(target))) {
+    console.log(`unchanged  ${rel}`);
+    return;
+  }
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, content);
+  console.log(chalk.green(`updated    ${rel}`));
 }
 
 function assertNextDerivable(

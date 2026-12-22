@@ -203,7 +203,7 @@ where
         let list_meta = kind_opt.map_or(ListMeta::EMPTY, ListMeta::of_kind);
         self.prev_context_cleanup((Some(custom_text), list_meta), false);
 
-        let typing_map = from_script_data.typing_text_to_krama_map;
+        let typing_map = from_script_data.typing_map();
         let normal_text = back_ref_opt
             .map(|i| i as usize)
             .filter(|&i| i < typing_map.len())
@@ -1282,10 +1282,7 @@ mod fast_path_parity_tests {
         };
         for script in all_scripts() {
             let data = ScriptData::get_script_data(&script);
-            for (map, typing) in [
-                (data.text_to_krama_map, false),
-                (data.typing_text_to_krama_map, true),
-            ] {
+            for (map, typing) in [(data.text_to_krama_map, false), (*data.typing_map(), true)] {
                 if data.is_brahmic() && !typing {
                     continue;
                 }
@@ -1352,7 +1349,7 @@ mod fast_path_parity_tests {
         };
         for to in all_scripts() {
             let to_data = ScriptData::get_script_data(&to);
-            let map = to_data.typing_text_to_krama_map;
+            let map = to_data.typing_map();
             let mut keys: Vec<&str> = (0..map.len())
                 .map(|i| map.text(i))
                 .filter(|t| !t.is_empty())

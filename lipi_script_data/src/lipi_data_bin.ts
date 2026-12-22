@@ -166,8 +166,8 @@ function i8(v: number, what: string): number {
     throw new Error(`${what} does not fit an i8: ${v}`);
   return v;
 }
-const SCRIPT_TYPES = { brahmic: 1, other: 2, all: 3 } as const;
-const CHECK_IN = { input: 1, output: 2 } as const;
+export const SCRIPT_TYPES = { brahmic: 1, other: 2, all: 3 } as const;
+export const CHECK_IN = { input: 1, output: 2 } as const;
 
 const encoder = new TextEncoder();
 

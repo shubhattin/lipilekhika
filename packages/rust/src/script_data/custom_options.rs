@@ -1,10 +1,10 @@
-use super::blob::{CustomOptionInfo, get_lipi_data};
+use super::store::{self, CustomOptionInfo};
 
 /// The custom options (their scripts and rules), in `custom_options.json` order (=
 /// `CustomOptions::KEYS` order).
 #[inline]
 pub fn get_custom_options() -> &'static [CustomOptionInfo] {
-    &get_lipi_data().custom_options
+    store::get_custom_options()
 }
 
 /// The custom option with the `category:option` key `key`.

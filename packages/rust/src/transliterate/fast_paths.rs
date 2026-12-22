@@ -246,10 +246,7 @@ impl Entries {
 #[inline(always)]
 fn map_of(lookup_data: &ScriptData, typing: bool) -> (&CharIndexTable, &MapTable) {
     if typing {
-        (
-            &lookup_data.typing_combined_char_lookup,
-            &lookup_data.typing_text_to_krama_map,
-        )
+        (lookup_data.typing_chars(), lookup_data.typing_map())
     } else {
         (
             &lookup_data.combined_char_lookup,
