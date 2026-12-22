@@ -1,6 +1,6 @@
 //! The JSON types read here: the script list and the custom option keys, from which
 //! `src/scripts.rs` and `src/custom_options.rs` are written. The library itself reads
-//! `lipi_data.bin` (written by `make-script-data`).
+//! `script_data.txt` (written by `make-script-data`).
 
 use foldhash::fast::RandomState as IndexMapHasher;
 use indexmap::IndexMap as IndexMapImpl;
@@ -20,7 +20,7 @@ pub struct ScriptListDataJson {
     pub script_alternates_map: IndexMap<String, String>,
 }
 
-/// A custom option of `custom_options.json` (its rules are written to `lipi_data.bin` by
+/// A custom option of `custom_options.json` (its rules are written to `script_data.txt` by
 /// `make-script-data`; only the keys are used here).
 #[derive(Debug, Deserialize)]
 pub struct CustomOptionsJson {}

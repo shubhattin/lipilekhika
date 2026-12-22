@@ -184,7 +184,7 @@ pub fn render_custom_options_rs(
 
             /// Builds [`CustomOptions`] from any map-like `(key, enabled)` source.
             ///
-            /// Accepts [`hashbrown::HashMap`](hashbrown::HashMap), [`std::collections::HashMap`](std::collections::HashMap),
+            /// Accepts `hashbrown::HashMap`, `std::collections::HashMap`,
             /// iterators of pairs, and other collections via [`IntoIterator`].
             pub fn try_from_map<M, K, V>(map: M) -> Result<Self, UnknownCustomOptionKey>
             where

@@ -15,7 +15,6 @@ extern crate std;
 
 use crate::script_data::ScriptData;
 pub use crate::script_data::{ScriptListData, get_all_options, get_script_list_data};
-use crate::transliterate::transliterate_text;
 pub use crate::typing::{
     KramaDataItem, ListType, ScriptTypingDataMap, TypingDataMapItem, get_script_input_texts,
     get_script_krama_data, get_script_typing_data_map,
@@ -25,7 +24,6 @@ pub use custom_options::{CustomOptions, CustomOptionsBuilder, UnknownCustomOptio
 pub use scripts::{Script, ScriptListEnum};
 mod script_data;
 mod transliterate;
-mod utils;
 
 pub mod custom_options;
 pub mod scripts;
@@ -43,14 +41,16 @@ pub fn transliterate<'a>(
     trans_options: Option<&CustomOptions>,
 ) -> Cow<'a, str> {
     let text = text.as_ref();
-    let from: ScriptListEnum = from.into();
-    let to: ScriptListEnum = to.into();
-
+    let (from, to): (ScriptListEnum, ScriptListEnum) = (from.into(), to.into());
     if from == to {
         return Cow::Borrowed(text);
     }
-
-    Cow::Owned(transliterate_text(text, from, to, trans_options, None).output)
+    Cow::Owned(transliterate::transliterate_text(
+        text,
+        from,
+        to,
+        trans_options,
+    ))
 }
 
 /// [`transliterate`] of a UTF-16 text, for languages whose strings are UTF-16 (JavaScript, Java):
@@ -63,13 +63,10 @@ pub fn transliterate_utf16<'a>(
     to: Script,
     trans_options: Option<&CustomOptions>,
 ) -> Cow<'a, [u16]> {
-    let from: ScriptListEnum = from.into();
-    let to: ScriptListEnum = to.into();
-
+    let (from, to): (ScriptListEnum, ScriptListEnum) = (from.into(), to.into());
     if from == to {
         return Cow::Borrowed(text);
     }
-
     Cow::Owned(transliterate::transliterate_utf16(
         text,
         from,
@@ -80,23 +77,17 @@ pub fn transliterate_utf16<'a>(
 
 /// Returns the schwa deletion characteristic of the script provided.
 pub fn get_schwa_status_for_script(script: Script) -> Option<bool> {
-    let normalized_script: ScriptListEnum = script.into();
-    let script_data = ScriptData::get_script_data(&normalized_script);
-    if let ScriptData::Brahmic { schwa_property, .. } = script_data {
-        Some(*schwa_property)
-    } else {
-        None
-    }
+    let script_data = preload_script_data(script);
+    script_data.is_brahmic.then_some(script_data.schwa_property)
 }
 
 /// Preload script data for a script or language.
 pub fn preload_script_data(script: Script) -> &'static ScriptData {
-    let normalized_script: ScriptListEnum = script.into();
-    ScriptData::get_script_data(&normalized_script)
+    script_data::get_script_data(script.into())
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     use crate::scripts::Script;
@@ -199,7 +190,7 @@ mod tests {
         })
     }
 
-    fn list_yaml_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    pub(crate) fn list_yaml_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             let path = entry.path();
@@ -212,7 +203,7 @@ mod tests {
         Ok(())
     }
 
-    fn test_data_root() -> PathBuf {
+    pub(crate) fn test_data_root() -> PathBuf {
         // `packages/rust` -> `../../test_data/transliteration`
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         manifest_dir

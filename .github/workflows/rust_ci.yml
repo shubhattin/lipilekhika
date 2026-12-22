@@ -52,8 +52,6 @@ jobs:
           cd packages/rust
           cargo fmt --check
           cargo clippy --lib -- -D warnings
-          # the script data store of the WASM module of the npm package
-          cargo clippy --lib --features compact-data -- -D warnings
       - name: Build
         run: |
           cd packages/rust
@@ -65,7 +63,7 @@ jobs:
           cd packages/rust
           cargo package -p lipilekhika
 
-  # The committed `src/generated/lipi_data.bin`, `src/generated/script_data.txt`, `src/scripts.rs`
+  # The committed `src/generated/script_data.txt`, `src/scripts.rs`
   # and `src/custom_options.rs` must match what `bun run make-script-data` generates from the current JS data.
   script-data-in-sync:
     runs-on: ubuntu-latest
@@ -128,5 +126,3 @@ jobs:
           cargo test --release
           # the idle auto clear of the typing context only exists with `std`
           cargo test --release --features std typing::
-          # the script data store of the WASM module of the npm package
-          cargo test --release --features compact-data

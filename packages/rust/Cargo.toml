@@ -12,19 +12,13 @@ version = "2.0.0"
 edition = "2024"
 rust-version = "1.88"
 # `include` bypasses .gitignore, so list only what the crate needs
-include = ["src/**/*.rs", "src/generated/*.bin", "src/generated/*.txt", "Cargo.toml", "LICENCE*", "README*"]
+include = ["src/**/*.rs", "src/generated/*.txt", "Cargo.toml", "LICENCE*", "README*"]
 
 
 [dependencies]
 serde = { version = "1.0", default-features = false, features = [
     "derive",
     "alloc",
-] }
-bytemuck = { version = "1.25", default-features = false, features = ["derive"] }
-hashbrown = { version = "0.15", default-features = false, features = [
-    "alloc",
-    "serde",
-    "default-hasher",
 ] }
 foldhash = { version = "0.1", default-features = false }
 indexmap = { version = "2", default-features = false, features = ["serde"] }
@@ -39,13 +33,14 @@ derive_builder = { version = "0.20.2", default-features = false, features = ["al
 default = []
 # Uses `std::time` for `TypingContext` idle auto-clear (`auto_context_clear_time_ms`).
 std = []
-# Embeds the script data as compact text, decoded on the first use of a script, instead of the
-# larger file that is read in place: about 70 KB less in the binary, for a slower first call. The
-# WASM build of the JS package uses it.
-compact-data = []
 
 [dev-dependencies]
 clap = { version = "4.5.54", features = ["derive"] }
+hashbrown = { version = "0.15", default-features = false, features = [
+    "alloc",
+    "serde",
+    "default-hasher",
+] }
 criterion = { version = "0.5.1", default-features = true }
 owo-colors = "4.2.0"
 serde_yaml_ng = "0.10.0"

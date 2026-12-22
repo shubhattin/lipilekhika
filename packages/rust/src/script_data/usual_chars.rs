@@ -1,48 +1,67 @@
-//! The action table of the usual characters of a script, for the loops of `fast_paths.rs`.
+//! The action table of the usual characters of a script, for the loop of `engine.rs`.
 //!
 //! Most of a text is characters which are read on their own and written as one krama. Whether that
 //! is so for a character depends on its combined lookup, the entry of the map it starts and the
-//! character after it. Here all of it is one `u32` per character, so a loop needs one load and one
+//! character after it. Here all of it is one `u32` per character, so the loop needs one load and one
 //! (well predicted) branch. A character the table can not describe has the `SLOW` bit: the loop
-//! then takes the general step, which is always right (the table only makes the usual case fast).
+//! then leaves it to the general step, which is always right (the table only makes the usual case
+//! fast).
 
-use alloc::boxed::Box;
-
-use super::char_table::{CharIndexTable, DIRECT_KRAMA_FLAG, SKIP_CHAR_TAG};
-use super::schema::{CompactMapEntry, KramaMeta, ListKind, MapTable};
+use super::char_table::{DIRECT_KRAMA_FLAG, SKIP_CHAR_TAG};
+use super::script_data::{Entry, KRAMA_HALANT, ListKind, ScriptData};
+use alloc::vec::Vec;
 
 /// The index of a character without one in [`UsualChars::items`]
 pub const NO_INDEX: usize = 256;
 
-/// The indexes of two characters that continue this one (a longer text of the map), `0` none.
-/// (`0` is the index of NUL: after it a text just takes the general step.)
-pub const NEXT_0_MASK: u32 = 0xff;
-pub const NEXT_1_SHIFT: u32 = 8;
+// Bits 0..8 and 8..16 of an item: the indexes of two characters that continue it (a longer text of
+// the map), `0` none. (`0` is the index of NUL, which is always `SLOW`.)
+const NEXT_1_SHIFT: u32 = 8;
 /// The krama that is written
 pub const KRAMA_SHIFT: u32 = 16;
-/// Not a mAtrA or halant: a vyanjana before it keeps its inherent vowel
-pub const ENDS_SYLLABLE: u32 = 1 << 24;
+/// Not a vowel (sign) or halant that goes with a vyanjana before it: that one takes its joiner (the
+/// inherent vowel to an `other` script, the halant to a brahmic one)
+pub const TAKES_JOINER: u32 = 1 << 24;
 pub const IS_VYANJANA: u32 = 1 << 25;
 /// A character without an index can continue this one. The bit is `NO_INDEX << 18`.
 pub const NEXT_NO_INDEX: u32 = 1 << 26;
 /// An ASCII digit (kept as it is when the native numerals are off)
 pub const IS_ASCII_DIGIT: u32 = 1 << 27;
-/// Copied as it is, there is no krama
+/// An ASCII character that is copied as it is, there is no krama
 pub const COPY: u32 = 1 << 28;
+/// From an `other` script: a svara, after a vyanjana it is its mAtrA
+pub const IS_VOWEL_KEY: u32 = 1 << 29;
 /// Everything else: see the module docs
-pub const SLOW: u32 = 1 << 29;
+pub const SLOW: u32 = 1 << 30;
 
 #[derive(Debug)]
 pub struct UsualChars {
     /// By index: an ASCII character is its code, one of the block of the script is `128 +` its
     /// place in it, every other one is [`NO_INDEX`] (`SLOW`)
     pub items: [u32; NO_INDEX + 1],
-    /// The block of the script, as the bits of its characters read as a little-endian `u32` of
-    /// UTF-8 (`utf8 & BLOCK_KEY_MASK`). `0` (no character) if they are not 3 bytes long.
-    pub block_key: u32,
-    /// The block of the script (`code point >> 7`), `u32::MAX` if its characters are not in the
-    /// table
-    pub block_id: u32,
+    /// The entry of the map that a character starts (same indexes)
+    pub entries: [u16; NO_INDEX + 1],
+    /// The item of each entry of the map, for the texts of more than one character, and the entries
+    /// that its two characters lead to
+    pub entry_items: Vec<(u32, [u16; 2])>,
+    pub block: Block,
+}
+
+/// The block of a brahmic script, `u32::MAX` if there is none (or its characters are not 3 bytes
+/// long in UTF-8)
+#[derive(Debug, Clone, Copy)]
+pub struct Block {
+    /// `code point >> 7`
+    pub id: u32,
+    /// The bits of its characters read as a little-endian `u32` of UTF-8 (`& BLOCK_KEY_MASK`)
+    pub key: u32,
+}
+
+/// Whether the character of the index `next` is one of the two that continue `item`
+#[inline(always)]
+pub fn continues(item: u32, next: usize) -> bool {
+    let next = next as u32;
+    (next == item & 0xff) | (next == item >> NEXT_1_SHIFT & 0xff)
 }
 
 /// The first byte and the bits of the second one which are the same in a block of 128 characters
@@ -50,93 +69,112 @@ pub struct UsualChars {
 pub const BLOCK_KEY_MASK: u32 = 0x3eff;
 
 impl UsualChars {
-    /// `with_block`: also for the characters of the primary block
-    pub(super) fn of(
-        chars: &CharIndexTable,
-        map: &MapTable,
-        krama_meta: &[KramaMeta],
-        with_block: bool,
-    ) -> Box<UsualChars> {
-        let block = chars.primary_block_id << 7;
-        let with_block = with_block && (0x800..0xD800).contains(&block);
-        let index_of = |c: u32| match c {
-            0..0x80 => c as usize,
-            _ if with_block && c >> 7 == chars.primary_block_id => 0x80 | (c as usize & 0x7f),
-            _ => NO_INDEX,
+    pub(super) fn of(script_data: &ScriptData) -> UsualChars {
+        let map = &script_data.map;
+        let block_id = map.chars.block_id;
+        let has_block = script_data.is_brahmic && (0x800..0xD800).contains(&(block_id << 7));
+        let block_id = if has_block { block_id } else { u32::MAX };
+        let mut usual = UsualChars {
+            items: [SLOW; NO_INDEX + 1],
+            entries: [0; NO_INDEX + 1],
+            entry_items: Vec::with_capacity(map.entries.len()),
+            block: Block {
+                id: block_id,
+                key: match block_id {
+                    u32::MAX => u32::MAX,
+                    id => ((0xe0 | id >> 5) | (0x80 | id << 1 & 0x3f) << 8) & BLOCK_KEY_MASK,
+                },
+            },
         };
-        let mut items = [SLOW; NO_INDEX + 1];
-        for (i, item) in items.iter_mut().enumerate().take(NO_INDEX) {
-            let raw = if i < 0x80 {
-                chars.ascii[i]
-            } else if with_block {
-                chars.primary_block[i & 0x7f]
+        for (i, entry) in map.entries.iter().enumerate() {
+            let is_sign = script_data.dead_consonant_sign == Some(i);
+            let (item, targets) = entry_item(script_data, entry, block_id);
+            let item = if is_sign { item | SLOW } else { item };
+            usual.entry_items.push((item, targets));
+        }
+        // (NUL is always the general step, `0` is no character in an item)
+        for i in 1..if has_block { NO_INDEX } else { 0x80 } {
+            let code = if i < 0x80 {
+                i as u32
             } else {
-                continue;
+                block_id << 7 | (i as u32 & 0x7f)
             };
-            *item = item_of(raw, map, krama_meta, index_of);
+            let raw = map.chars.get(char::from_u32(code).unwrap_or_default());
+            usual.items[i] = if raw >= SKIP_CHAR_TAG {
+                if i < 0x80 { COPY | TAKES_JOINER } else { SLOW }
+            } else if raw >= DIRECT_KRAMA_FLAG {
+                krama_item(script_data, (raw & !DIRECT_KRAMA_FLAG) as i16)
+            } else {
+                usual.entries[i] = raw;
+                usual.entry_items[usize::from(raw)].0
+            };
             if (0x30..0x3a).contains(&i) {
-                *item |= IS_ASCII_DIGIT;
+                usual.items[i] |= IS_ASCII_DIGIT;
             }
         }
-        // the UTF-8 of the first character of the block
-        let block_key = if with_block {
-            (0xe0 | block >> 12) | (0x80 | block >> 6 & 0x3f) << 8
-        } else {
-            0
-        };
-        Box::new(UsualChars {
-            items,
-            block_key: block_key & BLOCK_KEY_MASK,
-            block_id: if with_block {
-                chars.primary_block_id
-            } else {
-                u32::MAX
-            },
-        })
+        usual
     }
 }
 
-/// The item of a character whose combined lookup is `raw`
-fn item_of(
-    raw: u16,
-    map: &MapTable,
-    krama_meta: &[KramaMeta],
-    index_of: impl Fn(u32) -> usize,
-) -> u32 {
-    if raw >= SKIP_CHAR_TAG {
-        return COPY | ENDS_SYLLABLE;
+impl UsualChars {
+    /// The item and the entry that the character of the index `next` leads to from `entry`
+    #[inline(always)]
+    pub fn follow(&self, entry: usize, item: u32, next: usize) -> (u32, usize) {
+        let (_, targets) = self.entry_items[entry];
+        let entry = usize::from(targets[usize::from(next as u32 != item & 0xff)]);
+        (self.entry_items[entry].0, entry)
     }
-    let mut item = 0;
-    let krama = if raw >= DIRECT_KRAMA_FLAG {
-        (raw & !DIRECT_KRAMA_FLAG) as usize
-    } else {
-        let entry = map.entry(raw as usize);
-        let krama = entry.single_krama & entry.fallback_krama_idx;
-        if krama < 0 || entry.fallback_list_kind.is_some() || entry.overflow_idx != u8::MAX {
-            return SLOW;
+}
+
+/// The index of a character in [`UsualChars::items`]
+fn index_of(c: char, block_id: u32) -> usize {
+    match c as usize {
+        code @ 0..0x80 => code,
+        code if c as u32 >> 7 == block_id => 0x80 | code & 0x7f,
+        _ => NO_INDEX,
+    }
+}
+
+/// The item of an entry, and the entries that its two characters lead to
+fn entry_item(script_data: &ScriptData, entry: &Entry, block_id: u32) -> (u32, [u16; 2]) {
+    let mut item = match entry.krama {
+        // ॐ (0) after a vyanjana or inside a word is not read as ॐ
+        &[krama]
+            if (krama > 0 || (krama == 0 && entry.text.chars().count() == 1))
+                && entry.kind == ListKind::of_krama(krama) =>
+        {
+            krama_item(script_data, krama)
         }
-        for (shift, next) in [(0, entry.t0_char), (NEXT_1_SHIFT, entry.t1_char)] {
-            if next == CompactMapEntry::NO_CHAR {
-                continue;
-            }
-            match index_of(u32::from(next)) {
-                NO_INDEX => item |= NEXT_NO_INDEX,
-                index => item |= (index as u32) << shift,
-            }
+        _ => SLOW,
+    };
+    let mut targets = [0; 2];
+    let mut free = targets.iter_mut().zip([0, NEXT_1_SHIFT]);
+    for &(c, target) in &entry.next {
+        let index = index_of(c, block_id);
+        if index == NO_INDEX {
+            item |= NEXT_NO_INDEX;
+        } else if let Some((slot, shift)) = free.next() {
+            *slot = target;
+            item |= (index as u32) << shift;
+        } else {
+            item |= SLOW;
         }
-        krama as usize
+    }
+    (item, targets)
+}
+
+fn krama_item(script_data: &ScriptData, krama: i16) -> u32 {
+    let text = script_data.krama_text(krama);
+    let is_halant = krama == KRAMA_HALANT || (script_data.is_brahmic && text == script_data.halant);
+    let bits = match ListKind::of_krama(krama) {
+        ListKind::Vyanjana => TAKES_JOINER | IS_VYANJANA,
+        ListKind::Matra if !script_data.is_brahmic => SLOW,
+        ListKind::Matra => 0,
+        ListKind::Svara if !script_data.is_brahmic => IS_VOWEL_KEY,
+        _ if is_halant && !script_data.is_brahmic => SLOW,
+        _ if is_halant => 0,
+        _ if script_data.is_brahmic && text == script_data.nuqta => SLOW,
+        _ => TAKES_JOINER,
     };
-    let Some(km) = krama_meta.get(krama) else {
-        return SLOW;
-    };
-    if km.is_nuqta() {
-        return SLOW;
-    }
-    if km.kind() != Some(ListKind::Matra) && !km.is_halant() {
-        item |= ENDS_SYLLABLE;
-    }
-    if km.kind() == Some(ListKind::Vyanjana) {
-        item |= IS_VYANJANA;
-    }
-    item | (krama as u32) << KRAMA_SHIFT
+    bits | (krama as u32) << KRAMA_SHIFT
 }
