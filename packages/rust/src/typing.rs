@@ -407,9 +407,9 @@ impl TypingContext {
         (deleted.utf16_units, self.last_diff_text(), context_length)
     }
 
-    /// The diff text of the last key
+    /// The diff text of the last key (until the context is given another one or is cleared)
     #[inline]
-    fn last_diff_text(&self) -> &str {
+    pub fn last_diff_text(&self) -> &str {
         match self.diff_text {
             DiffText::Output(start) => &self.curr_output[start..],
             DiffText::SpareOut(start) => &self.spare_out[start..],

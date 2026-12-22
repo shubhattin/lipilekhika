@@ -39,8 +39,8 @@ constructor(typingScript: String, options: TypingContextOptions? = null) : AutoC
             )
         )
     private val cleanable = NativeCleaner.register(this, handle)
-    /** Reused buffer for `[toDeleteCharsCount, contextLength]` under the `@Synchronized` lock */
-    private val counts = IntArray(2)
+    /** Reused for the added text of two `Char`s, under the lock of `this` */
+    private val twoChars = CharArray(2)
 
     /** The pointer, for a call (made while the lock of `this` is held) */
     private fun pointer(): Long {
@@ -70,8 +70,20 @@ constructor(typingScript: String, options: TypingContextOptions? = null) : AutoC
                     else -> 0xFFFD
                 }
             }
-        val added = nativeTakeKeyCodePoint(pointer(), cp, counts)
-        return TypingDiff(counts[0], added ?: "", counts[1])
+        val diff = nativeTakeKey(pointer(), cp)
+        val numbers = (diff ushr 32).toInt()
+        val added =
+            when (numbers and 0xFF) {
+                0 -> ""
+                1 -> diff.toInt().toChar().toString()
+                2 -> {
+                    twoChars[0] = diff.toInt().toChar()
+                    twoChars[1] = (diff.toInt() ushr 16).toChar()
+                    twoChars.concatToString()
+                }
+                else -> nativeDiffText(pointer())
+            }
+        return TypingDiff(numbers ushr 16, added, (numbers ushr 8) and 0xFF)
     }
 
     @Synchronized
@@ -94,14 +106,15 @@ constructor(typingScript: String, options: TypingContextOptions? = null) : AutoC
     private external fun nativeClearContext(handle: Long)
 
     /**
-     * [counts] gets `[toDeleteCharsCount, contextLength]`, the added text is returned (`null` when
-     * empty). [codePoint] is `-1` for an empty key.
+     * The diff of a key in one number (no object is made for it in JNI). From the low bits: the
+     * first two `Char`s of the added text (32 bits), its length or `3` when it is longer (8 bits,
+     * see [nativeDiffText]), the context length (8 bits), the characters to delete (16 bits).
+     * [codePoint] is `-1` for an empty key.
      */
-    private external fun nativeTakeKeyCodePoint(
-        handle: Long,
-        codePoint: Int,
-        counts: IntArray,
-    ): String?
+    private external fun nativeTakeKey(handle: Long, codePoint: Int): Long
+
+    /** The added text of the last key */
+    private external fun nativeDiffText(handle: Long): String
 
     private external fun nativeUpdateUseNativeNumerals(handle: Long, value: Boolean)
 
