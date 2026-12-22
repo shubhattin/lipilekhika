@@ -400,8 +400,8 @@ fn with_custom_options(
 #[inline]
 fn transliterate_plain<E: Encoding>(
     text: &E::Text,
-    from: &ScriptData,
-    to: &ScriptData,
+    from: &'static ScriptData,
+    to: &'static ScriptData,
     opts: TransliterationFnOptions,
 ) -> (E::Buffer, usize) {
     let TransliterationFnOptions {
@@ -463,8 +463,8 @@ fn transliterate_plain<E: Encoding>(
 /// The generic path and the plain replace rules before and after it
 fn transliterate_with_rules(
     text: Cow<str>,
-    from: &ScriptData,
-    to: &ScriptData,
+    from: &'static ScriptData,
+    to: &'static ScriptData,
     trans_options: &CustomOptions,
     custom_rules: &[Rule],
     opts: TransliterationFnOptions,
@@ -480,8 +480,8 @@ fn transliterate_with_rules(
 /// Synchronous core transliterator
 pub fn transliterate_text_core(
     text: &str,
-    from: &ScriptData,
-    to: &ScriptData,
+    from: &'static ScriptData,
+    to: &'static ScriptData,
     trans_options: &CustomOptions,
     custom_rules: &[Rule],
     opts: TransliterationFnOptions,

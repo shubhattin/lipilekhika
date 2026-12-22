@@ -7,7 +7,7 @@
 
 use super::helpers::{decode_utf8_brahmic_unchecked, decode_utf8_unchecked};
 use crate::script_data::usual_chars::{self as usual, UsualChars};
-use crate::script_data::{KramaMeta, ScriptData, ShortText};
+use crate::script_data::{KRAMA_UNITS, KramaMeta, KramaText, KramaTexts, ScriptData, ShortText};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::mem::ManuallyDrop;
@@ -16,9 +16,6 @@ use core::mem::ManuallyDrop;
 /// and a krama (`JOINER_UNITS` and `KRAMA_UNITS` are stored for them); a longer text makes its own
 /// room and leaves this much free again.
 pub(crate) const ROOM: usize = 32;
-
-/// The units stored for a krama whose text is not longer
-const KRAMA_UNITS: usize = 8;
 
 /// A character of the input of the loop of the usual ones: its index in `UsualChars::items`, its
 /// length and its units
@@ -30,7 +27,7 @@ pub(crate) struct UsualChar {
 }
 
 pub(crate) trait Encoding: Copy + 'static {
-    type Unit: Copy + Default + PartialEq + Into<u32> + 'static;
+    type Unit: Copy + Into<u32> + 'static;
     /// A text, always read as a valid one
     type Text: ?Sized;
     type Buffer: Default;
@@ -82,12 +79,17 @@ pub(crate) trait Encoding: Copy + 'static {
     /// Whether the character which starts with `unit` can be a combining mark (U+0300 - U+036F)
     fn can_be_combining_mark(unit: Self::Unit) -> bool;
 
+    /// The block of the script as [`Self::usual_char`] compares it
+    fn block_of(usual: &UsualChars) -> u32;
+
+    /// (`block` is a value of the loop: read from the table it would be read again after each write.)
+    ///
     /// # Safety
     /// `USUAL_CHARS_UNITS / 2` units can be read at `at`, where a character starts.
-    unsafe fn usual_char(at: *const Self::Unit, usual: &UsualChars) -> UsualChar;
+    unsafe fn usual_char(at: *const Self::Unit, block: u32) -> UsualChar;
 
     /// The kramas of `script_data`, with their texts in this encoding
-    fn kramas(script_data: &ScriptData) -> Kramas<Self>;
+    fn kramas(script_data: &'static ScriptData) -> Kramas<Self>;
 
     /// `ScriptData::joiner` in this encoding
     fn joiner(script_data: &ScriptData) -> ShortText;
@@ -179,10 +181,15 @@ impl Encoding for Utf8 {
     }
 
     #[inline(always)]
-    unsafe fn usual_char(at: *const u8, usual: &UsualChars) -> UsualChar {
+    fn block_of(usual: &UsualChars) -> u32 {
+        usual.block_key
+    }
+
+    #[inline(always)]
+    unsafe fn usual_char(at: *const u8, block: u32) -> UsualChar {
         // SAFETY: the caller's contract.
         let units = u32::from_le(unsafe { (at as *const u32).read_unaligned() });
-        let is_block = units & usual::BLOCK_KEY_MASK == usual.block_key;
+        let is_block = units & usual::BLOCK_KEY_MASK == block;
         let place = (units >> 2 & 0x40) | (units >> 16 & 0x3f);
         let first = units & 0xff;
         let index = if is_block {
@@ -201,11 +208,8 @@ impl Encoding for Utf8 {
     }
 
     #[inline(always)]
-    fn kramas(script_data: &ScriptData) -> Kramas<Utf8> {
-        Kramas {
-            meta: script_data.krama_meta.as_ptr(),
-            blob: script_data.krama_text_blob.as_ptr(),
-        }
+    fn kramas(script_data: &'static ScriptData) -> Kramas<Utf8> {
+        Kramas::of(script_data.utf8_kramas())
     }
 
     #[inline(always)]
@@ -318,10 +322,15 @@ impl Encoding for Utf16 {
     }
 
     #[inline(always)]
-    unsafe fn usual_char(at: *const u16, usual: &UsualChars) -> UsualChar {
+    fn block_of(usual: &UsualChars) -> u32 {
+        usual.block_id
+    }
+
+    #[inline(always)]
+    unsafe fn usual_char(at: *const u16, block: u32) -> UsualChar {
         // SAFETY: the caller's contract.
         let unit = u32::from(unsafe { *at });
-        let index = if unit >> 7 == usual.block_id {
+        let index = if unit >> 7 == block {
             0x80 | (unit & 0x7f) as usize
         } else if unit < 0x80 {
             unit as usize
@@ -336,12 +345,8 @@ impl Encoding for Utf16 {
     }
 
     #[inline(always)]
-    fn kramas(script_data: &ScriptData) -> Kramas<Utf16> {
-        let texts = script_data.utf16_kramas();
-        Kramas {
-            meta: texts.meta.as_ptr(),
-            blob: texts.blob.as_ptr(),
-        }
+    fn kramas(script_data: &'static ScriptData) -> Kramas<Utf16> {
+        Kramas::of(script_data.utf16_kramas())
     }
 
     #[inline(always)]
@@ -559,23 +564,18 @@ impl<E: Encoding> Out<E> {
     /// The text of a krama. `ROOM` units are free after it if they were before the step.
     ///
     /// # Safety
-    /// At least `KRAMA_UNITS` units are free, `kramas` is the one of the script `km` is of.
+    /// At least `KRAMA_UNITS` units are free.
     #[inline(always)]
-    pub unsafe fn put_krama(&mut self, kramas: Kramas<E>, km: KramaMeta) {
+    pub unsafe fn put_krama(&mut self, kramas: Kramas<E>, krama: Krama<E>) {
         debug_assert!(self.free() >= KRAMA_UNITS);
-        let len = km.text_len();
-        // SAFETY: `text_offset + KRAMA_UNITS` and `text_offset + text_len` of every krama are in
-        // `blob` (checked by the load of `lipi_data.bin`, and `Utf16Kramas::of` makes it so).
-        // `KRAMA_UNITS` are free in the output (the caller's contract), `len` after `make_room`.
+        let len = krama.meta.text_len();
+        if len > KRAMA_UNITS {
+            // (`put_units` makes room for it)
+            return self.put_units(kramas.long_text(krama));
+        }
+        // SAFETY: the caller's contract.
         unsafe {
-            let src = kramas.blob.add(km.text_offset());
-            if len <= KRAMA_UNITS {
-                (self.at as *mut [E::Unit; KRAMA_UNITS])
-                    .write_unaligned((src as *const [E::Unit; KRAMA_UNITS]).read_unaligned());
-            } else {
-                self.make_room(len + ROOM);
-                core::ptr::copy_nonoverlapping(src, self.at, len);
-            }
+            (self.at as *mut [E::Unit; KRAMA_UNITS]).write_unaligned(krama.units);
             self.at = self.at.add(len);
         }
     }
@@ -595,37 +595,78 @@ impl<E: Encoding> Out<E> {
     }
 }
 
-/// The krama texts of the target script (`KramaMeta`s and the text they point into)
+/// A krama of the target script
+pub(crate) type Krama<E> = &'static KramaText<<E as Encoding>::Unit>;
+
+/// The kramas of the target script
 #[derive(Clone, Copy)]
 pub(crate) struct Kramas<E: Encoding> {
-    meta: *const KramaMeta,
-    blob: *const E::Unit,
+    all: &'static KramaTexts<E::Unit>,
+    /// The one of the index 0. (The one before it has no text, see `KramaTexts::texts`.)
+    first: *const KramaText<E::Unit>,
 }
 
 impl<E: Encoding> Kramas<E> {
-    /// # Safety
-    /// `index` comes from the lookup tables of a script (a char table, a map entry, or the mAtrA
-    /// of a krama): the load of `lipi_data.bin` checked that they are below the number of kramas,
-    /// which is the same for every script.
     #[inline(always)]
-    pub unsafe fn get(self, index: usize) -> KramaMeta {
-        // SAFETY: the caller's contract, `meta` points to the kramas of the script.
-        unsafe { *self.meta.add(index) }
+    fn of(all: &'static KramaTexts<E::Unit>) -> Kramas<E> {
+        Kramas {
+            all,
+            // SAFETY: there is one before the kramas of the script.
+            first: unsafe { all.texts.as_ptr().add(1) },
+        }
     }
 
-    /// The mAtrA of the svara `km`, an empty text if it has none
+    /// # Safety
+    /// `index` comes from the lookup tables of a script (a char table, a map entry): the load of
+    /// `lipi_data.bin` checked that they are below the number of kramas, which is the same for
+    /// every script.
+    #[inline(always)]
+    pub unsafe fn get(self, index: usize) -> Krama<E> {
+        // SAFETY: the caller's contract, the kramas are never freed (`all` is `'static`).
+        unsafe { &*self.first.add(index) }
+    }
+
+    /// What is written after a vyanjana for the krama `index` which is `krama`
+    /// (`after_vyanjana`: it is after one)
     ///
     /// # Safety
-    /// `km` is a krama of these.
+    /// As for [`Self::get`].
     #[inline(always)]
-    pub unsafe fn matra_of(self, km: KramaMeta) -> KramaMeta {
-        let index = km.matra_krama_idx();
-        if index < 0 {
-            KramaMeta::default()
+    pub unsafe fn get_after(self, index: usize, krama: Krama<E>, after_vyanjana: bool) -> Krama<E> {
+        let place = if after_vyanjana {
+            krama.after_vyanjana as usize
         } else {
-            // SAFETY: the caller's contract (the load checked the mAtrA index of every krama).
-            unsafe { self.get(index as usize) }
-        }
+            index + 1
+        };
+        // SAFETY: the caller's contract, `place` is an index in `KramaTexts::texts`.
+        unsafe { &*self.first.sub(1).add(place) }
+    }
+
+    /// A krama without a text
+    #[inline(always)]
+    pub fn none(self) -> Krama<E> {
+        &self.all.texts[0]
+    }
+
+    /// The mAtrA of the svara `krama`, [`Self::none`] if it has none
+    #[inline(always)]
+    pub fn matra_of(self, krama: Krama<E>) -> Krama<E> {
+        // SAFETY: -1 or a krama (the load checked the mAtrA index of every krama).
+        unsafe { &*self.first.offset(krama.meta.matra_krama_idx() as isize) }
+    }
+
+    #[cold]
+    fn long_text(self, krama: Krama<E>) -> &'static [E::Unit] {
+        &self.all.blob[krama.meta.text_offset()..][..krama.meta.text_len()]
+    }
+}
+
+impl<U> core::ops::Deref for KramaText<U> {
+    type Target = KramaMeta;
+
+    #[inline(always)]
+    fn deref(&self) -> &KramaMeta {
+        &self.meta
     }
 }
 

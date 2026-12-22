@@ -1,3 +1,4 @@
+use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
 // indexmap is built with `default-features = false` for no_std; without `std` there is no
@@ -137,49 +138,111 @@ impl ShortText {
     }
 }
 
-/// The krama texts of a script in UTF-16, for the transliterations of UTF-16 texts
+/// The units of a krama text that are stored in place (and written with one store)
+pub const KRAMA_UNITS: usize = 8;
+
+/// A krama as the fast paths read it: its text (UTF-8 or UTF-16) next to its metadata
+#[derive(Debug, Clone, Copy)]
+#[repr(C, align(8))]
+pub struct KramaText<U: 'static> {
+    /// The first [`KRAMA_UNITS`] units of the text, then zeros
+    pub units: [U; KRAMA_UNITS],
+    /// The length and the place of the text are in the units of `KramaTexts::blob`
+    pub meta: KramaMeta,
+    /// What is written for this krama after a vyanjana (to a brahmic script), as an index in
+    /// `KramaTexts::texts`: of a svara its mAtrA, else itself
+    pub after_vyanjana: u8,
+    /// A vyanjana before it takes a halant: it is not a svara or the halant
+    pub takes_halant: bool,
+}
+
+impl<U: Copy + Default> KramaText<U> {
+    /// - `index`: in `KramaTexts::texts`
+    /// - `text`: of `meta`
+    fn of(index: usize, meta: KramaMeta, text: &[U]) -> KramaText<U> {
+        let mut units = [U::default(); KRAMA_UNITS];
+        for (unit, &from) in units.iter_mut().zip(text) {
+            *unit = from;
+        }
+        let is_svara = meta.kind_tag() == ListKind::Svara as u32;
+        KramaText {
+            units,
+            meta,
+            after_vyanjana: if is_svara {
+                (meta.matra_krama_idx() + 1) as u8
+            } else {
+                index as u8
+            },
+            takes_halant: !is_svara && !meta.is_halant(),
+        }
+    }
+}
+
+/// The kramas of a script for the fast paths
 #[derive(Debug)]
-pub struct Utf16Kramas {
-    /// `ScriptData::krama_meta`, the places of the texts are in `blob`
-    pub meta: Vec<KramaMeta>,
-    /// the texts, and 8 units after the last one (they are read 8 units at a time)
-    pub blob: Vec<u16>,
-    /// `ScriptData::joiner`: the 4 units of the text
+pub struct KramaTexts<U: Clone + 'static> {
+    /// `krama_meta`, after one krama without a text (which is the mAtrA `-1`)
+    pub texts: Vec<KramaText<U>>,
+    /// the texts, one after the other
+    pub blob: Cow<'static, [U]>,
+    /// `ScriptData::joiner`: the first 8 bytes of the text
     pub joiner: ShortText,
 }
 
-impl Utf16Kramas {
-    pub(super) fn of<'a>(
+impl KramaTexts<u8> {
+    pub(super) fn of(
         krama_meta: &[KramaMeta],
-        text_of: impl Fn(KramaMeta) -> &'a str,
+        blob: &'static str,
         joiner: ShortText,
-    ) -> Utf16Kramas {
+    ) -> KramaTexts<u8> {
+        let blob = blob.as_bytes();
+        let kramas = [KramaMeta::default()]
+            .into_iter()
+            .chain(krama_meta.iter().copied());
+        KramaTexts {
+            texts: kramas
+                .enumerate()
+                .map(|(i, meta)| {
+                    KramaText::of(i, meta, &blob[meta.text_offset()..][..meta.text_len()])
+                })
+                .collect(),
+            blob: Cow::Borrowed(blob),
+            joiner,
+        }
+    }
+}
+
+impl KramaTexts<u16> {
+    pub(super) fn of(
+        krama_meta: &[KramaMeta],
+        utf8_blob: &'static str,
+        joiner: ShortText,
+    ) -> KramaTexts<u16> {
+        // the joiner first (the longest is a halant outside the BMP, 2 units)
         let mut blob = Vec::with_capacity(krama_meta.len() * 4);
-        let meta = krama_meta
-            .iter()
-            .map(|&km| {
-                let start = blob.len();
-                push_utf16(&mut blob, text_of(km));
-                km.with_text(start, blob.len() - start)
-            })
-            .collect();
-        // the joiner (the longest is a halant outside the BMP, 2 units), read there and replaced
-        // by the 8 units after the last text
-        let end = blob.len();
         let joiner_bytes = joiner.word.to_le_bytes();
         let joiner_text = core::str::from_utf8(&joiner_bytes[..joiner.len as usize]);
         push_utf16(&mut blob, joiner_text.unwrap_or_default());
         let (mut word, mut len) = (0, 0);
-        for &unit in &blob[end..] {
+        for &unit in &blob {
             word |= u64::from(unit) << (16 * len);
             len += 1;
         }
-        blob.truncate(end);
-        blob.resize(end + 8, 0);
-        Utf16Kramas {
-            meta,
-            blob,
-            joiner: ShortText { word, len },
+        let joiner = ShortText { word, len };
+
+        let mut texts = Vec::with_capacity(krama_meta.len() + 1);
+        texts.push(KramaText::of(0, KramaMeta::default(), &[]));
+        for km in krama_meta {
+            let start = blob.len();
+            let text = &utf8_blob[km.text_offset()..][..km.text_len()];
+            push_utf16(&mut blob, text);
+            let meta = km.with_text(start, blob.len() - start);
+            texts.push(KramaText::of(texts.len(), meta, &blob[start..]));
+        }
+        KramaTexts {
+            texts,
+            blob: Cow::Owned(blob),
+            joiner,
         }
     }
 }

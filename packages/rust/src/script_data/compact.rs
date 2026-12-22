@@ -612,6 +612,7 @@ fn read_script(index: usize) -> ScriptData {
         halant_char: char_code(halant),
         nuqta_char: char_code(nuqta.unwrap_or_default()),
         usual_chars: OnceBox::new(),
+        utf8_kramas: OnceBox::new(),
         utf16_kramas: OnceBox::new(),
     };
     if is_brahmic {

@@ -218,6 +218,21 @@ impl PrevContextBuilder {
         self.len as usize
     }
 
+    /// The kinds of the last items (one byte each, the last one in the lowest)
+    #[inline(always)]
+    pub fn kinds(&self) -> u32 {
+        self.state
+    }
+
+    /// The context after items of these [`Self::kinds`]. It has no length, which is only for typing.
+    #[inline(always)]
+    pub fn of_kinds(kinds: u32) -> PrevContextBuilder {
+        PrevContextBuilder {
+            state: kinds & 0x00FF_FFFF,
+            len: 0,
+        }
+    }
+
     /// True if `-1` is `Vyanjana`.
     #[inline(always)]
     pub fn last_is_vyanjana(&self) -> bool {

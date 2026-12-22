@@ -6,7 +6,7 @@ use once_cell::race::OnceBox;
 use crate::scripts::ScriptListEnum;
 
 use super::char_table::{CharIndexTable, DIRECT_KRAMA_FLAG};
-use super::schema::{KramaMeta, ListKind, MapTable, ShortText, Utf16Kramas};
+use super::schema::{KramaMeta, KramaTexts, ListKind, MapTable, ShortText};
 use super::store::{self, CustomChars, KramaChars, TextIndex, TypingRef};
 use super::usual_chars::UsualChars;
 
@@ -52,8 +52,9 @@ pub struct CommonScriptAttr {
     pub nuqta_char: u32,
     /// Built on first use (1 KB), see [`ScriptData::usual_chars`]
     pub(super) usual_chars: OnceBox<UsualChars>,
-    /// Built on first use (about 1 KB), see [`ScriptData::utf16_kramas`]
-    pub(super) utf16_kramas: OnceBox<Utf16Kramas>,
+    /// Built on first use (2 or 3 KB), see [`ScriptData::utf8_kramas`]
+    pub(super) utf8_kramas: OnceBox<KramaTexts<u8>>,
+    pub(super) utf16_kramas: OnceBox<KramaTexts<u16>>,
 }
 
 #[derive(Debug)]
@@ -136,15 +137,21 @@ impl ScriptData {
         })
     }
 
-    /// The krama texts of this script in UTF-16
+    /// The kramas of this script for the fast paths which write UTF-8
     #[inline]
-    pub fn utf16_kramas(&self) -> &Utf16Kramas {
+    pub fn utf8_kramas(&self) -> &KramaTexts<u8> {
+        self.utf8_kramas.get_or_init(|| {
+            let texts = KramaTexts::<u8>::of(self.krama_meta, self.krama_text_blob, self.joiner);
+            Box::new(texts)
+        })
+    }
+
+    /// The kramas of this script for the fast paths which write UTF-16
+    #[inline]
+    pub fn utf16_kramas(&self) -> &KramaTexts<u16> {
         self.utf16_kramas.get_or_init(|| {
-            Box::new(Utf16Kramas::of(
-                self.krama_meta,
-                |km| &self.krama_text_blob[km.text_offset()..][..km.text_len()],
-                self.joiner,
-            ))
+            let texts = KramaTexts::<u16>::of(self.krama_meta, self.krama_text_blob, self.joiner);
+            Box::new(texts)
         })
     }
 
@@ -234,16 +241,24 @@ mod tests {
     }
 
     #[test]
-    fn utf16_kramas_are_the_same_texts() {
+    fn krama_texts_are_the_same_in_both_encodings() {
         for (name, _) in SCRIPTS {
             let data = ScriptData::get_script_data(&ScriptListEnum::from_str(name).unwrap());
-            let utf16 = data.utf16_kramas();
-            assert_eq!(utf16.meta.len(), data.krama_meta.len());
-            for (km, (text, kind)) in utf16.meta.iter().zip(data.krama_texts()) {
-                assert!(km.text_offset() + 8 <= utf16.blob.len());
-                let units = &utf16.blob[km.text_offset()..][..km.text_len()];
-                assert!(text.encode_utf16().eq(units.iter().copied()), "{name}");
-                assert_eq!(km.kind(), kind);
+            let (utf8, utf16) = (data.utf8_kramas(), data.utf16_kramas());
+            assert_eq!(utf8.texts.len(), data.krama_meta.len() + 1);
+            assert_eq!(utf16.texts.len(), data.krama_meta.len() + 1);
+            assert_eq!(utf8.texts[0].meta.text_len(), 0);
+            assert_eq!(utf16.texts[0].meta.text_len(), 0);
+            for (i, (text, kind)) in data.krama_texts().enumerate() {
+                let (a, b) = (&utf8.texts[i + 1], &utf16.texts[i + 1]);
+                assert_eq!((a.meta.kind(), b.meta.kind()), (kind, kind));
+                assert_eq!(a.meta.matra_krama_idx(), b.meta.matra_krama_idx());
+                let units: alloc::vec::Vec<u16> = text.encode_utf16().collect();
+                let (a_len, b_len) = (a.meta.text_len(), b.meta.text_len());
+                assert_eq!(&utf8.blob[a.meta.text_offset()..][..a_len], text.as_bytes());
+                assert_eq!(utf16.blob[b.meta.text_offset()..][..b_len], units);
+                assert_eq!(a.units[..a_len.min(8)], text.as_bytes()[..a_len.min(8)]);
+                assert_eq!(b.units[..b_len.min(8)], units[..b_len.min(8)]);
             }
             let joiner = match data {
                 ScriptData::Brahmic { halant, .. } => halant,
