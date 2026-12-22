@@ -5,12 +5,13 @@ mod schema;
 #[allow(clippy::module_inception)]
 mod script_data;
 mod script_list;
+pub mod usual_chars;
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
 pub use blob::{Rule, ToReplace};
-pub use char_table::{DIRECT_KRAMA_FLAG, SKIP_CHAR_TAG};
+pub use char_table::{CharIndexTable, DIRECT_KRAMA_FLAG, SKIP_CHAR_TAG};
 pub use custom_options::*;
 pub use schema::*;
 pub use script_data::ScriptData;

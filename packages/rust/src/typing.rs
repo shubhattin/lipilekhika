@@ -15,11 +15,14 @@ use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
 use crate::script_data::{ListKind, ScriptData};
+use crate::transliterate::fast_paths::{
+    CheckpointResult, TypingCheckpoint, transliterate_other_to_brahmic_fast,
+    transliterate_other_to_other_fast,
+};
 use crate::transliterate::helpers::{common_prefix_len, is_standard_scheme};
 use crate::transliterate::transliterate::{
-    CheckpointResult, TransliterateScratch, TransliterationFnOptions, TransliterationOutput,
-    TypingCheckpoint, resolve_transliteration_rules, transliterate_other_to_brahmic_fast,
-    transliterate_other_to_other_fast, transliterate_text_core_with,
+    TransliterateScratch, TransliterationFnOptions, TransliterationOutput,
+    resolve_transliteration_rules, transliterate_text_core_with,
 };
 
 /// Default time in milliseconds after which the context will be cleared automatically.
@@ -89,10 +92,7 @@ pub struct TypingDiff {
 #[derive(Debug, Clone, Copy)]
 enum TypingFastPath {
     /// typing into a brahmic script
-    Brahmic {
-        halant: &'static str,
-        nuqta: Option<&'static str>,
-    },
+    Brahmic,
     /// typing into an `other` script (not `Normal`)
     Other { om_only_at_word_start: bool },
 }
@@ -172,10 +172,7 @@ impl TypingContext {
             None
         } else {
             match to_script_data {
-                ScriptData::Brahmic { halant, nuqta, .. } => Some(TypingFastPath::Brahmic {
-                    halant,
-                    nuqta: *nuqta,
-                }),
+                ScriptData::Brahmic { .. } => Some(TypingFastPath::Brahmic),
                 ScriptData::Other { .. } if typing_script != ScriptListEnum::Normal => {
                     Some(TypingFastPath::Other {
                         om_only_at_word_start: is_standard_scheme(&ScriptListEnum::Normal)
@@ -281,7 +278,7 @@ impl TypingContext {
     ) -> (String, CheckpointResult) {
         let out = core::mem::take(&mut self.scratch.out);
         match fast_path {
-            TypingFastPath::Brahmic { halant, nuqta } => {
+            TypingFastPath::Brahmic => {
                 if self.use_native_numerals && !include_inherent_vowel {
                     transliterate_other_to_brahmic_fast::<true, true, true>(
                         input,
@@ -289,8 +286,6 @@ impl TypingContext {
                         checkpoint.prev_ctx,
                         self.from_script_data,
                         self.to_script_data,
-                        halant,
-                        nuqta,
                         true,
                         false,
                         out,
@@ -302,8 +297,6 @@ impl TypingContext {
                         checkpoint.prev_ctx,
                         self.from_script_data,
                         self.to_script_data,
-                        halant,
-                        nuqta,
                         self.use_native_numerals,
                         include_inherent_vowel,
                         out,

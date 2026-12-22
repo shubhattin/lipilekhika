@@ -1,5 +1,6 @@
 mod context;
 mod custom_rules;
+pub(crate) mod fast_paths;
 pub mod helpers;
 mod matcher;
 mod options;

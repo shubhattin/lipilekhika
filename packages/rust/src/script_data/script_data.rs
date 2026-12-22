@@ -1,10 +1,13 @@
 use core::ops::Deref;
 
+use once_cell::race::OnceBox;
+
 use crate::scripts::ScriptListEnum;
 
 use super::blob::{CustomChars, get_lipi_data, hash_lookup};
 use super::char_table::{CharIndexTable, CharIndexTableU8, DIRECT_KRAMA_FLAG};
-use super::schema::{CompactMapEntry, KramaMeta, ListKind, MapTable};
+use super::schema::{KramaMeta, ListKind, MapTable, ShortText};
+use super::usual_chars::UsualChars;
 
 /// The data of a script, read in place from the embedded `lipi_data.bin` (see `blob.rs`):
 /// every field is a view of it, the lookup tables included (built ahead of time by
@@ -38,10 +41,6 @@ pub struct CommonScriptAttr {
     /// text -> first index, of all the texts
     pub(super) custom_hash: &'static [u8],
 
-    /// The hot fields of `text_to_krama_map`
-    pub compact_map: &'static [CompactMapEntry],
-    /// The hot fields of `typing_text_to_krama_map`
-    pub compact_typing_map: &'static [CompactMapEntry],
     /// Index in `text_to_krama_map` of a sign written as a consonant + halant (the Tamil
     /// anusvAra ம்). Where the sign cannot be it is that consonant + halant.
     pub dead_consonant_sign_index: Option<usize>,
@@ -49,6 +48,14 @@ pub struct CommonScriptAttr {
     pub krama_text_blob: &'static str,
     /// Per krama entry: its text, `ListKind`, svara mAtrA, halant flag (`krama_text_arr`)
     pub krama_meta: &'static [KramaMeta],
+    /// What joins the items when writing this script: the halant (brahmic), else the inherent
+    /// vowel (`schwa_character`)
+    pub joiner: ShortText,
+    /// The halant and the nuqta (each is one character), `u32::MAX` if there is none
+    pub halant_char: u32,
+    pub nuqta_char: u32,
+    /// Built on first use (1 KB), see [`ScriptData::usual_chars`]
+    pub(super) usual_chars: OnceBox<UsualChars>,
 }
 
 #[derive(Debug)]
@@ -100,6 +107,19 @@ impl ScriptData {
     #[inline]
     pub fn is_brahmic(&self) -> bool {
         matches!(self, ScriptData::Brahmic { .. })
+    }
+
+    /// The action table of the usual characters when reading this script (not for typing)
+    #[inline]
+    pub fn usual_chars(&self) -> &UsualChars {
+        self.usual_chars.get_or_init(|| {
+            UsualChars::of(
+                &self.combined_char_lookup,
+                &self.text_to_krama_map,
+                self.krama_meta,
+                self.is_brahmic(),
+            )
+        })
     }
 
     /// The texts of `krama_text_arr` with the kind of their list item

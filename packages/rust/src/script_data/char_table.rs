@@ -59,28 +59,22 @@ impl CharIndexTable {
         if c < BLOCK_SIZE as u32 {
             self.ascii[c as usize]
         } else {
-            let block_id = c >> BLOCK_BITS;
-            if block_id == self.primary_block_id {
-                self.primary_block[c as usize & BLOCK_MASK]
-            } else if self.extra_chars.is_empty() {
-                EMPTY
-            } else {
-                self.get_extra(c)
-            }
+            self.get_raw_non_ascii(ch)
         }
     }
 
-    /// [`Self::get_raw`] for Brahmic input: the primary block is looked at first.
-    ///
-    /// `primary_block_id` is never `0` (checked at load), so ASCII (block `0`) never matches it.
+    /// [`Self::get_raw`] of an ASCII char
     #[inline(always)]
-    pub fn get_raw_brahmic(&self, ch: char) -> u16 {
+    pub fn get_ascii(&self, byte: u8) -> u16 {
+        self.ascii[byte as usize & BLOCK_MASK]
+    }
+
+    /// [`Self::get_raw`] of a char that is not ASCII
+    #[inline(always)]
+    pub fn get_raw_non_ascii(&self, ch: char) -> u16 {
         let c = ch as u32;
-        let block_id = c >> BLOCK_BITS;
-        if block_id == self.primary_block_id {
+        if c >> BLOCK_BITS == self.primary_block_id {
             self.primary_block[c as usize & BLOCK_MASK]
-        } else if c < BLOCK_SIZE as u32 {
-            self.ascii[c as usize]
         } else if self.extra_chars.is_empty() {
             EMPTY
         } else {

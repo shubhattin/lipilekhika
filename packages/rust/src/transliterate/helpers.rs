@@ -157,46 +157,6 @@ pub(crate) fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
     i
 }
 
-/// Fast 8-byte unaligned copy of a `KramaMeta`'s text from `krama_text_blob` into `buf`.
-///
-/// Covers `0..=8` byte krama outputs (99.5%+ of all scripts, including empty inherent-vowel
-/// matras) with a single `u64` load + store when spare capacity permits, falling back otherwise.
-#[inline(always)]
-pub(crate) fn push_krama_meta_fast(buf: &mut String, blob: &str, meta: KramaMeta) {
-    let len = meta.text_len();
-    if len <= 8 && buf.capacity() - buf.len() >= 8 {
-        // SAFETY:
-        // - the load of `lipi_data.bin` checked `text_offset + 8 <= blob.len()` for every
-        //   krama (`blob` ends with 8 NUL bytes), so the 8-byte read is in bounds of `blob`.
-        // - `buf.capacity() - buf.len() >= 8`, so writing 8 bytes at `dst` is in-bounds.
-        // - `set_len(old_len + len)` exposes only the exact `len` valid UTF-8 bytes.
-        unsafe {
-            let src = blob.as_ptr().add(meta.text_offset());
-            let vec = buf.as_mut_vec();
-            let old_len = vec.len();
-            let dst = vec.as_mut_ptr().add(old_len);
-            let word = core::ptr::read_unaligned(src as *const u64);
-            core::ptr::write_unaligned(dst as *mut u64, word);
-            vec.set_len(old_len + len);
-        }
-        return;
-    }
-    if len == 0 {
-        return;
-    }
-    let start = meta.text_offset();
-    // SAFETY: checked at load: `start..start + len` is in bounds and on char boundaries.
-    let s = unsafe { blob.get_unchecked(start..start + len) };
-    push_str_fallback(buf, s);
-}
-
-#[inline(always)]
-pub(crate) fn push_krama_index_fast(buf: &mut String, script_data: &ScriptData, idx: usize) {
-    if let Some(&meta) = script_data.krama_meta.get(idx) {
-        push_krama_meta_fast(buf, script_data.krama_text_blob, meta);
-    }
-}
-
 /// `String::push_str` specialised for the 1..=16 byte pieces that make up almost all
 /// transliteration output: overlapping fixed-size copies lower to a couple of unaligned
 /// moves instead of a call into libc `memcpy`.
@@ -520,7 +480,19 @@ impl PrevContextBuilder {
         if text.is_none_or(|s| s.is_empty()) {
             return;
         }
-        let tag = kind.map_or(0u32, |k| k as u32) | ((is_nuqta as u32) << 4);
+        self.push_item(kind, is_nuqta);
+    }
+
+    /// [`Self::push`] of an item that has a text
+    #[inline(always)]
+    pub fn push_item(&mut self, kind: Option<ListKind>, is_nuqta: bool) {
+        self.push_tag(kind.map_or(0u32, |k| k as u32), is_nuqta);
+    }
+
+    /// [`Self::push_item`] with the kind as its number (`KramaMeta::kind_tag`)
+    #[inline(always)]
+    pub fn push_tag(&mut self, kind: u32, is_nuqta: bool) {
+        let tag = kind | ((is_nuqta as u32) << 4);
         self.state = ((self.state << 8) & 0x00FF_FFFF) | tag;
         if (self.len as usize) < PREV_CONTEXT_MAX_LEN {
             self.len += 1;

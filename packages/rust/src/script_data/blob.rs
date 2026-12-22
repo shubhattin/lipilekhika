@@ -15,6 +15,7 @@ use once_cell::race::OnceBox;
 use super::char_table::{BLOCK_SIZE, CharIndexTable, CharIndexTableU8, EMPTY, EMPTY_U8};
 use super::schema::{
     CheckInEnum, CompactMapEntry, CustomOptionScriptTypeEnum, KramaMeta, ListKind, MapTable,
+    ShortText,
 };
 use super::script_data::{CommonScriptAttr, ScriptData};
 use crate::custom_options::CustomOptions;
@@ -561,14 +562,14 @@ impl Overflow {
             }
             None
         } else {
-            self.get_from_table(r, ch)
+            Self::get_from_table(self.pools, r, ch)
         }
     }
 
     /// More than 4 transitions (eg `.`, `#`, Gurumukhi `ੱ`): a char table
     #[inline(never)]
-    fn get_from_table(&self, r: OverflowRec, ch: char) -> Option<usize> {
-        self.pools.char_table_u8(r.char_table()).get(ch)
+    fn get_from_table(pools: &'static Pools, r: OverflowRec, ch: char) -> Option<usize> {
+        pools.char_table_u8(r.char_table()).get(ch)
     }
 }
 
@@ -848,11 +849,17 @@ fn load(b: &'static [u8], pools: &'static Pools) -> LipiData {
     for r in customs {
         pools.str(r.text);
     }
-    // the typing tables of every script hold krama indexes of Normal
-    let normal_kramas = scripts
-        .iter()
-        .find(|s| pools.str(s.name) == "Normal")
-        .map_or(0, |s| s.kramas.len as usize);
+    // the krama indexes of a script are used in the other scripts too
+    let kramas_count = scripts.first().map_or(0, |s| s.kramas.len as usize);
+    assert!(
+        scripts
+            .iter()
+            .all(|s| s.kramas.len as usize == kramas_count)
+            && krama_meta
+                .iter()
+                .all(|m| (m.matra_krama_idx() as isize) < kramas_count as isize),
+        "lipi_data.bin: the krama lists differ in length"
+    );
 
     let script_data = scripts
         .iter()
@@ -873,8 +880,12 @@ fn load(b: &'static [u8], pools: &'static Pools) -> LipiData {
                 recs: &ov_recs[s.typing_ov.range()],
                 pools,
             };
-            check_transitions(&compact_maps[maps.clone()], maps_overflow);
-            check_transitions(&compact_maps[typing_maps.clone()], typing_overflow);
+            check_map(&compact_maps[maps.clone()], maps_overflow, kramas_count);
+            check_map(
+                &compact_maps[typing_maps.clone()],
+                typing_overflow,
+                kramas_count,
+            );
             let map_table = |r: core::ops::Range<usize>, overflow: Overflow| MapTable {
                 compact: &compact_maps[r.clone()],
                 text_off: &map_text_off[r.clone()],
@@ -897,7 +908,18 @@ fn load(b: &'static [u8], pools: &'static Pools) -> LipiData {
             };
             pools.check_char_table_u8(s.krama_chars, kramas.len());
             pools.check_char_table_u16(s.combined_chars, maps.len(), kramas.len());
-            pools.check_char_table_u16(s.typing_combined_chars, typing_maps.len(), normal_kramas);
+            pools.check_char_table_u16(s.typing_combined_chars, typing_maps.len(), kramas.len());
+            let halant = pools.str(s.halant);
+            let nuqta = pools.opt_str(s.nuqta);
+            let schwa_character = pools.str(s.schwa_character);
+            let single_char = |text: &str| {
+                let mut chars = text.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(c), None) => c as u32,
+                    (None, _) => u32::MAX,
+                    _ => panic!("lipi_data.bin: a halant or nuqta is not one character"),
+                }
+            };
             let common_script_attr = CommonScriptAttr {
                 script_name,
                 script_id: *id,
@@ -914,23 +936,26 @@ fn load(b: &'static [u8], pools: &'static Pools) -> LipiData {
                 map_hash: hash(s.map_hash, maps.len()),
                 typing_hash: hash(s.typing_hash, typing_maps.len()),
                 custom_hash: hash(s.custom_hash, s.customs.len as usize),
-                compact_map: &compact_maps[maps],
-                compact_typing_map: &compact_maps[typing_maps],
                 dead_consonant_sign_index: usize::try_from(s.dead_consonant_sign).ok(),
                 krama_text_blob: pools.strs,
                 krama_meta: kramas,
+                joiner: ShortText::of(if s.kind == 1 { halant } else { schwa_character })
+                    .expect("lipi_data.bin: a halant or inherent vowel is too long"),
+                halant_char: single_char(halant),
+                nuqta_char: single_char(nuqta.unwrap_or_default()),
+                usual_chars: OnceBox::new(),
             };
             if s.kind == 1 {
                 ScriptData::Brahmic {
                     common_script_attr,
                     schwa_property: s.schwa_property != 0,
-                    halant: pools.str(s.halant),
-                    nuqta: pools.opt_str(s.nuqta),
+                    halant,
+                    nuqta,
                 }
             } else {
                 ScriptData::Other {
                     common_script_attr,
-                    schwa_character: pools.str(s.schwa_character),
+                    schwa_character,
                 }
             }
         })
@@ -1037,12 +1062,18 @@ fn check_texts(
     }
 }
 
-/// Every trie transition of the entries `maps` (of one map of a script) is in bounds: its
-/// target is an entry of `maps`, its overflow transitions are in `overflow`.
-fn check_transitions(maps: &[CompactMapEntry], overflow: Overflow) {
+/// The entries `maps` (of one map of a script) are in bounds: their krama indexes are below
+/// `kramas_count`, the target of every trie transition is an entry of `maps`, the overflow
+/// transitions are in `overflow`.
+fn check_map(maps: &[CompactMapEntry], overflow: Overflow, kramas_count: usize) {
     let pools = overflow.pools;
     let target = |t: u8| usize::from(t) < maps.len();
+    let krama = |k: i8| (k as isize) < kramas_count as isize;
     for e in maps {
+        assert!(
+            krama(e.single_krama) && krama(e.fallback_krama_idx),
+            "lipi_data.bin: a krama of a map entry is out of bounds"
+        );
         let ok = (e.t0_char == CompactMapEntry::NO_CHAR || target(e.t0_target))
             && (e.t1_char == CompactMapEntry::NO_CHAR || target(e.t1_target));
         assert!(ok, "lipi_data.bin: a trie transition is out of bounds");

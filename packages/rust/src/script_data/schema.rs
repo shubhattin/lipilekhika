@@ -116,9 +116,16 @@ impl KramaMeta {
         ((self.0 >> 14) & 0x1F) as usize
     }
 
+    /// [`Self::kind`] as its number, `0` if none. The loops compare it: the `match` of `kind` is
+    /// a jump table there.
+    #[inline(always)]
+    pub const fn kind_tag(self) -> u32 {
+        (self.0 >> 19) & 0x7
+    }
+
     #[inline(always)]
     pub const fn kind(self) -> Option<ListKind> {
-        match (self.0 >> 19) & 0x7 {
+        match self.kind_tag() {
             1 => Some(ListKind::Anya),
             2 => Some(ListKind::Vyanjana),
             3 => Some(ListKind::Matra),
@@ -143,11 +150,38 @@ impl KramaMeta {
     }
 
     #[inline(always)]
+    pub const fn is_halant_or_nuqta(self) -> bool {
+        (self.0 & (KRAMA_FLAG_HALANT | KRAMA_FLAG_NUQTA)) != 0
+    }
+
+    #[inline(always)]
     pub const fn list_meta(self) -> ListMeta {
         ListMeta {
             kind: self.kind(),
             matra_krama_idx: self.matra_krama_idx(),
         }
+    }
+}
+
+/// A text of at most 8 bytes, to be stored with one 8-byte write
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ShortText {
+    /// The bytes of the text, then zeros
+    pub word: u64,
+    pub len: u8,
+}
+
+impl ShortText {
+    /// `None` if `text` is longer than 8 bytes
+    pub fn of(text: &str) -> Option<ShortText> {
+        let mut word = [0u8; 8];
+        for (i, &b) in text.as_bytes().iter().enumerate() {
+            *word.get_mut(i)? = b;
+        }
+        Some(ShortText {
+            word: u64::from_le_bytes(word),
+            len: text.len() as u8,
+        })
     }
 }
 
@@ -197,7 +231,7 @@ impl CompactMapEntry {
     pub const FLAG_HAS_TRANS: u8 = 1 << 3;
 
     #[inline(always)]
-    pub fn krama_kind(self) -> KramaKind {
+    pub fn krama_kind(&self) -> KramaKind {
         match self.flags & 0x3 {
             1 => KramaKind::HasOutput,
             2 => KramaKind::PrefixOnly,
@@ -206,23 +240,29 @@ impl CompactMapEntry {
     }
 
     #[inline(always)]
-    pub fn has_next(self) -> bool {
+    pub fn has_next(&self) -> bool {
         (self.flags & Self::FLAG_HAS_NEXT) != 0
     }
 
     #[inline(always)]
-    pub fn has_transitions(self) -> bool {
+    pub fn has_transitions(&self) -> bool {
         (self.flags & Self::FLAG_HAS_TRANS) != 0
+    }
+
+    /// `fallback_list_kind` as its number, `0` if none
+    #[inline(always)]
+    pub fn fallback_kind_tag(&self) -> u32 {
+        self.fallback_list_kind.map_or(0, |k| k as u32)
     }
 
     /// The number of characters of the key
     #[inline(always)]
-    pub fn char_len(self) -> u8 {
+    pub fn char_len(&self) -> u8 {
         self.flags >> 4
     }
 
     #[inline(always)]
-    pub fn next_target(self, ch: char, overflow: &Overflow) -> Option<usize> {
+    pub fn next_target(&self, ch: char, overflow: &Overflow) -> Option<usize> {
         let c = ch as u32;
         if u32::from(self.t0_char) == c {
             Some(self.t0_target as usize)
@@ -340,6 +380,25 @@ impl MapTable {
     #[inline(always)]
     pub fn entry(&self, i: usize) -> CompactMapEntry {
         self.compact[i]
+    }
+
+    /// The hot fields of every entry, `len()` of them
+    #[inline(always)]
+    pub fn entries(&self) -> *const CompactMapEntry {
+        self.compact.as_ptr()
+    }
+
+    /// [`Self::entry`] in place
+    #[inline(always)]
+    pub fn entry_ref(&self, i: usize) -> &'static CompactMapEntry {
+        &self.compact[i]
+    }
+
+    /// The index of `entry`, which must be one of this table
+    #[inline]
+    pub fn index_of(&self, entry: &'static CompactMapEntry) -> usize {
+        let offset = entry as *const CompactMapEntry as usize - self.compact.as_ptr() as usize;
+        offset / core::mem::size_of::<CompactMapEntry>()
     }
 
     /// Entry `i`
