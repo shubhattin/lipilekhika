@@ -264,7 +264,7 @@ where
     ///
     /// Returns the index in `text_to_krama_map` (and from Tamil-Extended the superscript read
     /// with it)
-    #[inline(always)]
+    #[cfg_attr(not(feature = "compact-data"), inline(always))]
     fn scan_longest_match(&self, ch: char, text_index: usize) -> TextMatch {
         if self.ta_ext_skip_index != -1 {
             return self.scan_longest_match_with_ta_ext_skip(text_index);
@@ -376,7 +376,7 @@ where
 
     /// A sign written as a dead consonant (Tamil anusvAra ம்) with no syllable to go with (the
     /// start of a word, after a halant): only the consonant is read (in Step 2), the halant next
-    #[inline(always)]
+    #[cfg_attr(not(feature = "compact-data"), inline(always))]
     fn is_dead_consonant_sign_without_base(&self, match_index: usize, text_index: usize) -> bool {
         Some(match_index) == self.from_script_data.dead_consonant_sign_index
             && !self.use_typing_map
@@ -421,7 +421,7 @@ where
     /// loop then skips it), also when the match itself is dropped here.
     ///
     /// - `ch`: the character at `text_index`
-    #[inline(always)]
+    #[cfg_attr(not(feature = "compact-data"), inline(always))]
     pub(super) fn match_text_to_krama(&self, ch: char, text_index: usize) -> TextMatch {
         let mut text_match = self.scan_longest_match(ch, text_index);
         let Some(match_index) = text_match.index else {

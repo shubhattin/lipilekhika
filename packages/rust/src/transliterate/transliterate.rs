@@ -149,7 +149,7 @@ where
 {
     /// The superscript of a Tamil-Extended match that was read with it (see
     /// `ta_ext_skip_index`)
-    #[inline(always)]
+    #[cfg_attr(not(feature = "compact-data"), inline(always))]
     fn skip_consumed_ta_ext_superscript(&mut self, text_index: usize) -> bool {
         if self.ta_ext_skip_index == -1 || (text_index as isize) < self.ta_ext_skip_index {
             return false;
@@ -217,7 +217,7 @@ where
     /// The characters that are copied as they are (not looked up in the script data).
     ///
     /// Returns `true` when the character was one of them (it is emitted and advanced over)
-    #[inline(always)]
+    #[cfg_attr(not(feature = "compact-data"), inline(always))]
     fn emit_passthrough_char(&mut self, ch: char, text_index: usize) -> bool {
         if is_skip_char(ch) && !(ch == '~' && self.tilde_is_text) {
             self.emit_skip_char(ch);
@@ -231,7 +231,7 @@ where
     }
 
     /// brahmic -> other: the list metadata (type info) that stands for a match of the brahmic text
-    #[inline(always)]
+    #[cfg_attr(not(feature = "compact-data"), inline(always))]
     fn source_list_meta_of_match(&self, map: &TextToKramaMap, krama: &[i16]) -> ListMeta {
         let from_script_data = self.from_script_data;
         // pick a brahmic list item (from-script) if available
@@ -269,7 +269,7 @@ where
     }
 
     /// other -> brahmic: the context update for a match, the item is of the brahmic target
-    #[inline(always)]
+    #[cfg_attr(not(feature = "compact-data"), inline(always))]
     fn update_context_for_brahmic_target(
         &mut self,
         matched_text: &'a str,
@@ -308,7 +308,7 @@ where
     ///
     /// Returns `true` when the cleanup already wrote the item (as the mAtrA of the vyanjana
     /// before)
-    #[inline(always)]
+    #[cfg_attr(not(feature = "compact-data"), inline(always))]
     fn update_context_for_match(
         &mut self,
         matched_text: &'a str,
@@ -364,7 +364,7 @@ where
     }
 
     /// A match with a krama (at least one entry is not `-1`): emitted directly
-    #[inline(always)]
+    #[cfg_attr(not(feature = "compact-data"), inline(always))]
     fn emit_match_krama(
         &mut self,
         matched_text: &'a str,
@@ -417,7 +417,7 @@ where
     /// Returns `false` when the entry has no krama of its own: its text is read in Step 2
     ///
     /// - `superscript_detached`: see [`super::tamil_ext::TaExtSuperscript::detached`]
-    #[inline(always)]
+    #[cfg_attr(not(feature = "compact-data"), inline(always))]
     fn emit_match(&mut self, match_index: usize, superscript_detached: bool) -> bool {
         let text_to_krama_map = self.text_to_krama_map;
         let to_script_data = self.to_script_data;
@@ -485,7 +485,7 @@ where
     }
 
     /// The context update for the krama entry `index` read in Step 2, by the mode
-    #[inline(always)]
+    #[cfg_attr(not(feature = "compact-data"), inline(always))]
     fn update_context_for_krama_char(
         &mut self,
         text: &'a str,
@@ -519,7 +519,7 @@ where
     ///
     /// The cursor is already after the character `ch` (or after the match without krama,
     /// `match_index`).
-    #[inline(always)]
+    #[cfg_attr(not(feature = "compact-data"), inline(always))]
     fn emit_krama_char(&mut self, ch: char, match_index: Option<usize>) {
         let from_script_data = self.from_script_data;
         let to_script_data = self.to_script_data;
@@ -603,7 +603,7 @@ pub fn transliterate_text_core(
 /// `#[inline]`: the typing context calls it with fixed options (typing mode, from `Normal`), in
 /// its own copy the compiler drops the branches that never run there (measured: about 10% of the
 /// typing time).
-#[inline(always)]
+#[cfg_attr(not(feature = "compact-data"), inline(always))]
 #[allow(clippy::too_many_arguments)]
 pub fn transliterate_text_core_with(
     text: &str,

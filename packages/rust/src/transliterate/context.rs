@@ -183,7 +183,7 @@ where
     }
 
     /// The last context item is a vyanjana, or a vyanjana + nuqta
-    #[inline(always)]
+    #[cfg_attr(not(feature = "compact-data"), inline(always))]
     pub(super) fn prev_ends_with_vyanjana(&self) -> bool {
         self.prev_context.ends_with_vyanjana()
     }
@@ -196,7 +196,7 @@ where
     }
 
     /// Emits the (skipped) halant in other -> brahmic conversion
-    #[inline(always)]
+    #[cfg_attr(not(feature = "compact-data"), inline(always))]
     fn emit_halant(&mut self) {
         let (
             Some(brahmic_halant),
@@ -228,14 +228,14 @@ where
 
     /// vyanjana (+ nuqta) + mAtrA in the context: the syllable is complete, an `anya` after it
     /// starts with an empty context
-    #[inline(always)]
+    #[cfg_attr(not(feature = "compact-data"), inline(always))]
     fn clear_context_after_matra(&mut self) {
         self.prev_context.clear_if_vyanjana_matra();
     }
 
     /// brahmic -> other: the inherent vowel of the vyanjana before the item, when the item is
     /// not its mAtrA or halant
-    #[inline(always)]
+    #[cfg_attr(not(feature = "compact-data"), inline(always))]
     fn emit_pending_schwa(&mut self, item_text: Option<&'a str>, item_meta: ListMeta) {
         // Short-circuit chain ordered cheapest/most selective first (all checks are pure).
         // Since `item_text != halant` is required, the former `to_anya_or_null`
@@ -260,7 +260,7 @@ where
     /// takes the halant.
     ///
     /// Returns `true` when the item (the mAtrA) was written to the result here
-    #[inline(always)]
+    #[cfg_attr(not(feature = "compact-data"), inline(always))]
     fn join_to_prev_vyanjana(&mut self, item_text: Option<&'a str>, item_meta: ListMeta) -> bool {
         let to_script_data = self.to_script_data;
         let prev_is_vyanjana = self.prev_context.last_is_vyanjana();
@@ -299,7 +299,7 @@ where
     }
 
     /// The typing mode context clear, then the item is added to the context
-    #[inline(always)]
+    #[cfg_attr(not(feature = "compact-data"), inline(always))]
     fn update_prev_context(
         &mut self,
         item: PrevContextItem<'a>,
@@ -335,7 +335,7 @@ where
     ///   can follow)
     ///
     /// Returns `true` when the current write already handled concatenation/reordering.
-    #[inline(always)]
+    #[cfg_attr(not(feature = "compact-data"), inline(always))]
     pub(super) fn prev_context_cleanup(
         &mut self,
         item: PrevContextItem<'a>,
@@ -351,7 +351,7 @@ where
     ///
     /// Always inlined, with its parts: it runs for every item, and as a call the compiler has to
     /// reload the fields of the context after it (measured: about 9% of the transliteration time).
-    #[inline(always)]
+    #[cfg_attr(not(feature = "compact-data"), inline(always))]
     pub(super) fn prev_context_cleanup_ext(
         &mut self,
         item: PrevContextItem<'a>,
@@ -394,7 +394,7 @@ where
 
 /// The text of a match as it is stored in the context: a match which is the halant (a halant
 /// variant matched as a whole, or the halant typed by its own key) is stored as the halant itself
-#[inline(always)]
+#[cfg_attr(not(feature = "compact-data"), inline(always))]
 pub(super) fn context_text_of_match<'a>(
     script_data: &ScriptData,
     krama: &[i16],

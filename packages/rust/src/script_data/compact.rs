@@ -38,8 +38,60 @@ const KRAMA_HALANT: usize = 49;
 const KRAMA_NUQTA: usize = 50;
 const KRAMA_VYANJANAS: core::ops::RangeInclusive<usize> = 52..=100;
 
+/// The items of a list, separated by one ASCII character. It is an iterator, of its own type and
+/// not generic so that there is one copy of its code: no item for an empty text, and `field` (an
+/// empty text after the last one) for the parts of a record.
+#[derive(Clone, Copy)]
+struct Items {
+    rest: Option<&'static str>,
+    separator: u8,
+}
+
+fn items(text: &'static str, separator: u8) -> Items {
+    Items {
+        rest: Some(text).filter(|t| !t.is_empty()),
+        separator,
+    }
+}
+
+impl Iterator for Items {
+    type Item = &'static str;
+
+    #[inline(never)]
+    fn next(&mut self) -> Option<&'static str> {
+        let text = self.rest?;
+        let end = text.bytes().position(|b| b == self.separator);
+        let (item, rest) = match end {
+            // SAFETY: the byte at `i` is ASCII (every separator is): a character of its own.
+            Some(i) => unsafe { (text.get_unchecked(..i), Some(text.get_unchecked(i + 1..))) },
+            None => (text, None),
+        };
+        self.rest = rest;
+        Some(item)
+    }
+}
+
+impl Items {
+    fn field(&mut self) -> &'static str {
+        self.next().unwrap_or_default()
+    }
+
+    /// The text after the items read so far
+    fn remaining(self) -> &'static str {
+        self.rest.unwrap_or_default()
+    }
+
+    /// Item `index`, an empty text if there is none
+    fn at(mut self, index: usize) -> &'static str {
+        for _ in 0..index {
+            self.next();
+        }
+        self.field()
+    }
+}
+
 fn line(index: usize) -> &'static str {
-    DATA.split('\n').nth(index).unwrap_or_default()
+    items(DATA, b'\n').at(index)
 }
 
 fn number(text: &str) -> i16 {
@@ -50,21 +102,26 @@ fn number(text: &str) -> i16 {
     })
 }
 
-/// The items of a list, none for an empty text
-fn list(text: &'static str, separator: char) -> impl Iterator<Item = &'static str> {
-    text.split(separator).filter(move |_| !text.is_empty())
+#[inline(never)]
+fn numbers(text: &'static str) -> &'static [i16] {
+    let mut numbers = Vec::new();
+    for item in items(text, b'/') {
+        numbers.push(number(item));
+    }
+    numbers.leak()
 }
 
-fn numbers(text: &'static str) -> &'static [i16] {
-    list(text, '/').map(number).collect::<Vec<_>>().leak()
+/// `0` for an empty text (none)
+fn digit(text: &str) -> u8 {
+    text.bytes().next().map_or(0, |b| b - b'0')
 }
 
 fn kind_of(text: &str) -> Option<ListKind> {
-    match text {
-        "1" => Some(ListKind::Anya),
-        "2" => Some(ListKind::Vyanjana),
-        "3" => Some(ListKind::Matra),
-        "4" => Some(ListKind::Svara),
+    match digit(text) {
+        1 => Some(ListKind::Anya),
+        2 => Some(ListKind::Vyanjana),
+        3 => Some(ListKind::Matra),
+        4 => Some(ListKind::Svara),
         _ => None,
     }
 }
@@ -82,28 +139,33 @@ fn split_last_char(text: &str) -> (&str, char) {
     (chars.as_str(), last)
 }
 
-/// The `position`th character of a script block that `c` stands for: the encoded characters are
-/// printable ASCII without `"',/:\`` + `~`, in order
-fn alphabet_position(c: char) -> Option<usize> {
-    let skipped = "\"',/:\\`~";
-    (('!'..='~').contains(&c) && !skipped.contains(c))
-        .then(|| ('!'..c).filter(|&x| !skipped.contains(x)).count())
-}
-
 /// Appends the decoded `text` (of a script whose block starts at `block`, `0`: not encoded)
+///
+/// A character of the block is a printable ASCII one, without `",'/:\` and the two that start
+/// something longer: `~` + one of the characters that are not as common, and `` ` `` + a
+/// character that is not of the block. The first two lines are the places in the block of these
+/// characters, in order.
 fn decode(text: &str, block: u32, out: &mut String) {
     let of_block = |offsets: usize, c: char| {
-        let offset = alphabet_position(c).and_then(|i| list(line(offsets), ',').nth(i));
-        offset.and_then(|o| char::from_u32(block + number(o) as u32))
+        let skipped = "\"',/:\\`~";
+        if !('!'..='~').contains(&c) || skipped.contains(c) {
+            return c;
+        }
+        let place = c as usize - '!' as usize;
+        let place = place - skipped.chars().filter(|&s| s < c).count();
+        let offset = number(items(line(offsets), b',').at(place));
+        char::from_u32(block + offset as u32).unwrap_or(c)
     };
     let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        out.extend(match c {
-            _ if block == 0 => Some(c),
-            '`' => chars.next(),
-            '~' => chars.next().and_then(|c| of_block(1, c)),
-            _ => of_block(0, c).or(Some(c)),
-        });
+    while let Some(mut c) = chars.next() {
+        if block != 0 {
+            c = match c {
+                '`' => chars.next().unwrap_or(c),
+                '~' => of_block(1, chars.next().unwrap_or(c)),
+                _ => of_block(0, c),
+            };
+        }
+        out.push(c);
     }
 }
 
@@ -212,12 +274,11 @@ fn insert(entries: &mut Vec<Entry>, entry: Entry) -> bool {
 
 /// `text:krama/krama:kind:custom_back_ref`, the parts after the text may be missing or empty
 fn read_entries(entries: &mut Vec<Entry>, text: &'static str, block: u32) {
-    for item in list(text, ',') {
-        let mut parts = item.split(':');
-        let mut part = || parts.next().unwrap_or_default();
+    for item in items(text, b',') {
+        let mut parts = items(item, b':');
         let mut key = String::new();
-        decode(part(), block, &mut key);
-        let (krama, kind, custom) = (part(), part(), part());
+        decode(parts.field(), block, &mut key);
+        let (krama, kind, custom) = (parts.field(), parts.field(), parts.field());
         let entry = Entry {
             text: key.leak(),
             krama: (!krama.is_empty()).then(|| numbers(krama)),
@@ -383,27 +444,23 @@ impl TypingRef {
 
 /// `parent entries customs`: the entries are the ones that differ from the typing map `parent`
 fn read_typing_entries(entries: &mut Vec<Entry>, index: usize) {
-    let mut parts = line(FIRST_TYPING_MAP_LINE + index).split(' ');
-    if let Some(parent) = parts.next().filter(|p| !p.is_empty()) {
-        read_typing_entries(entries, number(parent) as usize);
+    let mut parts = items(line(FIRST_TYPING_MAP_LINE + index), b' ');
+    let parent = parts.field();
+    if !parent.is_empty() {
+        read_typing_entries(entries, digit(parent) as usize);
     }
-    read_entries(entries, parts.next().unwrap_or_default(), 0);
+    read_entries(entries, parts.field(), 0);
 }
 
 fn read_customs(index: usize) -> CustomChars {
-    let customs = line(FIRST_TYPING_MAP_LINE + index).split(' ').nth(2);
-    CustomChars(
-        list(customs.unwrap_or_default(), ',')
-            .map(|item| {
-                let mut parts = item.split(':');
-                let mut part = || parts.next().unwrap_or_default();
-                let (text, back_ref) = (part(), part());
-                let back_ref = (!back_ref.is_empty()).then(|| number(back_ref));
-                (text, kind_of(part()), back_ref)
-            })
-            .collect::<Vec<_>>()
-            .leak(),
-    )
+    let mut customs = Vec::new();
+    for item in items(items(line(FIRST_TYPING_MAP_LINE + index), b' ').at(2), b',') {
+        let mut parts = items(item, b':');
+        let (text, back_ref) = (parts.field(), parts.field());
+        let back_ref = (!back_ref.is_empty()).then(|| number(back_ref));
+        customs.push((text, kind_of(parts.field()), back_ref));
+    }
+    CustomChars(customs.leak())
 }
 
 /// The primary block of the characters of a script without one of its own: Latin Extended
@@ -412,68 +469,68 @@ const DEFAULT_BLOCK: u32 = 0x1e00;
 
 /// `flags block typing_map kramas entries`
 fn read_script(index: usize) -> ScriptData {
-    let mut parts = line(FIRST_SCRIPT_LINE + index).splitn(5, ' ');
-    let mut part = || parts.next().unwrap_or_default();
-    let (flags, block, typing, kramas, map) = (part(), part(), part(), part(), part());
-    let is_brahmic = flags != "0";
+    let mut parts = items(line(FIRST_SCRIPT_LINE + index), b' ');
+    let (flags, block, typing) = (digit(parts.field()), parts.field(), parts.field());
+    let is_brahmic = flags != 0;
     let block = u32::from_str_radix(block, 16).unwrap_or(0);
-    let typing = (!typing.is_empty()).then(|| number(typing) as usize);
+    let typing = (!typing.is_empty()).then(|| digit(typing) as usize);
 
-    // the krama texts (`KramaMeta` needs them in one text with 8 more bytes after it)
-    let mut joined = String::new();
-    decode(kramas, block, &mut joined);
-    let mut texts: Vec<&str> = joined.split(',').collect();
-    let text_of = |i: usize| texts.get(i).copied().unwrap_or_default();
-    let (halant, nuqta) = (text_of(KRAMA_HALANT), text_of(KRAMA_NUQTA));
+    // The texts of the kramas, in one text with 8 more bytes after them (for `krama_text_blob`)
     let mut blob = String::new();
-    let mut krama_meta = Vec::with_capacity(texts.len());
-    for (i, text) in texts.iter().enumerate() {
-        let (mut kind, mut matra, mut krama_flags) = (0, -1, 0);
-        if is_brahmic {
-            if KRAMA_VOWELS.contains(&i) {
-                // a svara, then its mAtrA
-                kind = ListKind::Matra as u32;
-                if i % 2 == 1 {
-                    kind = ListKind::Svara as u32;
-                    let is_repeated = i >= 3 && *text == texts[i - 2];
-                    matra = if is_repeated {
-                        i as i32 - 1
-                    } else {
-                        i as i32 + 1
-                    };
-                }
-            } else if KRAMA_VYANJANAS.contains(&i) {
-                kind = ListKind::Vyanjana as u32;
-            }
-            if *text == halant {
-                krama_flags |= KRAMA_FLAG_HALANT;
-            }
-            if !nuqta.is_empty() && *text == nuqta {
-                krama_flags |= KRAMA_FLAG_NUQTA;
-            }
-        }
+    let mut krama_meta = Vec::new();
+    for text in items(parts.field(), b',') {
+        let start = blob.len();
+        decode(text, block, &mut blob);
         krama_meta.push(KramaMeta(
-            blob.len() as u32
-                | (text.len() as u32) << 14
-                | kind << 19
-                | ((matra + 1) as u32) << 22
-                | krama_flags,
+            start as u32 | ((blob.len() - start) as u32) << 14,
         ));
-        blob.push_str(text);
     }
     blob.push_str("\0\0\0\0\0\0\0\0");
     let blob: &'static str = blob.leak();
-    let krama_meta: &'static [KramaMeta] = krama_meta.leak();
-    let text = |i: usize| -> &'static str {
-        let km = krama_meta[i];
+    let text_of = |km: KramaMeta| -> &'static str {
         &blob[km.text_offset()..km.text_offset() + km.text_len()]
     };
-    texts.clear();
-    let kramas = || (0..krama_meta.len()).map(text);
+    let text = |krama_meta: &[KramaMeta], i: usize| text_of(krama_meta[i]);
+    let (halant, nuqta, schwa_character) = (
+        text(&krama_meta, KRAMA_HALANT),
+        text(&krama_meta, KRAMA_NUQTA),
+        text(&krama_meta, KRAMA_SCHWA),
+    );
+    let halant = if is_brahmic { halant } else { "" };
+    let nuqta = Some(nuqta).filter(|n| is_brahmic && !n.is_empty());
+    if is_brahmic {
+        for i in 0..krama_meta.len() {
+            let text_i = text(&krama_meta, i);
+            // (a svara, then its mAtrA)
+            let is_svara = i % 2 == 1;
+            let (kind, matra) = if KRAMA_VYANJANAS.contains(&i) {
+                (ListKind::Vyanjana as u32, 0)
+            } else if !KRAMA_VOWELS.contains(&i) {
+                (0, 0)
+            } else if !is_svara {
+                (ListKind::Matra as u32, 0)
+            } else if i >= 3 && text_i == text(&krama_meta, i - 2) {
+                // the same svara again: it has the first mAtrA
+                (ListKind::Svara as u32, i as u32)
+            } else {
+                (ListKind::Svara as u32, i as u32 + 2)
+            };
+            let mut bits = kind << 19 | matra << 22;
+            if text_i == halant {
+                bits |= KRAMA_FLAG_HALANT;
+            }
+            if Some(text_i) == nuqta {
+                bits |= KRAMA_FLAG_NUQTA;
+            }
+            krama_meta[i].0 |= bits;
+        }
+    }
+    let krama_meta: &'static [KramaMeta] = krama_meta.leak();
+    let kramas = || krama_meta.iter().map(|&km| text_of(km));
     let krama_index = |t: &str| kramas().position(|k| k == t);
 
     let mut entries = Vec::new();
-    read_entries(&mut entries, map, block);
+    read_entries(&mut entries, parts.remaining(), block);
     // The entries on the way to a longer text which are what their text is in the krama texts are
     // left out: here they are added again.
     let mut i = 0;
@@ -500,13 +557,6 @@ fn read_script(index: usize) -> ScriptData {
         let i = krama_index(text);
         i.is_some_and(|i| krama_meta[i].kind() == Some(ListKind::Vyanjana))
     };
-    let (halant, nuqta) = if is_brahmic {
-        (text(KRAMA_HALANT), Some(text(KRAMA_NUQTA)))
-    } else {
-        ("", None)
-    };
-    let nuqta = nuqta.filter(|n| !n.is_empty());
-    let schwa_character = text(KRAMA_SCHWA);
     let char_code = |text: &str| single_char(text).map_or(u32::MAX, u32::from);
     let common_script_attr = CommonScriptAttr {
         script_name: SCRIPTS[index].0,
@@ -547,7 +597,7 @@ fn read_script(index: usize) -> ScriptData {
     if is_brahmic {
         ScriptData::Brahmic {
             common_script_attr,
-            schwa_property: flags == "2",
+            schwa_property: flags == 2,
             halant,
             nuqta,
         }
@@ -572,7 +622,7 @@ pub struct TextList(&'static str);
 
 impl TextList {
     pub fn iter(&self) -> impl Iterator<Item = &'static str> + '_ {
-        list(self.0, '/')
+        items(self.0, b'/')
     }
 }
 
@@ -626,26 +676,30 @@ impl CustomOptionInfo {
 
 /// `kind:use_replace:check_in:prev:following:replace_with:to_replace:replace_text`
 fn read_rule(text: &'static str) -> Rule {
-    let mut parts = text.split(':');
-    let mut part = || parts.next().unwrap_or_default();
-    let is_direct = part() == "1";
-    let use_replace = match part() {
-        "1" => Some(false),
-        "2" => Some(true),
+    let mut parts = items(text, b':');
+    let is_direct = digit(parts.field()) == 1;
+    let use_replace = match digit(parts.field()) {
+        0 => None,
+        n => Some(n == 2),
+    };
+    let check_in = match digit(parts.field()) {
+        1 => Some(CheckInEnum::Input),
+        2 => Some(CheckInEnum::Output),
         _ => None,
     };
-    let check_in = match part() {
-        "1" => Some(CheckInEnum::Input),
-        "2" => Some(CheckInEnum::Output),
-        _ => None,
-    };
-    let (prev, following, replace_with) = (numbers(part()), numbers(part()), numbers(part()));
+    let prev = numbers(parts.field());
+    let following = numbers(parts.field());
+    let replace_with = numbers(parts.field());
     if is_direct {
+        let mut to_replace = Vec::new();
+        for group in items(parts.field(), b',') {
+            to_replace.push(numbers(group));
+        }
         Rule::DirectReplace {
             use_replace,
-            to_replace: ToReplace(list(part(), ',').map(numbers).collect::<Vec<_>>().leak()),
+            to_replace: ToReplace(to_replace.leak()),
             replace_with,
-            replace_text: Some(part()).filter(|t| !t.is_empty()),
+            replace_text: Some(parts.field()).filter(|t| !t.is_empty()),
             check_in,
         }
     } else {
@@ -661,13 +715,14 @@ fn read_rule(text: &'static str) -> Rule {
 
 /// `type:names`
 fn read_scripts(text: &'static str) -> (Option<CustomOptionScriptTypeEnum>, Option<TextList>) {
-    let (kind, names) = text.split_once(':').unwrap_or_default();
-    let kind = match kind {
-        "1" => Some(CustomOptionScriptTypeEnum::Brahmic),
-        "2" => Some(CustomOptionScriptTypeEnum::Other),
-        "3" => Some(CustomOptionScriptTypeEnum::All),
+    let mut parts = items(text, b':');
+    let kind = match digit(parts.field()) {
+        1 => Some(CustomOptionScriptTypeEnum::Brahmic),
+        2 => Some(CustomOptionScriptTypeEnum::Other),
+        3 => Some(CustomOptionScriptTypeEnum::All),
         _ => None,
     };
+    let names = parts.field();
     (kind, (!names.is_empty()).then_some(TextList(names)))
 }
 
@@ -675,20 +730,24 @@ fn read_scripts(text: &'static str) -> (Option<CustomOptionScriptTypeEnum>, Opti
 pub(crate) fn get_custom_options() -> &'static [CustomOptionInfo] {
     static OPTIONS: OnceBox<Vec<CustomOptionInfo>> = OnceBox::new();
     OPTIONS.get_or_init(|| {
-        let options = CustomOptions::KEYS.iter().enumerate().map(|(i, key)| {
-            let mut parts = line(FIRST_OPTION_LINE + i).splitn(3, ' ');
-            let mut part = || parts.next().unwrap_or_default();
-            let (from_script_type, from_script_name) = read_scripts(part());
-            let (to_script_type, to_script_name) = read_scripts(part());
-            CustomOptionInfo {
+        let mut options = Vec::new();
+        for (i, key) in CustomOptions::KEYS.iter().enumerate() {
+            let mut parts = items(line(FIRST_OPTION_LINE + i), b' ');
+            let (from_script_type, from_script_name) = read_scripts(parts.field());
+            let (to_script_type, to_script_name) = read_scripts(parts.field());
+            let mut rules = Vec::new();
+            for rule in items(parts.remaining(), b';') {
+                rules.push(read_rule(rule));
+            }
+            options.push(CustomOptionInfo {
                 key,
                 from_script_name,
                 from_script_type,
                 to_script_name,
                 to_script_type,
-                rules: list(part(), ';').map(read_rule).collect::<Vec<_>>().leak(),
-            }
-        });
-        Box::new(options.collect())
+                rules: rules.leak(),
+            });
+        }
+        Box::new(options)
     })
 }

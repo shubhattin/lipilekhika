@@ -168,7 +168,7 @@ where
     /// `ta_ext_skip_index`), else `0`.
     ///
     /// (only relevant while skipping a Tamil-Extended superscript; evaluated lazily)
-    #[inline(always)]
+    #[cfg_attr(not(feature = "compact-data"), inline(always))]
     pub(super) fn ta_ext_unconsumed_superscript_units(
         &self,
         superscript_detached: bool,

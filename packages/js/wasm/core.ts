@@ -1,17 +1,14 @@
 // Shared by every WASM binding (base64, `.wasm` module import, manual init):
 // the calls into the wasm-bindgen glue once the module is initialized.
 import {
-  transliterate_str,
-  transliterate_many,
-  wasm_in_buf,
-  wasm_out_ptr_addr,
-  wasm_transliterate_buf,
+  input_buffer,
+  output_address,
+  transliterate as transliterate_buffer,
   type InitOutput
 } from './pkg/lipilekhika_wasm.js';
 import custom_options_json from '../src/custom_options.json';
 import type { TransliterationOptions, TransliterateInput, TransliterateOutput } from '../src/types';
 import { script_list_obj } from '../src/utils/lang_list';
-import { to_well_formed } from '../src/utils/validate_input';
 import { markWasmLoadFailure } from '../src/utils/errors';
 
 /** Bitmask index for each custom option key, matching Rust's `CustomOptions::KEYS` order. */
@@ -69,7 +66,12 @@ function scriptId(scriptName: string): number {
   return id;
 }
 
-const MAX_SCRATCH_BYTES = 64 * 1024;
+// The texts go through two buffers in the memory of the module: the input is written to one of a
+// size that is kept (up to `MAX_KEPT_BYTES`), the output is where the module put it.
+const MIN_INPUT_BYTES = 4096;
+const MAX_KEPT_BYTES = 64 * 1024;
+/** Texts longer than this are encoded first, to not reserve 3 bytes per UTF-16 unit for them */
+const MAX_LENGTH_ENCODED_IN_PLACE = 1 << 25;
 const utf8Encoder = new TextEncoder();
 let utf8Decoder = new TextDecoder('utf-8', { ignoreBOM: true });
 const MAX_SAFARI_DECODE_BYTES = 2146435072;
@@ -85,127 +87,51 @@ function decodeUtf8(bytes: Uint8Array): string {
 }
 
 let wasmMemory: WebAssembly.Memory | null = null;
-let cachedU8: Uint8Array | null = null;
-let cachedU32: Uint32Array | null = null;
-let cachedInView: Uint8Array | null = null;
-let outPtrU32Index = 0;
-let scratchInPtr = 0;
-let scratchInCap = 0;
+/** Views of the memory, made again when it grew (its old buffer is detached then) */
+let memoryBytes = new Uint8Array(0);
+let memoryWords = new Uint32Array(0);
+let inputView = memoryBytes;
+let inputPtr = 0;
+let inputSize = 0;
+/** where the address of the output is, as an index in `memoryWords` */
+let outputPtrIndex = 0;
 let wasmReady = false;
 
-function captureWasmExports(output: InitOutput | void): void {
-  if (wasmMemory !== null || !output || typeof output !== 'object' || !('memory' in output)) {
-    return;
-  }
-  const mem = output.memory;
-  if (mem && typeof mem === 'object' && 'buffer' in mem) {
-    wasmMemory = mem;
-    cachedU8 = null;
-    cachedU32 = null;
-    cachedInView = null;
-    outPtrU32Index = wasm_out_ptr_addr() >>> 2;
-    scratchInPtr = 0;
-    scratchInCap = 0;
-  }
+function captureWasmExports(output: InitOutput): void {
+  if (wasmMemory !== null) return;
+  wasmMemory = output.memory;
+  outputPtrIndex = output_address() >>> 2;
 }
 
-function getMemU8(): Uint8Array {
-  const buf = wasmMemory!.buffer;
-  if (cachedU8 === null || cachedU8.buffer !== buf) {
-    cachedU8 = new Uint8Array(buf);
-    cachedU32 = new Uint32Array(buf);
-    cachedInView =
-      scratchInCap > 0 ? cachedU8.subarray(scratchInPtr, scratchInPtr + scratchInCap) : null;
-  }
-  return cachedU8;
-}
-
-/** UTF-8 byte length of a well-formed string without allocating a temporary `Uint8Array`. */
-function utf8ByteLength(text: string): number {
-  let bytes = 0;
-  const len = text.length;
-  for (let i = 0; i < len; i++) {
-    const code = text.charCodeAt(i);
-    if (code < 0x80) {
-      bytes += 1;
-    } else if (code < 0x800) {
-      bytes += 2;
-    } else if (
-      code >= 0xd800 &&
-      code <= 0xdbff &&
-      i + 1 < len &&
-      (text.charCodeAt(i + 1) & 0xfc00) === 0xdc00
-    ) {
-      bytes += 4;
-      i++;
-    } else {
-      bytes += 3;
-    }
-  }
-  return bytes;
-}
-
-/** Pack strings into one buffer + [start, end) UTF-8 byte offset pairs for a single WASM crossing. */
-function packStrings(texts: readonly string[]): { joined: string; offsets: Uint32Array } {
-  const offsets = new Uint32Array(texts.length * 2);
-  let pos = 0;
-  const parts: string[] = [];
-  for (let i = 0; i < texts.length; i++) {
-    // a lone surrogate becomes U+FFFD, as when a single string is passed to WASM. Otherwise a
-    // piece ending in a high surrogate and the next one starting with a low one join into one
-    // character, and the byte offsets of the pieces measured on their own are no longer char
-    // boundaries.
-    const t = to_well_formed(texts[i]);
-    const byteLen = utf8ByteLength(t);
-    offsets[i * 2] = pos;
-    offsets[i * 2 + 1] = pos + byteLen;
-    pos += byteLen;
-    parts.push(t);
-  }
-  return { joined: parts.join(''), offsets };
+function updateViews(): void {
+  const { buffer } = wasmMemory!;
+  if (memoryBytes.buffer === buffer) return;
+  memoryBytes = new Uint8Array(buffer);
+  memoryWords = new Uint32Array(buffer);
+  inputView = memoryBytes.subarray(inputPtr, inputPtr + inputSize);
 }
 
 function transliterateOne(text: string, fromId: number, toId: number, optionsMask: number): string {
-  const len = text.length;
-  if (len === 0) return '';
-  const maxBytes = len * 3;
-  if (wasmMemory === null || maxBytes > MAX_SCRATCH_BYTES) {
-    return transliterate_str(text, fromId, toId, optionsMask);
+  if (text.length === 0) return '';
+  const encoded = text.length > MAX_LENGTH_ENCODED_IN_PLACE ? utf8Encoder.encode(text) : null;
+  // a UTF-16 unit is at most 3 bytes of UTF-8
+  const maxBytes = encoded ? encoded.length : text.length * 3;
+  if (maxBytes > inputSize || (inputSize > MAX_KEPT_BYTES && maxBytes <= MAX_KEPT_BYTES)) {
+    // (nothing is kept of the old buffer: `input_buffer` frees it and throws if the memory is full)
+    inputSize = 0;
+    memoryBytes = new Uint8Array(0);
+    const size = Math.max(MIN_INPUT_BYTES, maxBytes);
+    inputPtr = input_buffer(size) >>> 0;
+    inputSize = size;
   }
-  if (maxBytes > scratchInCap) {
-    const nextCap = Math.min(MAX_SCRATCH_BYTES, Math.max(4096, maxBytes));
-    scratchInPtr = wasm_in_buf(nextCap) >>> 0;
-    scratchInCap = nextCap;
-    cachedInView = getMemU8().subarray(scratchInPtr, scratchInPtr + scratchInCap);
-  } else if (cachedU8 === null || cachedU8.buffer !== wasmMemory.buffer) {
-    getMemU8();
-  }
-  const written = utf8Encoder.encodeInto(text, cachedInView!).written;
-  const outLen = wasm_transliterate_buf(written, fromId, toId, optionsMask) >>> 0;
-  if (outLen === 0xffffffff) {
-    return transliterate_str(text, fromId, toId, optionsMask);
-  }
-  if (outLen === 0) return '';
-  const outMem = getMemU8();
-  const outPtr = cachedU32![outPtrU32Index] >>> 0;
-  return decodeUtf8(outMem.subarray(outPtr, outPtr + outLen));
-}
-
-function transliterateMany(
-  texts: readonly string[],
-  fromId: number,
-  toId: number,
-  optionsMask: number
-): string[] {
-  if (texts.length === 0) {
-    return [];
-  }
-  if (texts.length === 1) {
-    return [transliterateOne(texts[0], fromId, toId, optionsMask)];
-  }
-
-  const { joined, offsets } = packStrings(texts);
-  return transliterate_many(joined, offsets, fromId, toId, optionsMask);
+  updateViews();
+  let written = maxBytes;
+  if (encoded) inputView.set(encoded);
+  else written = utf8Encoder.encodeInto(text, inputView).written;
+  const length = transliterate_buffer(written, fromId, toId, optionsMask) >>> 0;
+  updateViews();
+  const ptr = memoryWords[outputPtrIndex];
+  return decodeUtf8(memoryBytes.subarray(ptr, ptr + length));
 }
 
 function transliterateSync<T extends TransliterateInput>(
@@ -220,7 +146,9 @@ function transliterateSync<T extends TransliterateInput>(
   if (typeof text === 'string') {
     return transliterateOne(text, fromId, toId, optionsMask) as TransliterateOutput<T>;
   }
-  return transliterateMany(text, fromId, toId, optionsMask) as TransliterateOutput<T>;
+  return text.map((item) =>
+    transliterateOne(item, fromId, toId, optionsMask)
+  ) as TransliterateOutput<T>;
 }
 
 /**
@@ -235,9 +163,7 @@ let sharedLoad: Promise<void> | null = null;
  * Makes a binding from a function that initializes the glue (it is called once, on first use,
  * unless another entry has already loaded the module).
  */
-export function createWasmBackend(
-  init: () => Promise<InitOutput | void> | InitOutput | void
-): WasmBackend {
+export function createWasmBackend(init: () => Promise<InitOutput>): WasmBackend {
   let initPromise: Promise<void> | null = null;
   const load = async () => {
     const pending = sharedLoad;
