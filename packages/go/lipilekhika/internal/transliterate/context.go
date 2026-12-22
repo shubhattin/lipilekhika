@@ -71,7 +71,7 @@ type transliterateCtx struct {
 }
 
 // init sets up the context for a call. `text` is the prepared input (typing aliases and the
-// input replace rules applied), `scratch` gives the working buffers (nil allocates fresh ones).
+// input replace rules applied).
 func (ctx *transliterateCtx) init(
 	text string,
 	fromName, toName string,
@@ -79,7 +79,6 @@ func (ctx *transliterateCtx) init(
 	transOptions map[string]bool,
 	customRules []scriptdata.Rule,
 	opts *Options,
-	scratch *TransliterateScratch,
 ) {
 	fromBrahmic := fromData.ScriptType == scriptdata.ScriptTypeBrahmic
 	toBrahmic := toData.ScriptType == scriptdata.ScriptTypeBrahmic
@@ -116,8 +115,7 @@ func (ctx *transliterateCtx) init(
 		ctx.mode = modeTypingToOther
 	}
 	ctx.fromIsOther = fromOther
-	ctx.omOnlyAtWordStart = fromOther && toOther &&
-		(isStandardScheme(fromName) || isStandardScheme(toName))
+	ctx.omOnlyAtWordStart = isOmOnlyAtWordStart(fromData, toData)
 
 	for i := range customRules {
 		r := &customRules[i]
@@ -141,19 +139,14 @@ func (ctx *transliterateCtx) init(
 		kramaIndexOfText(fromData, "~") != -1
 	ctx.taExtSkipIndex = -1
 
-	var charsBuf []cursorChar
-	var outBuf []byte
-	if scratch != nil {
-		charsBuf, outBuf = scratch.chars, scratch.out
-	}
 	trackResultPieces := len(customRules) > 0 || ctx.sinhalaConjunctHalant
 	// ^ as currently we are using rewriteAt only for sinhala target
 	resultCapacity := len(text)
 	if ctx.mode == modeOtherToBrahmic {
 		resultCapacity = len(text) * 3 // brahmic script usually use 3x more bytes
 	}
-	ctx.result = newResultStringBuilder(outBuf, resultCapacity, trackResultPieces)
-	ctx.cursor = newInputCursor(text, charsBuf)
+	ctx.result = newResultStringBuilder(resultCapacity, trackResultPieces)
+	ctx.cursor = newInputCursor(text)
 }
 
 // prevEndsWithVyanjana reports whether the last context item is a vyanjana, or a vyanjana + nuqta

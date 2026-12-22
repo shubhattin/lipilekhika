@@ -109,6 +109,12 @@ func (e CompactMapEntry) HasTrans() bool {
 	return (e.Flags & CompactFlagHasTran) != 0
 }
 
+// KramaOfEntry is the index of the krama that the entry stands for, negative if it is not a single
+// one. (FallbackKramaIdx is only set where there is no krama, both are -1 else.)
+func (e CompactMapEntry) KramaOfEntry() int {
+	return int(e.SingleKrama & e.FallbackKramaIdx)
+}
+
 // NextTarget looks up the direct trie transition for `r`, returning -1 if none.
 func (e CompactMapEntry) NextTarget(r rune, overflow Overflow) int {
 	if e.T0Rune == r {
@@ -188,6 +194,9 @@ type ScriptData struct {
 	Halant         string
 	Nuqta          *string
 	SchwaCharacter string
+
+	// see Fast
+	fast lazyFastData
 }
 
 // KramaIndexOfText returns the first krama index whose text equals `text`, or -1 if not found.

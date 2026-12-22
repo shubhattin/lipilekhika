@@ -29,5 +29,7 @@
       "lipilekhika/effect": ["./src/effect/index.ts"]
     }
   },
-  "include": ["src", "wasm/wasm_modules.d.ts"]
+  "include": ["src", "wasm/wasm_modules.d.ts"],
+  /* scratch files (in `.gitignore`), not part of the package */
+  "exclude": ["**/a.ts"]
 }

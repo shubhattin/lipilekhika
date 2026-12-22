@@ -1,6 +1,8 @@
 package transliterate
 
 import (
+	"math/rand"
+	"strings"
 	"testing"
 
 	"github.com/shubhattin/lipilekhika/packages/go/lipilekhika/internal/scriptdata"
@@ -8,47 +10,13 @@ import (
 
 func runGenericForTest(
 	text string,
-	fromName, toName string,
-	fromData, toData *scriptdata.ScriptData,
+	from, to *scriptdata.ScriptData,
 	opts *Options,
 ) TransliterateOutput {
-	if opts.TypingMode && fromName == "Normal" {
-		text = applyTypingInputAliases(text, toName)
+	if opts.TypingMode {
+		text = applyTypingInputAliases(text, to.ScriptName)
 	}
-	var ctx transliterateCtx
-	ctx.init(text, fromName, toName, fromData, toData, nil, nil, opts, nil)
-	cursor := &ctx.cursor
-	charsLen := cursor.charCount()
-	for cursor.pos < charsLen {
-		textIndex := cursor.pos
-		ch, ok := cursor.peek()
-		if !ok {
-			break
-		}
-		if ctx.skipConsumedTaExtSuperscript(textIndex) {
-			continue
-		}
-		if ctx.mayBePassthroughChar(ch) && ctx.emitPassthroughChar(ch, textIndex) {
-			continue
-		}
-		matchIndex, supIndex, supDetached := ctx.matchTextToKrama(ch, textIndex)
-		if supIndex >= 0 {
-			ctx.taExtSkipIndex = supIndex
-		}
-		if matchIndex >= 0 {
-			if ctx.emitMatch(matchIndex, ch, supDetached) {
-				continue
-			}
-		} else {
-			cursor.advance(1)
-		}
-		ctx.emitKramaChar(ch, matchIndex)
-	}
-	ctx.flushPrevContext()
-	return TransliterateOutput{
-		Output:        string(ctx.result.buf),
-		ContextLength: ctx.prevCtx.length(),
-	}
+	return transliterateGeneric(text, from.ScriptName, to.ScriptName, from, to, nil, nil, opts)
 }
 
 func TestFastPathsMatchGenericPath(t *testing.T) {
@@ -132,15 +100,173 @@ func TestFastPathsMatchGenericPath(t *testing.T) {
 							UseNativeNumerals:    useNative,
 							IncludeInherentVowel: incInherent,
 						}
-						fast, err := TransliterateTextCoreWith(input, p.from, p.to, fromData, toData, nil, nil, opts, nil)
+						fast, err := TransliterateTextCore(input, p.from, p.to, fromData, toData, nil, nil, opts)
 						if err != nil {
 							t.Fatal(err)
 						}
-						generic := runGenericForTest(input, p.from, p.to, fromData, toData, opts)
+						generic := runGenericForTest(input, fromData, toData, opts)
+						if !typingMode {
+							// (only counted in typing mode)
+							generic.ContextLength = 0
+						}
 						if fast != generic {
 							t.Fatalf("mismatch %s->%s opts=%+v input=%q: fast=%+v generic=%+v",
 								p.from, p.to, *opts, input, fast, generic)
 						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func allScripts(t *testing.T) []*scriptdata.ScriptData {
+	t.Helper()
+	var scripts []*scriptdata.ScriptData
+	for _, name := range scriptdata.MustGetScriptListData().Scripts {
+		scripts = append(scripts, scriptdata.MustGetScriptData(name))
+	}
+	return scripts
+}
+
+// randomText joins up to `max` random `parts`
+func randomText(rng *rand.Rand, parts []string, max int) string {
+	var b strings.Builder
+	for n := 1 + rng.Intn(max); n > 0; n-- {
+		b.WriteString(parts[rng.Intn(len(parts))])
+	}
+	return b.String()
+}
+
+// Random texts of the characters, the map keys and the signs of the source script, for every script
+// pair (one-shot)
+func TestFastPathsMatchGenericPathFuzz(t *testing.T) {
+	rng := rand.New(rand.NewSource(1))
+	scripts := allScripts(t)
+	for _, from := range scripts {
+		if isScriptTamilExt(from.ScriptName) {
+			continue // always the generic path
+		}
+		var parts []string
+		for i := range from.TextToKramaMap.Len() {
+			parts = append(parts, from.TextToKramaMap.Text(i))
+		}
+		for _, km := range from.KramaMeta {
+			parts = append(parts, km.Text)
+		}
+		for _, c := range from.CustomScriptCharsArr {
+			parts = append(parts, c.Text)
+		}
+		// the signs which change what is around them come up often
+		for range 30 {
+			parts = append(parts, from.Halant)
+			if from.Nuqta != nil {
+				parts = append(parts, *from.Nuqta)
+			}
+		}
+		for range 4 {
+			parts = append(parts, " ", "\n", "~", ".", "-", "1", "0", "q", "\u0304", "\u0323", "\u200D",
+				"\u200C", "\u0951", "\u0952", "é", "字", "😀", "्", "k", "A", "\xE0\xA4", "\xFF")
+		}
+		for _, to := range scripts {
+			if from == to {
+				continue
+			}
+			for range 60 {
+				text := randomText(rng, parts, 12)
+				for _, opts := range []Options{
+					{UseNativeNumerals: true}, {}, {UseNativeNumerals: true, IncludeInherentVowel: true},
+				} {
+					fast := transliteratePlainFast(text, from, to, opts.UseNativeNumerals, opts.IncludeInherentVowel)
+					generic := runGenericForTest(text, from, to, &opts).Output
+					if fast != generic {
+						t.Fatalf("%s->%s opts=%+v input=%q\nfast    %q\ngeneric %q",
+							from.ScriptName, to.ScriptName, opts, text, fast, generic)
+					}
+				}
+			}
+		}
+	}
+}
+
+func typingParts(to *scriptdata.ScriptData) []string {
+	parts := []string{" ", "a", "k", "x", "1", "~", ".", "\u0304", "\u0323", "AUM", "_", "'"}
+	for i := range to.TypingTextToKramaMap.Len() {
+		if text := to.TypingTextToKramaMap.Text(i); text != "" {
+			parts = append(parts, text)
+		}
+	}
+	return parts
+}
+
+// Random keys (from the typing map of each script) in typing mode: every prefix of the keys gives
+// what the generic path gives, also when it is transliterated from the checkpoint of the one before
+func TestTypingFastPathsMatchGenericPathFuzz(t *testing.T) {
+	rng := rand.New(rand.NewSource(2))
+	normal := scriptdata.MustGetScriptData("Normal")
+	for _, to := range allScripts(t) {
+		if !CanTypeFast(to) {
+			continue
+		}
+		parts := typingParts(to)
+		for range 300 {
+			text := randomText(rng, parts, 6)
+			for _, opts := range []Options{
+				{TypingMode: true, UseNativeNumerals: true}, {TypingMode: true, IncludeInherentVowel: true},
+			} {
+				var keys, output []byte
+				var checkpoint TypingCheckpoint
+				for _, key := range text {
+					keys = append(keys, string(TypingAlias(key, to))...)
+					tail, _, contextLength, next := TransliterateKeysFast(string(keys), checkpoint, normal, to,
+						opts.UseNativeNumerals, opts.IncludeInherentVowel, nil)
+					settled := checkpoint.OutLen
+					output = append(output[:settled], tail...)
+					next.OutLen += settled
+					checkpoint = next
+
+					fast := TransliterateOutput{string(output), contextLength}
+					generic := runGenericForTest(string(keys), normal, to, &opts)
+					if fast != generic {
+						t.Fatalf("%s opts=%+v keys=%q\nfast    %+v\ngeneric %+v", to.ScriptName, opts, keys, fast, generic)
+					}
+				}
+			}
+		}
+	}
+}
+
+// longestMatch looks for a vowel to go back to (`kAUM`) only for a match without a single krama and
+// for ॐ: no other entry is past a vowel and a text that is not one
+func TestRetractedMatchesHaveNoSingleKrama(t *testing.T) {
+	vowels := scriptdata.MustGetScriptData("Devanagari")
+	isVowel := func(krama []int16) bool {
+		if len(krama) != 1 {
+			return false
+		}
+		kind := kramaKind(vowels, int(krama[0]))
+		return kind == kindSvara || kind == kindMatra
+	}
+	for _, s := range allScripts(t) {
+		for _, typing := range []bool{false, true} {
+			table := s.TextToKramaMap
+			if typing {
+				table = s.TypingTextToKramaMap
+			} else if s.ScriptType == scriptdata.ScriptTypeBrahmic {
+				continue
+			}
+			for i := range table.Len() {
+				text, vowel := table.Text(i), false
+				for end := 1; end <= len(text); end++ {
+					index := s.TextToKramaMapIndex(text[:end], typing)
+					if index < 0 {
+						continue
+					}
+					krama := table.Krama(index)
+					if isVowel(krama) {
+						vowel = true
+					} else if vowel && len(krama) > 0 && krama[0] >= 0 && table.Compact[i].SingleKrama > 0 {
+						t.Errorf("%s %q", s.ScriptName, text)
 					}
 				}
 			}

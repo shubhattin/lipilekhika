@@ -122,13 +122,17 @@ describe('Typing a long text without a context break', () => {
     return { result, ms: performance.now() - start };
   };
 
+  /** The fastest of a few runs: a short one takes less than 1 ms, a pause of the machine is longer */
+  const fastest = <T extends { ms: number }>(run: () => T) =>
+    [run(), run(), run()].reduce((best, next) => (next.ms < best.ms ? next : best));
+
   it('takes linear time', async () => {
     const ctx = createTypingContext('Devanagari');
     typeRun(ctx, 500); // warm up
     // compared with a 5x shorter run, so that it does not depend on the machine speed
     // (or coverage): linear ~5x, it was ~25x
-    const short = typeRun(ctx, 1_000);
-    const long = typeRun(ctx, 5_000);
+    const short = fastest(() => typeRun(ctx, 1_000));
+    const long = fastest(() => typeRun(ctx, 5_000));
     expect(long.result).toBe('क'.repeat(5_000));
     expect(long.ms / short.ms).toBeLessThan(12);
     // CI with coverage is many times slower than a local run
@@ -150,8 +154,8 @@ describe('Typing a long text without a context break', () => {
       return { result, ms: performance.now() - start };
     };
     typeKeys(500); // warm up
-    const short = typeKeys(1_000);
-    const long = typeKeys(5_000);
+    const short = fastest(() => typeKeys(1_000));
+    const long = fastest(() => typeKeys(5_000));
     expect(long.result).toBe('क्'.repeat(4_999) + 'क');
     expect(long.ms / short.ms).toBeLessThan(12);
   }, 60_000);

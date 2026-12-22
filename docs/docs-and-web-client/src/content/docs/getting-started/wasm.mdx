@@ -9,7 +9,9 @@ import { Tabs, TabItem } from '@astrojs/starlight/components';
 import { LinkCard } from '@astrojs/starlight/components';
 import { Aside } from '@astrojs/starlight/components';
 
-`transliterate_wasm` runs the 🦀 Rust implementation compiled to WebAssembly. It shares the same API as `transliterate`, is about 2.5–3× faster, and ships inside the `lipilekhika` package with no extra install required.
+`transliterate_wasm` runs the 🦀 Rust implementation compiled to WebAssembly. It shares the same API as `transliterate` (but returns a promise) and ships inside the `lipilekhika` package with no extra install required.
+
+In 2.0 the pure JavaScript `transliterate` got about as fast as the WASM module (one is ahead or the other, depending on the scripts and the runtime), and it is smaller and synchronous: prefer it unless you want the Rust engine itself. On Node.js, the [native module](/getting-started/javascript/#nodejs-native-module) is the fastest.
 
 ## Usage
 
@@ -78,7 +80,7 @@ This means a full-stack app (e.g., Astro on Cloudflare) can use the same import 
 
 ### In the Browser
 
-`lipilekhika/wasm` fetches the `.wasm` file via `new URL('../lipilekhika.wasm', import.meta.url)`—76 KB gzipped instead of 99 KB of base64, independently cacheable, and streaming-compiled as it downloads. If the file cannot be loaded, it falls back to the embedded module and logs a warning.
+`lipilekhika/wasm` fetches the `.wasm` file via `new URL('../lipilekhika.wasm', import.meta.url)`—33 KB gzipped instead of 44 KB of base64, independently cacheable, and streaming-compiled as it downloads. If the file cannot be loaded, it falls back to the embedded module and logs a warning.
 
 | Setup | Extra config |
 | --- | --- |
@@ -204,7 +206,7 @@ Loads the module from `wasm`: a `WebAssembly.Module`, bytes (`BufferSource`), a 
 
 ## WASM or JavaScript?
 
-In benchmarks, WASM transliterates the test corpus in 65 ms on Node.js and 51 ms on Bun, compared to 198 ms and 130 ms for `transliterate`.
+In benchmarks, WASM transliterates the test corpus (2.4 MB) in 10 ms on Node.js and 12 ms on Bun, compared to 18 ms and 14 ms for `transliterate`. In browsers, where strings are copied to the module in a slower way, the difference is about 1.2×. Both are fast enough for most apps, so choose WASM for bulk transliteration, and `transliterate` when you want a synchronous API with nothing to load.
 
 <Aside type="tip" title="One load, every script ready">
   The WASM module bundles all script data, so it loads once (a single asynchronous cold start),

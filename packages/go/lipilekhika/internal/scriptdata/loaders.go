@@ -25,11 +25,15 @@ func loadLipiData() (*loadedLipiData, error) {
 
 // GetScriptData returns the (shared, read-only) script data for a script/lang name.
 func GetScriptData(name string) (*ScriptData, error) {
-	normalized, err := GetNormalizedScriptName(name)
+	loaded, err := loadLipiData()
 	if err != nil {
 		return nil, err
 	}
-	loaded, err := loadLipiData()
+	// (a script name, the usual case)
+	if data, ok := loaded.scripts[name]; ok {
+		return data, nil
+	}
+	normalized, err := GetNormalizedScriptName(name)
 	if err != nil {
 		return nil, err
 	}

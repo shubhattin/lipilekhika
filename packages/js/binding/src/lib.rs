@@ -1,204 +1,104 @@
 use lipilekhika::scripts::Script;
-use napi::bindgen_prelude::{Array, Result, Uint32ArraySlice};
+use lipilekhika::typing::TypingContext;
+use napi::bindgen_prelude::{Array, FromNapiValue, Result, Uint32Array};
 use napi::{Env, Error, JsString, JsValue, Status, sys};
 use napi_derive::napi;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::mem::MaybeUninit;
 use std::str::FromStr;
 
-const STACK_UTF16_LEN: usize = 512;
-const STACK_UTF8_LEN: usize = STACK_UTF16_LEN * 3;
+/// Texts up to this length (UTF-16 units) are read into a buffer on the stack
+const STACK_UTF16_LEN: usize = 1024;
+/// `take_key` with no key (an empty string)
 const EMPTY_KEY_SENTINEL: u32 = u32::MAX;
 
-/// Encodes UTF-16 `units` into `out` (`out.len() >= units.len() * 3`), replacing lone surrogates
-/// with U+FFFD. Returns the number of valid UTF-8 bytes written.
-#[inline]
-fn utf16_to_utf8_uninit(units: &[u16], out: &mut [MaybeUninit<u8>]) -> usize {
-    assert!(out.len() >= units.len() * 3);
-    let mut o = 0usize;
-    let mut i = 0usize;
-    let len = units.len();
-    let dst = out.as_mut_ptr().cast::<u8>();
-    // SAFETY: `o` advances by at most 3 bytes per UTF-16 unit (4 bytes per 2-unit surrogate pair),
-    // so `dst.add(o)` always stays within `out.len() >= len * 3`.
-    unsafe {
-        while i < len {
-            let u = *units.get_unchecked(i);
-            if u < 0x80 {
-                *dst.add(o) = u as u8;
-                o += 1;
-                i += 1;
-            } else if u < 0x800 {
-                *dst.add(o) = (0xC0 | (u >> 6)) as u8;
-                *dst.add(o + 1) = (0x80 | (u & 0x3F)) as u8;
-                o += 2;
-                i += 1;
-            } else if (u & 0xF800) != 0xD800 {
-                *dst.add(o) = (0xE0 | (u >> 12)) as u8;
-                *dst.add(o + 1) = (0x80 | ((u >> 6) & 0x3F)) as u8;
-                *dst.add(o + 2) = (0x80 | (u & 0x3F)) as u8;
-                o += 3;
-                i += 1;
-            } else if u <= 0xDBFF && i + 1 < len && (*units.get_unchecked(i + 1) & 0xFC00) == 0xDC00
-            {
-                let cp = 0x10000
-                    + ((((u as u32) - 0xD800) << 10)
-                        | ((*units.get_unchecked(i + 1) as u32) - 0xDC00));
-                *dst.add(o) = (0xF0 | (cp >> 18)) as u8;
-                *dst.add(o + 1) = (0x80 | ((cp >> 12) & 0x3F)) as u8;
-                *dst.add(o + 2) = (0x80 | ((cp >> 6) & 0x3F)) as u8;
-                *dst.add(o + 3) = (0x80 | (cp & 0x3F)) as u8;
-                o += 4;
-                i += 2;
-            } else {
-                *dst.add(o) = 0xEF;
-                *dst.add(o + 1) = 0xBF;
-                *dst.add(o + 2) = 0xBD;
-                o += 3;
-                i += 1;
-            }
-        }
+fn check(status: sys::napi_status, message: &str) -> Result<()> {
+    if status == sys::Status::napi_ok {
+        Ok(())
+    } else {
+        Err(Error::new(Status::from(status), message))
     }
-    o
 }
 
-/// Reads a JS string via `napi_get_value_string_utf16` into stack buffers and decodes UTF-16 ->
-/// UTF-8 in Rust, avoiding V8's slower scalar `napi_get_value_string_utf8` path.
-fn with_js_str<R>(env: Env, val: JsString<'_>, f: impl FnOnce(&str) -> R) -> Result<R> {
+/// Calls `f` with the UTF-16 units of a JS string
+fn with_js_units<R>(env: Env, val: JsString<'_>, f: impl FnOnce(&[u16]) -> R) -> Result<R> {
     let raw_env = env.raw();
     let raw_val = val.raw();
-    let mut u16_stack = [MaybeUninit::<u16>::uninit(); STACK_UTF16_LEN];
+    let mut stack = [MaybeUninit::<u16>::uninit(); STACK_UTF16_LEN];
     let mut written: usize = 0;
+    // SAFETY: the buffer has the given size. (Not a string is an error status.)
     let status = unsafe {
         sys::napi_get_value_string_utf16(
             raw_env,
             raw_val,
-            u16_stack.as_mut_ptr().cast(),
+            stack.as_mut_ptr().cast(),
             STACK_UTF16_LEN,
             &mut written,
         )
     };
-    if status != sys::Status::napi_ok {
-        return Err(Error::new(
-            Status::from(status),
-            if status == sys::Status::napi_string_expected {
-                "text must be a string"
-            } else {
-                "failed to read JS string"
-            },
-        ));
-    }
-    // `napi_get_value_string_utf16` copies at most `bufsize - 1` UTF-16 code units plus a NUL
-    // terminator, so `written < STACK_UTF16_LEN - 1` guarantees the whole string fit untruncated.
+    check(
+        status,
+        if status == sys::Status::napi_string_expected {
+            "text must be a string"
+        } else {
+            "failed to read JS string"
+        },
+    )?;
+    // At most `bufsize - 1` units and a NUL are written, so with less than that it is all of it.
     if written < STACK_UTF16_LEN - 1 {
-        // SAFETY: `napi_get_value_string_utf16` initialized `written` UTF-16 code units.
-        let units =
-            unsafe { std::slice::from_raw_parts(u16_stack.as_ptr().cast::<u16>(), written) };
-        let mut u8_stack = [MaybeUninit::<u8>::uninit(); STACK_UTF8_LEN];
-        let u8_len = utf16_to_utf8_uninit(units, &mut u8_stack);
-        // SAFETY: `utf16_to_utf8_uninit` initialized `u8_len` valid UTF-8 bytes.
-        let bytes = unsafe { std::slice::from_raw_parts(u8_stack.as_ptr().cast::<u8>(), u8_len) };
-        let s = unsafe { std::str::from_utf8_unchecked(bytes) };
-        return Ok(f(s));
+        // SAFETY: `napi_get_value_string_utf16` initialized `written` units.
+        return Ok(f(unsafe {
+            std::slice::from_raw_parts(stack.as_ptr().cast::<u16>(), written)
+        }));
     }
 
-    let mut full_len: usize = 0;
+    let mut len: usize = 0;
+    // SAFETY: without a buffer only the length is returned.
     let status = unsafe {
-        sys::napi_get_value_string_utf16(raw_env, raw_val, std::ptr::null_mut(), 0, &mut full_len)
+        sys::napi_get_value_string_utf16(raw_env, raw_val, std::ptr::null_mut(), 0, &mut len)
     };
-    if status != sys::Status::napi_ok {
-        return Err(Error::new(
-            Status::from(status),
-            "failed to query JS string length",
-        ));
-    }
-    let mut u16_heap = Vec::<u16>::with_capacity(full_len + 1);
-    let mut copied: usize = 0;
+    check(status, "failed to query JS string length")?;
+    let mut heap = Vec::<u16>::with_capacity(len + 1);
+    // SAFETY: the buffer has the given size, `written` units of it are then initialized.
     let status = unsafe {
-        sys::napi_get_value_string_utf16(
-            raw_env,
-            raw_val,
-            u16_heap.as_mut_ptr(),
-            full_len + 1,
-            &mut copied,
-        )
+        sys::napi_get_value_string_utf16(raw_env, raw_val, heap.as_mut_ptr(), len + 1, &mut written)
     };
-    if status != sys::Status::napi_ok {
-        return Err(Error::new(
-            Status::from(status),
-            "failed to read JS string into heap buffer",
-        ));
-    }
-    // SAFETY: `napi_get_value_string_utf16` initialized `copied` UTF-16 units within capacity.
-    unsafe { u16_heap.set_len(copied) };
-    let mut u8_heap = Vec::<u8>::with_capacity(copied * 3);
-    let u8_len = utf16_to_utf8_uninit(&u16_heap, u8_heap.spare_capacity_mut());
-    // SAFETY: `utf16_to_utf8_uninit` initialized `u8_len` valid UTF-8 bytes within capacity.
-    unsafe { u8_heap.set_len(u8_len) };
-    let s = unsafe { std::str::from_utf8_unchecked(&u8_heap) };
-    Ok(f(s))
+    check(status, "failed to read JS string into heap buffer")?;
+    // SAFETY: as above.
+    unsafe { heap.set_len(written) };
+    Ok(f(&heap))
 }
 
-/// Creates a JS string using `napi_create_string_latin1` for ASCII and `napi_create_string_utf16`
-/// (stack-buffered) for non-ASCII, avoiding V8's slower UTF-8 decoding path.
-#[inline]
-fn create_js_string_fast<'e>(env: &'e Env, s: &str) -> Result<JsString<'e>> {
-    use napi::bindgen_prelude::FromNapiValue;
-    let raw_env = env.raw();
-    let mut raw_out = std::ptr::null_mut();
-    if s.is_ascii() {
-        let status = unsafe {
-            sys::napi_create_string_latin1(
-                raw_env,
-                s.as_ptr().cast(),
-                s.len() as isize,
-                &mut raw_out,
-            )
-        };
-        if status != sys::Status::napi_ok {
-            return Err(Error::from_status(Status::from(status)));
-        }
-        return unsafe { JsString::from_napi_value(raw_env, raw_out) };
+/// (The engine makes it a one-byte string by itself if it can be one.)
+fn create_js_string<'e>(env: &'e Env, units: &[u16]) -> Result<JsString<'e>> {
+    let mut value = std::ptr::null_mut();
+    // SAFETY: `units` is valid for its length, `value` is set if the status is ok.
+    unsafe {
+        let status = sys::napi_create_string_utf16(
+            env.raw(),
+            units.as_ptr(),
+            units.len() as isize,
+            &mut value,
+        );
+        check(status, "failed to create JS string")?;
+        JsString::from_napi_value(env.raw(), value)
     }
-    let mut stack = [MaybeUninit::<u16>::uninit(); STACK_UTF16_LEN];
-    let mut len = 0usize;
-    let mut iter = s.encode_utf16();
-    for unit in iter.by_ref() {
-        if len == STACK_UTF16_LEN {
-            let mut heap = Vec::with_capacity(STACK_UTF16_LEN + s.len() / 2);
-            heap.extend_from_slice(unsafe {
-                std::slice::from_raw_parts(stack.as_ptr().cast::<u16>(), STACK_UTF16_LEN)
-            });
-            heap.push(unit);
-            heap.extend(iter);
-            let status = unsafe {
-                sys::napi_create_string_utf16(
-                    raw_env,
-                    heap.as_ptr(),
-                    heap.len() as isize,
-                    &mut raw_out,
-                )
-            };
-            if status != sys::Status::napi_ok {
-                return Err(Error::from_status(Status::from(status)));
-            }
-            return unsafe { JsString::from_napi_value(raw_env, raw_out) };
-        }
-        stack[len].write(unit);
-        len += 1;
-    }
-    let status = unsafe {
-        sys::napi_create_string_utf16(
-            raw_env,
-            stack.as_ptr().cast::<u16>(),
-            len as isize,
-            &mut raw_out,
+}
+
+fn transliterate_js_string<'e>(
+    env: &'e Env,
+    text: JsString<'_>,
+    from: Script,
+    to: Script,
+    options: Option<&lipilekhika::CustomOptions>,
+) -> Result<JsString<'e>> {
+    with_js_units(*env, text, |units| {
+        create_js_string(
+            env,
+            &lipilekhika::transliterate_utf16(units, from, to, options),
         )
-    };
-    if status != sys::Status::napi_ok {
-        return Err(Error::from_status(Status::from(status)));
-    }
-    unsafe { JsString::from_napi_value(raw_env, raw_out) }
+    })?
 }
 
 fn script_from_id(id: u8, role: &str) -> Result<Script> {
@@ -245,14 +145,60 @@ pub struct TypingDiffOutput {
     pub context_length: u32,
 }
 
+/// A typing context and where [`take_key`] writes the diff of a key. `node.ts` reads it there,
+/// which is much faster than a value made by an N-API call for each part of it.
+struct TypingState {
+    context: TypingContext,
+    /// the deleted count, the context length, the length of the text and its units
+    diff_buffer: Option<Uint32Array>,
+}
+
+/// The numbers before the text in `diff_buffer`
+const DIFF_TEXT_START: usize = 3;
+
+/// Typing contexts by their ids. (There can be many: the ones that JS dropped stay until the next
+/// garbage collection.)
+struct Contexts {
+    states: Vec<Option<TypingState>>,
+    /// the ids of the empty places
+    free: Vec<usize>,
+}
+
+thread_local! {
+    /// The contexts of the JS instances of this thread. [`take_key`] gets the id of one: to find
+    /// what belongs to a JS object is a third of the time of a key.
+    static CONTEXTS: RefCell<Contexts> = const {
+        RefCell::new(Contexts {
+            states: Vec::new(),
+            free: Vec::new(),
+        })
+    };
+}
+
 #[napi]
 pub struct NativeTypingContext {
-    inner: lipilekhika::typing::TypingContext,
-    /// The diffs applied since the context last returned `context_length` 0 for a key or was cleared (a
-    /// time based clear inside the context keeps the older text in front). The context's own
-    /// output is always a suffix of it, so its last `to_delete_chars_count` chars are the ones
-    /// being deleted, which gives their length in UTF-16 code units.
-    output: String,
+    id: usize,
+}
+
+impl Drop for NativeTypingContext {
+    fn drop(&mut self) {
+        // (the state is dropped after the borrow ends. At the end of the thread the contexts can
+        // be gone already.)
+        let _state = CONTEXTS.try_with(|contexts| {
+            let mut contexts = contexts.try_borrow_mut().ok()?;
+            contexts.free.push(self.id);
+            contexts.states.get_mut(self.id)?.take()
+        });
+    }
+}
+
+/// Calls `f` with the context `id`, an error if there is none
+#[inline]
+fn with_state<R>(id: usize, f: impl FnOnce(&mut TypingState) -> Result<R>) -> Result<R> {
+    CONTEXTS.with_borrow_mut(|contexts| match contexts.states.get_mut(id) {
+        Some(Some(state)) => f(state),
+        _ => Err(Error::from_reason("no such typing context")),
+    })
 }
 
 /// Converts a JS auto clear time to the context's `u64`. The JS wrapper (`createTypingContext` of
@@ -267,26 +213,15 @@ fn clear_time_ms_from_js(ms: f64) -> u64 {
     }
 }
 
-/// Removes the last `count` chars of `text`, returning their length in UTF-16 code units.
-fn truncate_last_chars_utf16(text: &mut String, count: usize) -> usize {
-    let mut utf16_len = 0;
-    for _ in 0..count {
-        match text.pop() {
-            Some(ch) => utf16_len += ch.len_utf16(),
-            None => break,
-        }
-    }
-    utf16_len
-}
-
 // Kept for direct `.node` callers; `node.ts` uses `transliterate_by_id*`.
 #[napi]
-pub fn transliterate(
-    text: String,
+pub fn transliterate<'e>(
+    env: &'e Env,
+    text: JsString<'_>,
     from: String,
     to: String,
     trans_options: Option<HashMap<String, bool>>,
-) -> Result<String> {
+) -> Result<JsString<'e>> {
     let from_script = Script::from_str(&from)
         .map_err(|e| Error::from_reason(format!("invalid from script: {e}")))?;
     let to_script =
@@ -294,10 +229,7 @@ pub fn transliterate(
 
     let trans_options = parse_trans_options(trans_options)?;
 
-    Ok(
-        lipilekhika::transliterate(&text, from_script, to_script, trans_options.as_ref())
-            .into_owned(),
-    )
+    transliterate_js_string(env, text, from_script, to_script, trans_options.as_ref())
 }
 
 #[napi]
@@ -309,10 +241,7 @@ pub fn transliterate_by_id_plain<'e>(
 ) -> Result<JsString<'e>> {
     let from_script = script_from_id(from_id, "from")?;
     let to_script = script_from_id(to_id, "to")?;
-    with_js_str(*env, text, |s| {
-        let out = lipilekhika::transliterate(s, from_script, to_script, None);
-        create_js_string_fast(env, out.as_ref())
-    })?
+    transliterate_js_string(env, text, from_script, to_script, None)
 }
 
 #[napi]
@@ -326,10 +255,7 @@ pub fn transliterate_by_id<'e>(
     let from_script = script_from_id(from_id, "from")?;
     let to_script = script_from_id(to_id, "to")?;
     let trans_options = parse_trans_options(trans_options)?;
-    with_js_str(*env, text, |s| {
-        let out = lipilekhika::transliterate(s, from_script, to_script, trans_options.as_ref());
-        create_js_string_fast(env, out.as_ref())
-    })?
+    transliterate_js_string(env, text, from_script, to_script, trans_options.as_ref())
 }
 
 #[napi]
@@ -349,11 +275,10 @@ pub fn transliterate_many_by_id<'e>(
         let item: JsString<'_> = texts
             .get(i)?
             .ok_or_else(|| Error::from_reason("expected string element in array"))?;
-        let js_out = with_js_str(*env, item, |s| {
-            let out = lipilekhika::transliterate(s, from_script, to_script, trans_options.as_ref());
-            create_js_string_fast(env, out.as_ref())
-        })??;
-        out_arr.set(i, js_out)?;
+        out_arr.set(
+            i,
+            transliterate_js_string(env, item, from_script, to_script, trans_options.as_ref())?,
+        )?;
     }
     Ok(out_arr)
 }
@@ -361,7 +286,11 @@ pub fn transliterate_many_by_id<'e>(
 #[napi]
 impl NativeTypingContext {
     #[napi(constructor)]
-    pub fn new(typing_lang: String, options: Option<TypingContextOptionsInput>) -> Result<Self> {
+    pub fn new(
+        typing_lang: String,
+        options: Option<TypingContextOptionsInput>,
+        diff_buffer: Option<Uint32Array>,
+    ) -> Result<Self> {
         let typing_options = options.map(|opts| lipilekhika::typing::TypingContextOptions {
             auto_context_clear_time_ms: opts
                 .auto_context_clear_time_ms
@@ -379,108 +308,115 @@ impl NativeTypingContext {
             Error::from_reason(format!("invalid typing_lang script {typing_lang:?}: {e}"))
         })?;
 
-        let inner = lipilekhika::typing::TypingContext::new(typing_script, typing_options);
+        if diff_buffer
+            .as_ref()
+            .is_some_and(|buffer| buffer.len() < DIFF_TEXT_START)
+        {
+            return Err(Error::from_reason("diff_buffer is too small"));
+        }
+        let state = Some(TypingState {
+            context: TypingContext::new(typing_script, typing_options),
+            diff_buffer,
+        });
+        let id = CONTEXTS.with_borrow_mut(|contexts| {
+            let id = contexts.free.pop().unwrap_or_else(|| {
+                contexts.states.push(None);
+                contexts.states.len() - 1
+            });
+            contexts.states[id] = state;
+            id
+        });
+        Ok(Self { id })
+    }
 
-        Ok(Self {
-            inner,
-            output: String::new(),
-        })
+    /// The id for [`take_key`]
+    #[napi]
+    pub fn id(&self) -> u32 {
+        self.id as u32
     }
 
     #[napi(js_name = "clear_context")]
-    pub fn clear_context(&mut self) {
-        self.inner.clear_context();
-        self.output.clear();
+    pub fn clear_context(&self) -> Result<()> {
+        self.with_context(TypingContext::clear_context)
     }
 
-    // Kept for direct `.node` callers; `node.ts` uses `take_key_codepoint`.
+    // Kept for direct `.node` callers; `node.ts` uses `take_key`.
     #[napi(js_name = "take_key_input")]
-    pub fn take_key_input(&mut self, key: String) -> Result<TypingDiffOutput> {
-        let diff = self.inner.take_key_input(&key);
-        // the Rust count is in code points, JS slices strings in UTF-16 code units
-        let to_delete_utf16_count =
-            truncate_last_chars_utf16(&mut self.output, diff.to_delete_chars_count);
-        if key.is_empty() {
-            // an empty key changes nothing in the context
-        } else if diff.context_length > 0 {
-            self.output.push_str(&diff.diff_add_text);
-        } else {
-            // the context was cleared
-            self.output.clear();
-        }
-        Ok(TypingDiffOutput {
-            to_delete_chars_count: u32::try_from(to_delete_utf16_count)
-                .map_err(|_| Error::from_reason("to_delete_chars_count exceeds u32 range"))?,
-            diff_add_text: diff.diff_add_text,
-            context_length: u32::try_from(diff.context_length)
-                .map_err(|_| Error::from_reason("context_length exceeds u32 range"))?,
+    pub fn take_key_input(&self, key: String) -> Result<TypingDiffOutput> {
+        self.with_context(|context| {
+            let (deleted, text, context_length) = diff_of_key(context, key.chars().next());
+            TypingDiffOutput {
+                to_delete_chars_count: deleted as u32,
+                diff_add_text: text.to_owned(),
+                context_length: context_length as u32,
+            }
         })
     }
 
-    #[napi(js_name = "take_key_codepoint")]
-    pub fn take_key_codepoint<'e>(
-        &mut self,
-        env: &'e Env,
-        cp: u32,
-        mut counts: Uint32ArraySlice<'_>,
-    ) -> Result<Option<JsString<'e>>> {
-        if counts.len() < 2 {
-            return Err(Error::from_reason("counts buffer must have length >= 2"));
-        }
-        let diff = if cp == EMPTY_KEY_SENTINEL {
-            self.inner.take_key_input("")
-        } else {
-            let ch = char::from_u32(cp).unwrap_or('\u{FFFD}');
-            self.inner.take_key_input_char(ch)
-        };
-        let to_delete_utf16_count =
-            truncate_last_chars_utf16(&mut self.output, diff.to_delete_chars_count);
-        if cp == EMPTY_KEY_SENTINEL {
-            // an empty key changes nothing in the context
-        } else if diff.context_length > 0 {
-            self.output.push_str(&diff.diff_add_text);
-        } else {
-            // the context was cleared
-            self.output.clear();
-        }
-        let del = u32::try_from(to_delete_utf16_count)
-            .map_err(|_| Error::from_reason("to_delete_chars_count exceeds u32 range"))?;
-        let ctx_len = u32::try_from(diff.context_length)
-            .map_err(|_| Error::from_reason("context_length exceeds u32 range"))?;
-        // Safety: JS execution is single-threaded and no other Rust reference aliases `counts`.
-        let out_counts = unsafe { counts.as_mut() };
-        out_counts[0] = del;
-        out_counts[1] = ctx_len;
-        if diff.diff_add_text.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(create_js_string_fast(env, &diff.diff_add_text)?))
-        }
-    }
-
     #[napi(js_name = "update_use_native_numerals")]
-    pub fn update_use_native_numerals(&mut self, use_native_numerals: bool) {
-        self.inner.update_use_native_numerals(use_native_numerals);
+    pub fn update_use_native_numerals(&self, use_native_numerals: bool) -> Result<()> {
+        self.with_context(|context| context.update_use_native_numerals(use_native_numerals))
     }
 
     #[napi(js_name = "update_include_inherent_vowel")]
-    pub fn update_include_inherent_vowel(&mut self, include_inherent_vowel: bool) {
-        self.inner
-            .update_include_inherent_vowel(include_inherent_vowel);
+    pub fn update_include_inherent_vowel(&self, include_inherent_vowel: bool) -> Result<()> {
+        self.with_context(|context| context.update_include_inherent_vowel(include_inherent_vowel))
     }
 
     #[napi(js_name = "get_use_native_numerals")]
-    pub fn get_use_native_numerals(&self) -> bool {
-        self.inner.get_use_native_numerals()
+    pub fn get_use_native_numerals(&self) -> Result<bool> {
+        self.with_context(|context| context.get_use_native_numerals())
     }
 
     #[napi(js_name = "get_include_inherent_vowel")]
-    pub fn get_include_inherent_vowel(&self) -> bool {
-        self.inner.get_include_inherent_vowel()
+    pub fn get_include_inherent_vowel(&self) -> Result<bool> {
+        self.with_context(|context| context.get_include_inherent_vowel())
     }
 
     #[napi(js_name = "get_normalized_script")]
-    pub fn get_normalized_script(&self) -> String {
-        self.inner.get_normalized_script().to_string()
+    pub fn get_normalized_script(&self) -> Result<String> {
+        self.with_context(|context| context.get_normalized_script().to_owned())
+    }
+
+    fn with_context<R>(&self, f: impl FnOnce(&mut TypingContext) -> R) -> Result<R> {
+        with_state(self.id, |state| Ok(f(&mut state.context)))
+    }
+}
+
+/// Gives the key of the code point `key` to the context `id` (`NativeTypingContext.id()`) and
+/// writes the diff to its `diff_buffer`. A text that does not fit there is returned.
+#[napi]
+pub fn take_key<'e>(env: &'e Env, id: u32, key: u32) -> Result<Option<JsString<'e>>> {
+    with_state(id as usize, |state| {
+        let Some(buffer) = &mut state.diff_buffer else {
+            return Err(Error::from_reason("the context has no diff_buffer"));
+        };
+        let key = (key != EMPTY_KEY_SENTINEL)
+            .then(|| char::from_u32(key).unwrap_or(char::REPLACEMENT_CHARACTER));
+        let (deleted, text, context_length) = diff_of_key(&mut state.context, key);
+        // SAFETY: JS runs on this thread, nothing else reads or writes the buffer meanwhile.
+        let (counts, units) = unsafe { buffer.as_mut() }.split_at_mut(DIFF_TEXT_START);
+        let mut len = 0;
+        for unit in text.encode_utf16() {
+            if let Some(place) = units.get_mut(len) {
+                *place = u32::from(unit);
+            }
+            len += 1;
+        }
+        counts.copy_from_slice(&[deleted as u32, context_length as u32, len as u32]);
+        if len <= units.len() {
+            return Ok(None);
+        }
+        let units: Vec<u16> = text.encode_utf16().collect();
+        create_js_string(env, &units).map(Some)
+    })
+}
+
+/// The diff of a key, the deleted count is in UTF-16 units. No key (an empty string) changes
+/// nothing.
+fn diff_of_key(context: &mut TypingContext, key: Option<char>) -> (usize, &str, usize) {
+    match key {
+        Some(key) => context.take_key_input_char_utf16(key),
+        None => (0, "", context.take_key_input("").context_length),
     }
 }

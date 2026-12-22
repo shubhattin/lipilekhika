@@ -14,6 +14,8 @@ Lipi Lekhika offers a high-performance, type-safe transliteration library for Ru
 
 The crate is **`no_std` compatible** by default: it uses `alloc` and does not require the Rust standard library, which suits WASM, embedded, and other constrained targets.
 
+The script data is embedded in the binary (84 KB, read in place). If the size of the binary matters more than the first call of a script, the **`compact-data`** feature embeds it as compact text (15 KB) that is decoded on first use. The API and the output are the same.
+
 ## Installation
 
 The recommended way to install is using `cargo add`:
@@ -198,6 +200,22 @@ let resolved: ScriptListEnum = Script::Dev.into();      // ScriptListEnum::Devan
 let resolved: ScriptListEnum = Script::English.into();  // ScriptListEnum::Normal
 ```
 
+## UTF-16 Text
+
+`transliterate_utf16` takes and returns UTF-16 (`&[u16]`), for bindings to languages whose strings are UTF-16 (JavaScript, Java, Dart, C#, ...). The text is read and written directly, without a conversion to UTF-8 and back:
+
+```rust
+use lipilekhika::{transliterate_utf16, Script};
+
+fn main() {
+    let input: Vec<u16> = "namaste".encode_utf16().collect();
+    let output = transliterate_utf16(&input, Script::Normal, Script::Devanagari, None);
+    println!("{}", String::from_utf16_lossy(&output)); // नमस्ते
+}
+```
+
+A surrogate without its other half is read as U+FFFD.
+
 ## Utility Functions
 
 ### Getting Available Options
@@ -369,6 +387,8 @@ After creating a typing context, you can dynamically update typing options:
 - **`TypingContext`** — Stateful context for typing mode
   - `new(typing_script: Script, options: Option<TypingContextOptions>)` — Create new context
   - `take_key_input(&mut self, key: &str)` — Process single character input
+  - `take_key_input_char(&mut self, ch: char)` — The same for a `char`
+  - `take_key_input_char_utf16(&mut self, ch: char)` — Without allocating the text, and what to delete is counted in UTF-16 units: returns `(to_delete_units, diff_add_text, context_length)`
   - `clear_context(&mut self)` — Clear internal state
 
 - **`TypingContextOptions`** — Configuration for typing behavior
@@ -390,7 +410,7 @@ After creating a typing context, you can dynamically update typing options:
 
 ## Performance Considerations
 
-- **Embedded Data**: All script data is embedded at compile time using `rust-embed`, eliminating runtime file I/O
+- **Embedded Data**: All script data is embedded at compile time, eliminating runtime file I/O
 - **Static Lifetime**: Script data is cached with `'static` lifetime for zero-cost access
 - **Zero Allocations**: The transliteration core minimizes allocations where possible
 - **Type Safety**: Rust's type system prevents common runtime errors

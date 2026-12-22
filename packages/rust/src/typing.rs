@@ -2,7 +2,6 @@
 //! and script typing-data helpers. Enable the crate `std` feature for idle auto-clear via
 //! `std::time`; otherwise clear context explicitly.
 
-use crate::custom_options::CustomOptions;
 use crate::scripts::{Script, ScriptListEnum};
 use alloc::borrow::ToOwned;
 use alloc::string::{String, ToString};
@@ -15,11 +14,14 @@ use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
 use crate::script_data::{ListKind, ScriptData};
-use crate::transliterate::helpers::{common_prefix_len, is_standard_scheme};
+use crate::transliterate::encoding::Utf8;
+use crate::transliterate::fast_paths::{
+    CheckpointResult, TypingCheckpoint, transliterate_other_to_brahmic_fast,
+    transliterate_other_to_other_fast,
+};
+use crate::transliterate::helpers::{common_prefix_len, is_om_only_at_word_start, typing_alias};
 use crate::transliterate::transliterate::{
-    CheckpointResult, TransliterateScratch, TransliterationFnOptions, TransliterationOutput,
-    TypingCheckpoint, resolve_transliteration_rules, transliterate_other_to_brahmic_fast,
-    transliterate_other_to_other_fast, transliterate_text_core_with,
+    TransliterationFnOptions, TransliterationOutput, transliterate_plain_generic,
 };
 
 /// Default time in milliseconds after which the context will be cleared automatically.
@@ -76,8 +78,9 @@ impl Default for TypingContextOptions {
 pub struct TypingDiff {
     /// Number of characters that should be deleted from the current "app" input state.
     ///
-    /// Counted in `char`s (code points). A UTF-16 based consumer (JS, Dart, ...) has to convert
-    /// it, as a char outside the BMP (eg. Brahmi `𑀓`) is 2 UTF-16 code units.
+    /// Counted in `char`s (code points). A char outside the BMP (eg. Brahmi `𑀓`) is 2 UTF-16 code
+    /// units: for a UTF-16 text (JS, Java, ...) there is
+    /// [`TypingContext::take_key_input_char_utf16`].
     pub to_delete_chars_count: usize,
     /// Text that should be inserted into the current "app" input state.
     pub diff_add_text: String,
@@ -89,10 +92,7 @@ pub struct TypingDiff {
 #[derive(Debug, Clone, Copy)]
 enum TypingFastPath {
     /// typing into a brahmic script
-    Brahmic {
-        halant: &'static str,
-        nuqta: Option<&'static str>,
-    },
+    Brahmic,
     /// typing into an `other` script (not `Normal`)
     Other { om_only_at_word_start: bool },
 }
@@ -102,8 +102,8 @@ enum TypingFastPath {
 enum DiffText {
     /// `curr_output[start..]`
     Output(usize),
-    /// `scratch.out[start..]`
-    Scratch(usize),
+    /// `spare_out[start..]`
+    SpareOut(usize),
     /// `diff_buf`
     Buf,
 }
@@ -115,8 +115,6 @@ enum DiffText {
 /// [`Self::clear_context`] yourself.
 #[derive(Debug)]
 pub struct TypingContext {
-    typing_script: ScriptListEnum,
-
     use_native_numerals: bool,
     include_inherent_vowel: bool,
 
@@ -136,23 +134,18 @@ pub struct TypingContext {
 
     from_script_data: &'static ScriptData,
     to_script_data: &'static ScriptData,
-    trans_options: CustomOptions,
-    custom_rules: Vec<crate::script_data::Rule>,
-    /// `None`: the generic core (Tamil-Extended, `Normal`, custom rules)
+    /// `None`: the generic core (`Normal`, which has no typing map)
     fast_path: Option<TypingFastPath>,
     /// With a fast path: where the transliteration of the next key resumes. `curr_input` before
     /// `in_pos` gave `curr_output[..out_len]`, which the next key does not change, so only the
     /// rest is transliterated and diffed (O(1) per key instead of the whole context).
     checkpoint: TypingCheckpoint,
-    /// Buffers reused across keys; after each key `scratch.out` holds a spare output
-    /// allocation, so steady-state typing allocates only the returned diff text.
-    scratch: TransliterateScratch,
-    /// the diff text, when it is not left in `curr_output` / `scratch.out`
+    /// An output allocation of an earlier key, reused by the next one: steady-state typing
+    /// allocates only the returned diff text.
+    spare_out: String,
+    /// the diff text, when it is not left in `curr_output` / `spare_out`
     diff_buf: String,
     diff_text: DiffText,
-    /// tests: transliterate with the generic cursor path (no fast paths at all)
-    #[cfg(test)]
-    generic_core: bool,
 }
 
 impl TypingContext {
@@ -164,30 +157,20 @@ impl TypingContext {
         let from_script_data = ScriptData::get_script_data(&ScriptListEnum::Normal);
         let to_script_data = ScriptData::get_script_data(&typing_script);
 
-        let resolved = resolve_transliteration_rules(from_script_data, to_script_data, None);
-
-        let fast_path = if !resolved.custom_rules.is_empty()
-            || typing_script == ScriptListEnum::TamilExtended
-        {
-            None
-        } else {
-            match to_script_data {
-                ScriptData::Brahmic { halant, nuqta, .. } => Some(TypingFastPath::Brahmic {
-                    halant,
-                    nuqta: *nuqta,
-                }),
-                ScriptData::Other { .. } if typing_script != ScriptListEnum::Normal => {
-                    Some(TypingFastPath::Other {
-                        om_only_at_word_start: is_standard_scheme(&ScriptListEnum::Normal)
-                            || is_standard_scheme(&typing_script),
-                    })
-                }
-                ScriptData::Other { .. } => None,
+        let fast_path = match to_script_data {
+            ScriptData::Brahmic { .. } => Some(TypingFastPath::Brahmic),
+            ScriptData::Other { .. } if typing_script != ScriptListEnum::Normal => {
+                Some(TypingFastPath::Other {
+                    om_only_at_word_start: is_om_only_at_word_start(
+                        from_script_data,
+                        to_script_data,
+                    ),
+                })
             }
+            ScriptData::Other { .. } => None,
         };
 
         Self {
-            typing_script,
             use_native_numerals: opts.use_native_numerals,
             include_inherent_vowel: opts.include_inherent_vowel,
             curr_input: String::new(),
@@ -201,15 +184,11 @@ impl TypingContext {
             last_time: None,
             from_script_data,
             to_script_data,
-            trans_options: resolved.trans_options,
-            custom_rules: resolved.custom_rules,
             fast_path,
             checkpoint: TypingCheckpoint::default(),
-            scratch: TransliterateScratch::default(),
+            spare_out: String::new(),
             diff_buf: String::new(),
             diff_text: DiffText::Buf,
-            #[cfg(test)]
-            generic_core: false,
         }
     }
 
@@ -235,27 +214,16 @@ impl TypingContext {
     fn transliterate_input(&mut self, input: &str, at_text_end: bool) -> TransliterationOutput {
         let include_inherent_vowel = self.include_inherent_vowel & at_text_end;
         let Some(fast_path) = self.fast_path else {
-            let mut translit_options = self.build_translit_options();
-            translit_options.include_inherent_vowel = include_inherent_vowel;
-            #[cfg(test)]
-            if self.generic_core {
-                return crate::transliterate::transliterate::transliterate_generic(
-                    input,
-                    ScriptListEnum::Normal,
-                    self.typing_script,
-                    translit_options,
-                );
-            }
-            return transliterate_text_core_with(
+            let options = TransliterationFnOptions {
+                typing_mode: true,
+                use_native_numerals: self.use_native_numerals,
+                include_inherent_vowel,
+            };
+            return transliterate_plain_generic(
                 input,
-                &ScriptListEnum::Normal,
-                &self.typing_script,
                 self.from_script_data,
                 self.to_script_data,
-                &self.trans_options,
-                &self.custom_rules,
-                Some(translit_options),
-                &mut self.scratch,
+                options,
             );
         };
         let (output, res) = self.transliterate_fast(
@@ -270,7 +238,7 @@ impl TypingContext {
         }
     }
 
-    /// The fast path transliteration of `input` from `checkpoint`, into `scratch.out`
+    /// The fast path transliteration of `input` from `checkpoint`, into `spare_out`
     #[inline(always)]
     fn transliterate_fast(
         &mut self,
@@ -279,31 +247,27 @@ impl TypingContext {
         checkpoint: TypingCheckpoint,
         include_inherent_vowel: bool,
     ) -> (String, CheckpointResult) {
-        let out = core::mem::take(&mut self.scratch.out);
+        let out = core::mem::take(&mut self.spare_out);
         match fast_path {
-            TypingFastPath::Brahmic { halant, nuqta } => {
+            TypingFastPath::Brahmic => {
                 if self.use_native_numerals && !include_inherent_vowel {
-                    transliterate_other_to_brahmic_fast::<true, true, true>(
+                    transliterate_other_to_brahmic_fast::<Utf8, true, true, true>(
                         input,
                         checkpoint.in_pos,
                         checkpoint.prev_ctx,
                         self.from_script_data,
                         self.to_script_data,
-                        halant,
-                        nuqta,
                         true,
                         false,
                         out,
                     )
                 } else {
-                    transliterate_other_to_brahmic_fast::<true, true, false>(
+                    transliterate_other_to_brahmic_fast::<Utf8, true, true, false>(
                         input,
                         checkpoint.in_pos,
                         checkpoint.prev_ctx,
                         self.from_script_data,
                         self.to_script_data,
-                        halant,
-                        nuqta,
                         self.use_native_numerals,
                         include_inherent_vowel,
                         out,
@@ -312,7 +276,7 @@ impl TypingContext {
             }
             TypingFastPath::Other {
                 om_only_at_word_start,
-            } => transliterate_other_to_other_fast::<true, true>(
+            } => transliterate_other_to_other_fast::<Utf8, true, true>(
                 input,
                 checkpoint.in_pos,
                 checkpoint.prev_ctx,
@@ -357,27 +321,18 @@ impl TypingContext {
                 {
                     self.curr_input = String::from(&input[split..]);
                     self.curr_input_length = CONTEXT_KEEP_LENGTH + tries;
-                    self.scratch.out = core::mem::replace(&mut self.curr_output, tail.output);
+                    self.spare_out = core::mem::replace(&mut self.curr_output, tail.output);
                     self.next_trim_length = CONTEXT_TRIM_LENGTH;
                     // the input and output were cut: start over (once) from the tail
                     self.checkpoint = TypingCheckpoint::default();
                     return;
                 }
             }
-            self.scratch.out = tail.output;
+            self.spare_out = tail.output;
         }
         // no split point found, try again after some more keys
         self.next_trim_length = self.curr_input_length + CONTEXT_KEEP_LENGTH;
         self.curr_input = input;
-    }
-
-    /// Internal helper to build transliteration options for typing mode.
-    fn build_translit_options(&self) -> TransliterationFnOptions {
-        TransliterationFnOptions {
-            typing_mode: true,
-            use_native_numerals: self.use_native_numerals,
-            include_inherent_vowel: self.include_inherent_vowel,
-        }
     }
 
     /// Accepts character-by-character input and returns the diff relative to the previous output.
@@ -417,6 +372,30 @@ impl TypingContext {
     /// `(to_delete_chars_count, diff_add_text, context_length)` (see [`TypingDiff`]), with the
     /// diff text borrowed from the context until the next call.
     pub fn take_key_input_char_borrowed(&mut self, ch: char) -> (usize, &str, usize) {
+        let (deleted, context_length) = self.take_key::<false>(ch);
+        (deleted, self.last_diff_text(), context_length)
+    }
+
+    /// [`Self::take_key_input_char_borrowed`] for an app whose text is UTF-16 (JS, Java, ...): the
+    /// deleted count is in UTF-16 code units.
+    pub fn take_key_input_char_utf16(&mut self, ch: char) -> (usize, &str, usize) {
+        let (deleted, context_length) = self.take_key::<true>(ch);
+        (deleted, self.last_diff_text(), context_length)
+    }
+
+    /// The diff text of the last key (until the context is given another one or is cleared)
+    #[inline]
+    pub fn last_diff_text(&self) -> &str {
+        match self.diff_text {
+            DiffText::Output(start) => &self.curr_output[start..],
+            DiffText::SpareOut(start) => &self.spare_out[start..],
+            DiffText::Buf => self.diff_buf.as_str(),
+        }
+    }
+
+    /// Returns how much is deleted (in chars, or in UTF-16 units) and the context length, the diff
+    /// text is in `diff_text`
+    fn take_key<const UTF16: bool>(&mut self, ch: char) -> (usize, usize) {
         #[cfg(feature = "std")]
         let now = Instant::now();
         #[cfg(feature = "std")]
@@ -427,33 +406,34 @@ impl TypingContext {
             self.clear_context();
         }
 
-        self.curr_input.push(ch);
+        // (the ones of `Normal` are applied in the transliteration: they are more than one char)
+        match typing_alias(ch, self.to_script_data).filter(|_| self.fast_path.is_some()) {
+            Some(alias) => self.curr_input.push_str(alias),
+            None => self.curr_input.push(ch),
+        }
         self.curr_input_length += 1;
 
-        let (to_delete_chars_count, context_length) = match self.fast_path {
-            Some(fast_path) => self.take_key_from_checkpoint(fast_path),
-            None => self.take_key_full(),
+        let result = match self.fast_path {
+            Some(fast_path) => self.take_key_from_checkpoint::<UTF16>(fast_path),
+            None => self.take_key_full::<UTF16>(),
         };
 
         #[cfg(feature = "std")]
         {
             self.last_time = Some(now);
         }
-
-        let diff_add_text = match self.diff_text {
-            DiffText::Output(start) => &self.curr_output[start..],
-            DiffText::Scratch(start) => &self.scratch.out[start..],
-            DiffText::Buf => self.diff_buf.as_str(),
-        };
-        (to_delete_chars_count, diff_add_text, context_length)
+        result
     }
 
     /// A key with a fast path: the input from the checkpoint is transliterated and diffed with
     /// the output from there.
     ///
-    /// Returns `(to_delete_chars_count, context_length)`, the diff text is in `diff_text`
+    /// Returns what is deleted and the context length, the diff text is in `diff_text`
     #[inline(always)]
-    fn take_key_from_checkpoint(&mut self, fast_path: TypingFastPath) -> (usize, usize) {
+    fn take_key_from_checkpoint<const UTF16: bool>(
+        &mut self,
+        fast_path: TypingFastPath,
+    ) -> (usize, usize) {
         let checkpoint = self.checkpoint;
         let input = core::mem::take(&mut self.curr_input);
         let (tail, res) =
@@ -461,14 +441,14 @@ impl TypingContext {
         self.curr_input = input;
 
         // the output before `checkpoint.out_len` is the same, diff the rest
-        let (common, to_delete_chars_count) =
-            diff_common_prefix(&self.curr_output[checkpoint.out_len..], &tail);
+        let (common, deleted) =
+            diff_common_prefix::<UTF16>(&self.curr_output[checkpoint.out_len..], &tail);
         let context_length = res.context_length;
         if context_length > 0 {
             let keep_len = checkpoint.out_len + common;
             self.curr_output.truncate(keep_len);
             self.curr_output.push_str(&tail[common..]);
-            self.scratch.out = tail;
+            self.spare_out = tail;
             self.curr_context_length = context_length;
             self.checkpoint = TypingCheckpoint {
                 out_len: checkpoint.out_len + res.checkpoint.out_len,
@@ -482,17 +462,17 @@ impl TypingContext {
                 self.commit_context_start();
             }
         } else {
-            self.scratch.out = tail;
-            self.diff_text = DiffText::Scratch(common);
+            self.spare_out = tail;
+            self.diff_text = DiffText::SpareOut(common);
             self.clear_context();
         }
-        (to_delete_chars_count, context_length)
+        (deleted, context_length)
     }
 
     /// A key without a fast path: the whole context input is transliterated and diffed.
     ///
-    /// Returns `(to_delete_chars_count, context_length)`, the diff text is in `diff_text`
-    fn take_key_full(&mut self) -> (usize, usize) {
+    /// Returns what is deleted and the context length, the diff text is in `diff_text`
+    fn take_key_full<const UTF16: bool>(&mut self) -> (usize, usize) {
         let input = core::mem::take(&mut self.curr_input);
         let result = self.transliterate_input(&input, true);
         self.curr_input = input;
@@ -501,11 +481,11 @@ impl TypingContext {
         let output = result.output;
 
         // the diff between the previous and the current output, by common prefix length
-        let (common, to_delete_chars_count) = diff_common_prefix(&self.curr_output, &output);
+        let (common, deleted) = diff_common_prefix::<UTF16>(&self.curr_output, &output);
 
         if context_length > 0 {
             // keep the new output; the old allocation becomes next key's output buffer
-            self.scratch.out = core::mem::replace(&mut self.curr_output, output);
+            self.spare_out = core::mem::replace(&mut self.curr_output, output);
             self.curr_context_length = context_length;
             self.diff_text = DiffText::Output(common);
             if self.curr_input_length >= self.next_trim_length {
@@ -516,11 +496,11 @@ impl TypingContext {
             }
         } else {
             // reuse the new output's allocation for the next key
-            self.scratch.out = output;
-            self.diff_text = DiffText::Scratch(common);
+            self.spare_out = output;
+            self.diff_text = DiffText::SpareOut(common);
             self.clear_context();
         }
-        (to_delete_chars_count, context_length)
+        (deleted, context_length)
     }
 
     /// Updates whether native numerals should be used for subsequent typing.
@@ -557,19 +537,22 @@ impl TypingContext {
 /// The common prefix of the previous and the current output (backed up to a char boundary, two
 /// multi-byte chars can share leading bytes), compared 8 bytes at a time.
 ///
-/// Returns `(common_bytes, to_delete_chars_count)`: the chars of `prev_output` after it.
+/// Returns the bytes in common, and the chars (or UTF-16 units) of `prev_output` after them.
 #[inline(always)]
-fn diff_common_prefix(prev_output: &str, output: &str) -> (usize, usize) {
+fn diff_common_prefix<const UTF16: bool>(prev_output: &str, output: &str) -> (usize, usize) {
     let mut common = common_prefix_len(prev_output.as_bytes(), output.as_bytes());
     while common > 0 && !prev_output.is_char_boundary(common) {
         common -= 1;
     }
-    let to_delete_chars_count = if common == prev_output.len() {
+    let deleted = &prev_output[common..];
+    let count = if deleted.is_empty() {
         0
+    } else if UTF16 {
+        deleted.chars().map(char::len_utf16).sum()
     } else {
-        prev_output[common..].chars().count()
+        deleted.chars().count()
     };
-    (common, to_delete_chars_count)
+    (common, count)
 }
 
 /// Helper used in tests to emulate per-key typing and accumulate the final output.
@@ -738,7 +721,7 @@ pub fn get_script_typing_data_map(typing_script: Script) -> ScriptTypingDataMap 
     let mut multi_krama_keys: Vec<TypingDataMapItem> = Vec::new();
 
     // Populate mappings from typing_text_to_krama_map
-    for item in script_data.typing_text_to_krama_map.iter() {
+    for item in script_data.typing_map().iter() {
         let normal_text_map = item.text;
         typing_map_texts.insert(normal_text_map);
         if normal_text_map.is_empty() {
@@ -773,7 +756,7 @@ pub fn get_script_typing_data_map(typing_script: Script) -> ScriptTypingDataMap 
                 // `AUM`) is not a key of its own
                 let text: String = krama
                     .iter()
-                    .filter_map(|&i| script_data.krama_text_or_null(i))
+                    .map(|&i| script_data.krama_text_or_empty(i))
                     .collect();
                 let list_type =
                     ListType::from_kind(krama.last().and_then(|&i| script_data.krama_kind(i)));
@@ -864,6 +847,8 @@ pub fn get_script_input_texts(script: Script) -> Vec<String> {
 mod tests {
     use super::*;
 
+    const VEDIC_SVARAS: [char; 4] = ['॒', '॑', '᳚', '᳛'];
+
     #[test]
     fn input_texts_include_the_other_spellings() {
         let itrans = get_script_input_texts(Script::Itrans);
@@ -879,7 +864,6 @@ mod tests {
     }
 
     use crate::scripts::Script;
-    use crate::transliterate::helpers::VEDIC_SVARAS;
     use alloc::format;
     use hashbrown::HashMap;
     use serde::Deserialize;
@@ -1206,7 +1190,7 @@ mod tests {
                 if case.preserve_check {
                     preserve_checks += 1;
                     // Transliterate back to Normal with `all_to_normal:preserve_specific_chars`
-                    let mut trans_options = CustomOptions::default();
+                    let mut trans_options = crate::CustomOptions::default();
                     trans_options
                         .try_set("all_to_normal:preserve_specific_chars", true)
                         .unwrap();
@@ -1459,7 +1443,6 @@ mod tests {
         let mut generic = TypingContext::new(script, Some(opts.clone()));
         let compare_generic = generic.fast_path.is_some();
         generic.fast_path = None;
-        generic.generic_core = true;
         for (i, ch) in text.chars().enumerate() {
             let (toggle_numerals, toggle_inherent_vowel) = toggles(i);
             if toggle_numerals {

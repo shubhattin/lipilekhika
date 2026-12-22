@@ -12,43 +12,32 @@ export type CustomOptionType = Partial<Record<CustomOptionList, boolean>>;
 export type CustomRulesType = TransOptionsType[keyof TransOptionsType]['rules'];
 export type CustomRule = CustomRulesType[number];
 
+/** Whether an option is for a script: of the type (`all`: every one) or one of the names */
+const is_for_script = (
+  { script_type, script_name }: ScriptData,
+  type: 'brahmic' | 'other' | 'all' | undefined,
+  names: readonly string[] | undefined
+): boolean => type === 'all' || type === script_type || !!names?.includes(script_name);
+
 /**
  * Returns the active custom options to applied based on the `from` and `to` script information
  */
 export const get_active_custom_options = (
-  from_script_data: ScriptData,
-  to_script_data: ScriptData,
+  from: ScriptData,
+  to: ScriptData,
   input_options?: Record<string, boolean>
 ): CustomOptionType => {
-  if (!input_options) return {};
   const active_custom_options: CustomOptionType = {};
   for (const [key, enabled] of Object.entries(input_options ?? {})) {
     if (!Object.hasOwn(custom_options_json, key)) continue;
-    const option_info = custom_options_json[
+    const option = custom_options_json[
       key as CustomOptionList
     ] as TransOptionsType[keyof TransOptionsType];
-    if (option_info.from_script_type === 'all' && option_info.to_script_type === 'all') {
+    if (
+      is_for_script(from, option.from_script_type, option.from_script_name) &&
+      is_for_script(to, option.to_script_type, option.to_script_name)
+    )
       active_custom_options[key as CustomOptionList] = enabled;
-    } else if (
-      (option_info.from_script_type !== undefined &&
-        (option_info.from_script_type === 'all' ||
-          option_info.from_script_type === from_script_data.script_type)) ||
-      (option_info.from_script_name !== undefined &&
-        option_info.from_script_name.includes(from_script_data.script_name))
-    ) {
-      if (
-        option_info.to_script_type !== undefined &&
-        (option_info.to_script_type === 'all' ||
-          option_info.to_script_type === to_script_data.script_type)
-      ) {
-        active_custom_options[key as CustomOptionList] = enabled;
-      } else if (
-        option_info.to_script_name !== undefined &&
-        option_info.to_script_name.includes(to_script_data.script_name)
-      ) {
-        active_custom_options[key as CustomOptionList] = enabled;
-      }
-    }
   }
   return active_custom_options;
 };

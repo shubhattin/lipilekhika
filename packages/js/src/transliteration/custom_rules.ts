@@ -1,17 +1,12 @@
 import type { ScriptData } from '../utils/get_script_data';
 import type { CustomRule, CustomRulesType } from './options';
 import type { TransliterateCtx } from './context';
-import {
-  kramaIndexOfText,
-  kramaTextOrEmpty,
-  matchPrevKramaSequence,
-  replaceWithPieces,
-  ZWJ,
-  ZWNJ
-} from './helpers';
+import { prev_index } from '../utils/get_script_data/char_table';
+import { cp_at, find_krama, krama_text, ZWJ, ZWNJ } from './helpers';
 
-const get_rule_replace_text = (rule: CustomRule, script_data: ScriptData) =>
-  rule.replace_with.map((replace_with) => kramaTextOrEmpty(script_data, replace_with)).join('');
+const texts_of = (krama: readonly number[], script_data: ScriptData): string[] =>
+  krama.map((krama_index) => krama_text(script_data, krama_index));
+
 /** Apply replacement rules using direct replaceAll method if exist */
 export const apply_custom_replace_rules = (
   text: string,
@@ -19,25 +14,19 @@ export const apply_custom_replace_rules = (
   rules: CustomRulesType,
   allowed_input_rule_type: CustomRule['check_in']
 ) => {
-  if (rules.length === 0) return text;
   for (const rule of rules) {
     if (rule.use_replace !== true || rule.check_in !== allowed_input_rule_type) continue;
+    const replace_with = texts_of(rule.replace_with, script_data).join('');
     if (rule.type === 'replace_prev_krama_keys') {
-      const prev_string = rule.prev.map((prev) => kramaTextOrEmpty(script_data, prev)).join('');
-      for (const follow_krama_index of rule.following) {
-        const follow_krama_string = kramaTextOrEmpty(script_data, follow_krama_index);
-        if (!follow_krama_string) continue;
-        const replace_string = get_rule_replace_text(rule, script_data) + follow_krama_string;
-        text = text.replaceAll(prev_string + follow_krama_string, replace_string);
-      }
-    } else if (rule.type === 'direct_replace') {
-      const replace_with = rule.replace_text ?? get_rule_replace_text(rule, script_data);
-      for (const grp of rule.to_replace) {
-        const to_replace_string = grp
-          .map((to_replace_item) => kramaTextOrEmpty(script_data, to_replace_item))
-          .join('');
-        text = text.replaceAll(to_replace_string, replace_with);
-      }
+      const prev = texts_of(rule.prev, script_data).join('');
+      for (const following of texts_of(rule.following, script_data))
+        if (following) text = text.replaceAll(prev + following, replace_with + following);
+    } else {
+      for (const group of rule.to_replace)
+        text = text.replaceAll(
+          texts_of(group, script_data).join(''),
+          rule.replace_text ?? replace_with
+        );
     }
   }
   return text;
@@ -45,6 +34,28 @@ export const apply_custom_replace_rules = (
 
 type ReplacePrevKramaKeysRule = Extract<CustomRule, { type: 'replace_prev_krama_keys' }>;
 type DirectReplaceRule = Extract<CustomRule, { type: 'direct_replace' }>;
+
+/** The krama of the character of the input at `index`, `-1` if none */
+const krama_at = (ctx: TransliterateCtx, index: number): number =>
+  index < 0 || index >= ctx.text.length
+    ? -1
+    : find_krama(ctx.from, String.fromCodePoint(cp_at(ctx.text, index)));
+
+/** Whether the pieces of the result before the last `skipped` ones are the texts of `krama` */
+const result_has_krama = (
+  { result }: TransliterateCtx,
+  krama: readonly number[],
+  script_data: ScriptData,
+  skipped: number
+): boolean =>
+  krama.every((krama_index, i) => {
+    const piece = result.at(i - krama.length - skipped);
+    return !!piece && find_krama(script_data, piece) === krama_index;
+  });
+
+/** Writes `pieces` in place of the last `count` ones of the result */
+const rewrite_tail = ({ result }: TransliterateCtx, count: number, pieces: string[]) =>
+  result.splice(-count, count, ...pieces.filter(Boolean));
 
 /**
  * Whether `prev` (krama indexes) is what was read before the end of the match.
@@ -59,7 +70,6 @@ function prev_krama_matches_input(
   match_krama: readonly number[],
   match_start: number
 ): boolean {
-  const { cursor, from_script_data } = ctx;
   let match_krama_index = match_krama.length;
   let input_index = match_start;
   for (let i = prev.length - 1; i >= 0; i--) {
@@ -70,9 +80,8 @@ function prev_krama_matches_input(
       continue;
     }
     // step back by characters, not UTF-16 units (non-BMP scripts like Brahmi)
-    input_index = input_index > 0 ? cursor.prevCharIndex(input_index) : -1;
-    const info = input_index >= 0 ? cursor.peekAt(input_index) : null;
-    if (info === null || kramaIndexOfText(from_script_data, info.ch) !== expected) return false;
+    input_index = prev_index(ctx.text, input_index);
+    if (krama_at(ctx, input_index) !== expected) return false;
   }
   return true;
 }
@@ -86,33 +95,23 @@ function apply_prev_krama_rule_on_input(
   match_krama: readonly number[],
   next_in_match: number | undefined
 ) {
-  if (match_start < 0) return;
-  if (!prev_krama_matches_input(ctx, rule.prev, match_krama, match_start)) return;
-  let next_krama = next_in_match;
-  if (next_krama === undefined) {
-    const next_char_info = ctx.cursor.peekAt(next_index);
-    if (next_char_info === null) return;
-    next_krama = kramaIndexOfText(ctx.from_script_data, next_char_info.ch);
-  }
-  if (next_krama !== -1 && rule.following.indexOf(next_krama) !== -1) {
-    const replace_with_pieces = replaceWithPieces(rule.replace_with, ctx.to_script_data);
-    ctx.result.rewriteTailPieces(rule.prev.length, replace_with_pieces);
-  }
+  if (
+    rule.following.includes(next_in_match ?? krama_at(ctx, next_index)) &&
+    prev_krama_matches_input(ctx, rule.prev, match_krama, match_start)
+  )
+    rewrite_tail(ctx, rule.prev.length, texts_of(rule.replace_with, ctx.to));
 }
 
 /** `replace_prev_krama_keys` checked in the output: in this approch we will have check backwards */
 function apply_prev_krama_rule_on_output(ctx: TransliterateCtx, rule: ReplacePrevKramaKeysRule) {
-  const { result, to_script_data } = ctx;
-  const last_piece = result.lastPiece();
-  if (!last_piece) return;
-  const following_krama_indexes = kramaIndexOfText(to_script_data, last_piece);
-  if (following_krama_indexes === -1 || rule.following.indexOf(following_krama_indexes) === -1)
-    return;
-  const prev_match = matchPrevKramaSequence(result.peekAt, -2, rule.prev, to_script_data);
-  if (prev_match.matched) {
-    const replace_with_pieces = replaceWithPieces(rule.replace_with, to_script_data);
-    result.rewriteTailPieces(prev_match.matchedLen + 1, [...replace_with_pieces, last_piece]);
-  }
+  const { result, to } = ctx;
+  const last_piece = result.at(-1);
+  if (
+    last_piece &&
+    rule.following.includes(find_krama(to, last_piece)) &&
+    result_has_krama(ctx, rule.prev, to, 1)
+  )
+    rewrite_tail(ctx, rule.prev.length + 1, [...texts_of(rule.replace_with, to), last_piece]);
 }
 
 /** `direct_replace`: the end of the result is one of the `to_replace` groups */
@@ -122,26 +121,21 @@ function apply_direct_replace_rule(
   next_index: number,
   next_in_match: number | undefined
 ) {
-  const { result } = ctx;
-  const lookup_data = rule.check_in === 'output' ? ctx.to_script_data : ctx.from_script_data;
+  const lookup_data = rule.check_in === 'output' ? ctx.to : ctx.from;
   // a joiner is not added next to one already in the text (the Sinhala conjunct ZWJ before a
   // ZWJ, or before a ZWNJ asking for no conjunct)
   if (next_in_match === undefined && rule.replace_text?.endsWith(ZWJ)) {
-    const next_char = ctx.cursor.peekAt(next_index)?.ch;
+    const next_char = ctx.text[next_index];
     if (next_char === ZWJ || next_char === ZWNJ) return;
   }
-  for (const search_group of rule.to_replace) {
-    const match = matchPrevKramaSequence(result.peekAt, -1, search_group, lookup_data);
-    if (!match.matched) continue;
-    if (rule.replace_text) {
-      // handling direct text replace rules which are not krama specific for a certain script
-      result.rewriteTailPieces(match.matchedLen, [rule.replace_text]);
-      return;
-    }
-    const replace_with_pieces = replaceWithPieces(rule.replace_with, lookup_data);
-    result.rewriteTailPieces(match.matchedLen, replace_with_pieces);
-    return;
-  }
+  const group = rule.to_replace.find((group) => result_has_krama(ctx, group, lookup_data, 0));
+  if (group)
+    rewrite_tail(
+      ctx,
+      group.length,
+      // (a text is not krama specific for a certain script)
+      rule.replace_text ? [rule.replace_text] : texts_of(rule.replace_with, lookup_data)
+    );
 }
 
 /**
@@ -159,9 +153,7 @@ export function apply_custom_trans_rules(
   match_krama: readonly number[],
   next_in_match?: number
 ) {
-  const custom_rules = ctx.custom_rules;
-  for (let rule_index = 0; rule_index < custom_rules.length; rule_index++) {
-    const rule = custom_rules[rule_index];
+  for (const rule of ctx.custom_rules) {
     if (rule.use_replace === true) continue;
     if (rule.type === 'direct_replace') {
       apply_direct_replace_rule(ctx, rule, next_index, next_in_match);
@@ -174,7 +166,7 @@ export function apply_custom_trans_rules(
         match_krama,
         next_in_match
       );
-    } else if (rule.check_in === 'output' && next_in_match === undefined) {
+    } else if (next_in_match === undefined) {
       // the output side rule sees whole matches only, not the pieces of one
       apply_prev_krama_rule_on_output(ctx, rule);
     }

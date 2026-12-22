@@ -1,7 +1,9 @@
 import { z } from 'zod';
 import type { script_and_lang_list_type } from '../utils/lang_list';
 import { createTypingContext } from '../typing';
-import { VEDIC_SVARAS, TAMIL_EXTENDED_SUPERSCRIPT_NUMBERS } from './helpers';
+
+export const TAMIL_EXTENDED_SUPERSCRIPT_NUMBERS = ['²', '³', '⁴'] as const;
+export const VEDIC_SVARAS = ['॒', '॑', '᳚', '᳛'] as const;
 
 export const TestDataTypeSchema = z.object({
   index: z.number(),

@@ -12,7 +12,7 @@ version = "2.0.0"
 edition = "2024"
 rust-version = "1.88"
 # `include` bypasses .gitignore, so list only what the crate needs
-include = ["src/**/*.rs", "src/generated/*.bin", "Cargo.toml", "LICENCE*", "README*"]
+include = ["src/**/*.rs", "src/generated/*.bin", "src/generated/*.txt", "Cargo.toml", "LICENCE*", "README*"]
 
 
 [dependencies]
@@ -39,6 +39,10 @@ derive_builder = { version = "0.20.2", default-features = false, features = ["al
 default = []
 # Uses `std::time` for `TypingContext` idle auto-clear (`auto_context_clear_time_ms`).
 std = []
+# Embeds the script data as compact text, decoded on the first use of a script, instead of the
+# larger file that is read in place: about 70 KB less in the binary, for a slower first call. The
+# WASM build of the JS package uses it.
+compact-data = []
 
 [dev-dependencies]
 clap = { version = "4.5.54", features = ["derive"] }

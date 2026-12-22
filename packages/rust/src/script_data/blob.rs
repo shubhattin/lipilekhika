@@ -15,6 +15,7 @@ use once_cell::race::OnceBox;
 use super::char_table::{BLOCK_SIZE, CharIndexTable, CharIndexTableU8, EMPTY, EMPTY_U8};
 use super::schema::{
     CheckInEnum, CompactMapEntry, CustomOptionScriptTypeEnum, KramaMeta, ListKind, MapTable,
+    ShortText,
 };
 use super::script_data::{CommonScriptAttr, ScriptData};
 use crate::custom_options::CustomOptions;
@@ -318,7 +319,7 @@ static POOLS: OnceBox<Pools> = OnceBox::new();
 
 /// The pools of the embedded file (its header and its texts are checked on the first call)
 #[inline]
-pub(crate) fn get_pools() -> &'static Pools {
+fn get_pools() -> &'static Pools {
     POOLS.get_or_init(|| Box::new(Pools::of(&LIPI_DATA.0)))
 }
 
@@ -561,14 +562,80 @@ impl Overflow {
             }
             None
         } else {
-            self.get_from_table(r, ch)
+            Self::get_from_table(self.pools, r, ch)
         }
     }
 
     /// More than 4 transitions (eg `.`, `#`, Gurumukhi `ੱ`): a char table
     #[inline(never)]
-    fn get_from_table(&self, r: OverflowRec, ch: char) -> Option<usize> {
-        self.pools.char_table_u8(r.char_table()).get(ch)
+    fn get_from_table(pools: &'static Pools, r: OverflowRec, ch: char) -> Option<usize> {
+        pools.char_table_u8(r.char_table()).get(ch)
+    }
+}
+
+/// The key and the `krama` list of the entries of a map
+#[derive(Debug, Clone, Copy)]
+pub struct Columns {
+    text_off: &'static [u16],
+    text_len: &'static [u8],
+    krama: &'static [u16],
+    pools: &'static Pools,
+}
+
+impl Columns {
+    #[inline(always)]
+    pub fn text(&self, i: usize) -> &'static str {
+        // SAFETY: the columns are only built by `load`, which checked every `(text_off, text_len)`
+        // pair (`check_texts`).
+        unsafe {
+            self.pools
+                .map_text(self.text_off[i] as usize, self.text_len[i] as usize)
+        }
+    }
+
+    #[inline(always)]
+    pub fn krama(&self, i: usize) -> Option<&'static [i16]> {
+        // SAFETY: the columns are only built by `load`, which checked every `map_krama` value
+        // (`check_texts`).
+        unsafe { self.pools.map_krama(self.krama[i]) }
+    }
+}
+
+/// text -> first index: a hash table of the texts of more than one character or none, one
+/// character is looked up in the char tables (of all the texts for the custom chars)
+#[derive(Debug, Clone, Copy)]
+pub struct TextIndex(&'static [u8]);
+
+impl TextIndex {
+    /// The first index whose text (`key(index)`, of `_len` texts) is `text`
+    #[inline(always)]
+    pub fn find(
+        &self,
+        text: &str,
+        _len: usize,
+        key: impl Fn(usize) -> &'static str,
+    ) -> Option<usize> {
+        hash_lookup(self.0, text, key)
+    }
+}
+
+/// The lookup of the single character kramas
+pub type KramaChars = CharIndexTableU8;
+
+/// The typing map of a script and its characters
+#[derive(Debug, Clone, Copy)]
+pub struct Typing {
+    pub map: MapTable,
+    pub chars: CharIndexTable,
+}
+
+/// (part of the views built at load)
+pub type TypingRef = Typing;
+
+impl Typing {
+    #[inline(always)]
+    pub fn get(&self) -> &Typing {
+        self
     }
 }
 
@@ -745,18 +812,30 @@ fn script_type_of(v: u32) -> Option<CustomOptionScriptTypeEnum> {
 }
 
 /// The data of all scripts and the custom option rules
-pub(crate) struct LipiData {
+struct LipiData {
     /// One entry per script, in `script_list.json` order (= `ScriptListEnum` discriminant).
-    pub(crate) script_data: Vec<ScriptData>,
+    script_data: Vec<ScriptData>,
     /// In `CustomOptions::KEYS` order (`custom_options.json` order).
-    pub(crate) custom_options: Vec<CustomOptionInfo>,
+    custom_options: Vec<CustomOptionInfo>,
 }
 
 static LIPI_DATA_CACHE: OnceBox<LipiData> = OnceBox::new();
 
+/// The data of the script `index` (in script list order)
+#[inline]
+pub(crate) fn get_script_data(index: usize) -> &'static ScriptData {
+    &get_lipi_data().script_data[index]
+}
+
+/// In `CustomOptions::KEYS` order
+#[inline]
+pub(crate) fn get_custom_options() -> &'static [CustomOptionInfo] {
+    &get_lipi_data().custom_options
+}
+
 /// The data of all scripts (checked and viewed on the first call).
 #[inline]
-pub(crate) fn get_lipi_data() -> &'static LipiData {
+fn get_lipi_data() -> &'static LipiData {
     LIPI_DATA_CACHE.get_or_init(|| Box::new(load(&LIPI_DATA.0, get_pools())))
 }
 
@@ -848,11 +927,17 @@ fn load(b: &'static [u8], pools: &'static Pools) -> LipiData {
     for r in customs {
         pools.str(r.text);
     }
-    // the typing tables of every script hold krama indexes of Normal
-    let normal_kramas = scripts
-        .iter()
-        .find(|s| pools.str(s.name) == "Normal")
-        .map_or(0, |s| s.kramas.len as usize);
+    // the krama indexes of a script are used in the other scripts too
+    let kramas_count = scripts.first().map_or(0, |s| s.kramas.len as usize);
+    assert!(
+        scripts
+            .iter()
+            .all(|s| s.kramas.len as usize == kramas_count)
+            && krama_meta
+                .iter()
+                .all(|m| (m.matra_krama_idx() as isize) < kramas_count as isize),
+        "lipi_data.bin: the krama lists differ in length"
+    );
 
     let script_data = scripts
         .iter()
@@ -873,15 +958,21 @@ fn load(b: &'static [u8], pools: &'static Pools) -> LipiData {
                 recs: &ov_recs[s.typing_ov.range()],
                 pools,
             };
-            check_transitions(&compact_maps[maps.clone()], maps_overflow);
-            check_transitions(&compact_maps[typing_maps.clone()], typing_overflow);
+            check_map(&compact_maps[maps.clone()], maps_overflow, kramas_count);
+            check_map(
+                &compact_maps[typing_maps.clone()],
+                typing_overflow,
+                kramas_count,
+            );
             let map_table = |r: core::ops::Range<usize>, overflow: Overflow| MapTable {
                 compact: &compact_maps[r.clone()],
-                text_off: &map_text_off[r.clone()],
-                text_len: &map_text_len[r.clone()],
-                krama: &map_krama[r],
+                columns: Columns {
+                    text_off: &map_text_off[r.clone()],
+                    text_len: &map_text_len[r.clone()],
+                    krama: &map_krama[r],
+                    pools,
+                },
                 overflow,
-                pools,
             };
             let kramas = &krama_meta[s.kramas.range()];
             let hash = |t: Table, records: usize| {
@@ -893,44 +984,62 @@ fn load(b: &'static [u8], pools: &'static Pools) -> LipiData {
                         && slots.iter().all(|&v| usize::from(v) <= records),
                     "lipi_data.bin: a hash table is malformed"
                 );
-                slots
+                TextIndex(slots)
             };
             pools.check_char_table_u8(s.krama_chars, kramas.len());
             pools.check_char_table_u16(s.combined_chars, maps.len(), kramas.len());
-            pools.check_char_table_u16(s.typing_combined_chars, typing_maps.len(), normal_kramas);
+            pools.check_char_table_u16(s.typing_combined_chars, typing_maps.len(), kramas.len());
+            let halant = pools.str(s.halant);
+            let nuqta = pools.opt_str(s.nuqta);
+            let schwa_character = pools.str(s.schwa_character);
+            let single_char = |text: &str| {
+                let mut chars = text.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(c), None) => c as u32,
+                    (None, _) => u32::MAX,
+                    _ => panic!("lipi_data.bin: a halant or nuqta is not one character"),
+                }
+            };
             let common_script_attr = CommonScriptAttr {
                 script_name,
                 script_id: *id,
                 text_to_krama_map: map_table(maps.clone(), maps_overflow),
-                typing_text_to_krama_map: map_table(typing_maps.clone(), typing_overflow),
+                typing: Typing {
+                    map: map_table(typing_maps.clone(), typing_overflow),
+                    chars: pools.char_table_u16(s.typing_combined_chars),
+                },
                 custom_script_chars_arr: CustomChars {
                     recs: &customs[s.customs.range()],
                     pools,
                 },
                 krama_text_char_lookup: pools.char_table_u8(s.krama_chars),
                 combined_char_lookup: pools.char_table_u16(s.combined_chars),
-                typing_combined_char_lookup: pools.char_table_u16(s.typing_combined_chars),
-                krama_hash: hash(s.krama_hash, kramas.len()),
-                map_hash: hash(s.map_hash, maps.len()),
-                typing_hash: hash(s.typing_hash, typing_maps.len()),
-                custom_hash: hash(s.custom_hash, s.customs.len as usize),
-                compact_map: &compact_maps[maps],
-                compact_typing_map: &compact_maps[typing_maps],
+                krama_index: hash(s.krama_hash, kramas.len()),
+                map_index: hash(s.map_hash, maps.len()),
+                typing_index: hash(s.typing_hash, typing_maps.len()),
+                custom_index: hash(s.custom_hash, s.customs.len as usize),
                 dead_consonant_sign_index: usize::try_from(s.dead_consonant_sign).ok(),
                 krama_text_blob: pools.strs,
                 krama_meta: kramas,
+                joiner: ShortText::of(if s.kind == 1 { halant } else { schwa_character })
+                    .expect("lipi_data.bin: a halant or inherent vowel is too long"),
+                halant_char: single_char(halant),
+                nuqta_char: single_char(nuqta.unwrap_or_default()),
+                usual_chars: OnceBox::new(),
+                utf8_kramas: OnceBox::new(),
+                utf16_kramas: OnceBox::new(),
             };
             if s.kind == 1 {
                 ScriptData::Brahmic {
                     common_script_attr,
                     schwa_property: s.schwa_property != 0,
-                    halant: pools.str(s.halant),
-                    nuqta: pools.opt_str(s.nuqta),
+                    halant,
+                    nuqta,
                 }
             } else {
                 ScriptData::Other {
                     common_script_attr,
-                    schwa_character: pools.str(s.schwa_character),
+                    schwa_character,
                 }
             }
         })
@@ -1037,12 +1146,18 @@ fn check_texts(
     }
 }
 
-/// Every trie transition of the entries `maps` (of one map of a script) is in bounds: its
-/// target is an entry of `maps`, its overflow transitions are in `overflow`.
-fn check_transitions(maps: &[CompactMapEntry], overflow: Overflow) {
+/// The entries `maps` (of one map of a script) are in bounds: their krama indexes are below
+/// `kramas_count`, the target of every trie transition is an entry of `maps`, the overflow
+/// transitions are in `overflow`.
+fn check_map(maps: &[CompactMapEntry], overflow: Overflow, kramas_count: usize) {
     let pools = overflow.pools;
     let target = |t: u8| usize::from(t) < maps.len();
+    let krama = |k: i8| (k as isize) < kramas_count as isize;
     for e in maps {
+        assert!(
+            krama(e.single_krama) && krama(e.fallback_krama_idx),
+            "lipi_data.bin: a krama of a map entry is out of bounds"
+        );
         let ok = (e.t0_char == CompactMapEntry::NO_CHAR || target(e.t0_target))
             && (e.t1_char == CompactMapEntry::NO_CHAR || target(e.t1_target));
         assert!(ok, "lipi_data.bin: a trie transition is out of bounds");
@@ -1071,7 +1186,7 @@ fn check_transitions(maps: &[CompactMapEntry], overflow: Overflow) {
 
 /// The hash of the lookup tables (the same as `hashText` of `lipi_data_bin.ts`)
 #[inline]
-pub(crate) fn hash_text(bytes: &[u8]) -> u32 {
+fn hash_text(bytes: &[u8]) -> u32 {
     let mut h: u32 = 0x811c_9dc5 ^ bytes.len() as u32;
     let (chunks, rest) = bytes.as_chunks::<4>();
     for c in chunks {
@@ -1116,11 +1231,7 @@ fn text_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// The first index whose text (`key(index)`) is `text`, in the hash table `slots`
 #[inline]
-pub(crate) fn hash_lookup(
-    slots: &[u8],
-    text: &str,
-    key: impl Fn(usize) -> &'static str,
-) -> Option<usize> {
+fn hash_lookup(slots: &[u8], text: &str, key: impl Fn(usize) -> &'static str) -> Option<usize> {
     let mask = slots.len().checked_sub(1)?;
     let mut i = hash_text(text.as_bytes()) as usize & mask;
     loop {

@@ -23,7 +23,7 @@
 
 ## ⚡ Performance
 
-The fastest Lipi Lekhika implementation—about **4× faster** on transliteration and **6× faster** on typing than pure JavaScript on the shared benchmark suite. [See the full benchmark table →](https://github.com/shubhattin/lipilekhika#-performance)
+The fastest Lipi Lekhika implementation—about **3× faster** on transliteration and **7× faster** on typing than pure JavaScript on the shared benchmark suite. [See the full benchmark table →](https://github.com/shubhattin/lipilekhika#-performance)
 
 ## 📥 Installation
 
@@ -151,6 +151,19 @@ Transliterates text from one script to another.
 
 **Returns:** `Cow<'a, str>` — Transliterated text (borrows input when `from == to`)
 
+#### `transliterate_utf16`
+
+```rust
+pub fn transliterate_utf16<'a>(
+    text: &'a [u16],
+    from: Script,
+    to: Script,
+    trans_options: Option<&CustomOptions>,
+) -> Cow<'a, [u16]>
+```
+
+`transliterate` for UTF-16 text, for bindings to languages whose strings are UTF-16 (JavaScript, Java, Dart, C#, ...). The text is read and written directly, without a conversion to UTF-8 and back. A surrogate without its other half is read as U+FFFD.
+
 #### `get_all_options`
 
 ```rust
@@ -238,6 +251,8 @@ fn main() {
     ctx.clear_context();
 }
 ```
+
+`take_key_input_char_utf16` does the same without allocating the text, and counts what to delete in UTF-16 units (for text fields that count that way).
 
 #### Types
 

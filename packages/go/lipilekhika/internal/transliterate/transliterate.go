@@ -1,6 +1,8 @@
 // Package transliterate is the transliteration core.
 //
-// TransliterateTextCoreWith reads the input once, character by character:
+// Plain transliterations take the streaming loops of fast_paths.go. Everything else (custom rules,
+// from Tamil-Extended, the options that read or write the typing characters) is transliterateGeneric,
+// which reads the input once, character by character:
 //
 //  1. The input is prepared: the typing aliases, then the custom rules that are a plain replace
 //     on the input (applyCustomReplaceRules).
@@ -17,6 +19,8 @@
 //     result (custom_rules.go), and at the end the ones that are a plain replace on the output.
 //
 // Tamil-Extended has its own handling in Step 1 and when writing (tamil_ext.go).
+//
+// It is also the reference of the behaviour that the fast paths are tested against.
 package transliterate
 
 import (
@@ -40,18 +44,10 @@ type Options struct {
 
 // TransliterateOutput holds the transliteration result.
 type TransliterateOutput struct {
-	Output        string
+	Output string
+	// ContextLength is the length of the context after the text, 0 if it can be cleared. Only for
+	// typing mode (the fast paths do not count it else).
 	ContextLength int
-}
-
-// TransliterateScratch holds buffers reused across calls, so repeated calls (typing mode
-// re-transliterates the context on every key) avoid per-call allocations.
-// The zero value is ready to use. Not safe for concurrent use.
-type TransliterateScratch struct {
-	// char table of the input (see `inputCursor`)
-	chars []cursorChar
-	// output buffer
-	out []byte
 }
 
 // skipConsumedTaExtSuperscript skips the superscript of a Tamil-Extended match that was read with
@@ -385,6 +381,20 @@ func (ctx *transliterateCtx) emitKramaChar(ch rune, matchIndex int) {
 	}
 }
 
+// needsGenericPath reports what only the generic path can do: custom rules, from Tamil-Extended,
+// typing into Normal (it has no typing map) and the options that read or write the typing characters
+func needsGenericPath(
+	fromName, toName string,
+	transOptions map[string]bool,
+	customRules []scriptdata.Rule,
+	typingMode bool,
+) bool {
+	return len(customRules) > 0 || isScriptTamilExt(fromName) || (typingMode && toName == "Normal") ||
+		(len(transOptions) > 0 && (transOpt(transOptions, optUseTypingChars) ||
+			transOpt(transOptions, optPreserveSpecificChars) ||
+			transOpt(transOptions, optSinhalaConjunctHalant)))
+}
+
 // TransliterateTextCore is the synchronous core transliterator.
 func TransliterateTextCore(
 	text string,
@@ -394,67 +404,52 @@ func TransliterateTextCore(
 	customRules []scriptdata.Rule,
 	opts *Options,
 ) (TransliterateOutput, error) {
-	return TransliterateTextCoreWith(text, fromName, toName, fromData, toData, transOptions, customRules, opts, nil)
-}
-
-// TransliterateTextCoreWith is TransliterateTextCore taking its working buffers from
-// `scratch` (nil allocates fresh buffers).
-func TransliterateTextCoreWith(
-	text string,
-	fromName, toName string,
-	fromData, toData *scriptdata.ScriptData,
-	transOptions map[string]bool,
-	customRules []scriptdata.Rule,
-	opts *Options,
-	scratch *TransliterateScratch,
-) (TransliterateOutput, error) {
 	if opts == nil {
 		opts = &Options{
 			UseNativeNumerals:    defaultUseNativeNum,
 			IncludeInherentVowel: defaultIncludeInherentVowel,
 		}
 	}
-	if opts.TypingMode && fromName != "Normal" {
-		return TransliterateOutput{}, &TransliterateError{Msg: "typing mode requires Normal as from script"}
-	}
-
-	if opts.TypingMode && fromName == "Normal" {
+	if opts.TypingMode {
+		if fromName != "Normal" {
+			return TransliterateOutput{}, &TransliterateError{Msg: "typing mode requires Normal as from script"}
+		}
 		text = applyTypingInputAliases(text, toName)
 	}
+
+	if !needsGenericPath(fromName, toName, transOptions, customRules, opts.TypingMode) {
+		useNativeNumerals := opts.UseNativeNumerals && !transOpt(transOptions, optKeepASCIINumerals)
+		includeInherentVowel := opts.IncludeInherentVowel || transOpt(transOptions, optIncludeInherentVowel)
+		if opts.TypingMode {
+			output, _, contextLength, _ := TransliterateKeysFast(
+				text, TypingCheckpoint{}, fromData, toData, useNativeNumerals, includeInherentVowel, nil)
+			return TransliterateOutput{Output: string(output), ContextLength: contextLength}, nil
+		}
+		output := transliteratePlainFast(text, fromData, toData, useNativeNumerals, includeInherentVowel)
+		return TransliterateOutput{Output: output}, nil
+	}
+
 	if len(customRules) > 0 {
 		text = applyCustomReplaceRules(text, fromData, customRules, scriptdata.CheckInInput)
 	}
-
-	useNativeNumerals := opts.UseNativeNumerals && !transOpt(transOptions, optKeepASCIINumerals)
-	includeInherentVowel := opts.IncludeInherentVowel || transOpt(transOptions, optIncludeInherentVowel)
-	useTypingChars := opts.TypingMode || transOpt(transOptions, optUseTypingChars)
-	preserveSpecificChars := transOpt(transOptions, optPreserveSpecificChars) && toName == "Normal"
-	sinhalaConjunctHalant := toName == "Sinhala" && transOpt(transOptions, optSinhalaConjunctHalant)
-	trackResultPieces := len(customRules) > 0 || sinhalaConjunctHalant
-
-	if !trackResultPieces && !isScriptTamilExt(fromName) && !isScriptTamilExt(toName) {
-		fromBrahmic := fromData.ScriptType == scriptdata.ScriptTypeBrahmic
-		toBrahmic := toData.ScriptType == scriptdata.ScriptTypeBrahmic
-		fromOther := fromData.ScriptType == scriptdata.ScriptTypeOther
-		toOther := toData.ScriptType == scriptdata.ScriptTypeOther
-
-		switch {
-		case fromBrahmic && toBrahmic && !useTypingChars:
-			return transliterateBrahmicToBrahmicFast(text, fromData, toData, useNativeNumerals, scratch), nil
-		case fromOther && toBrahmic:
-			if opts.TypingMode {
-				return transliterateOtherToBrahmicFast(text, fromData, toData, useNativeNumerals, includeInherentVowel, true, scratch), nil
-			}
-			if !useTypingChars {
-				return transliterateOtherToBrahmicFast(text, fromData, toData, useNativeNumerals, includeInherentVowel, false, scratch), nil
-			}
-		case fromBrahmic && toOther && !useTypingChars && !preserveSpecificChars:
-			return transliterateBrahmicToOtherFast(text, fromData, toData, useNativeNumerals, scratch), nil
-		}
+	result := transliterateGeneric(text, fromName, toName, fromData, toData, transOptions, customRules, opts)
+	if len(customRules) > 0 {
+		result.Output = applyCustomReplaceRules(result.Output, toData, customRules, scriptdata.CheckInOutput)
 	}
+	return result, nil
+}
 
+// transliterateGeneric is the generic path (see the top of the file), on the prepared input
+func transliterateGeneric(
+	text string,
+	fromName, toName string,
+	fromData, toData *scriptdata.ScriptData,
+	transOptions map[string]bool,
+	customRules []scriptdata.Rule,
+	opts *Options,
+) TransliterateOutput {
 	var ctx transliterateCtx
-	ctx.init(text, fromName, toName, fromData, toData, transOptions, customRules, opts, scratch)
+	ctx.init(text, fromName, toName, fromData, toData, transOptions, customRules, opts)
 	cursor := &ctx.cursor
 
 	charsLen := cursor.charCount()
@@ -491,17 +486,7 @@ func TransliterateTextCoreWith(
 	}
 	// the inherent vowel / halant of a last vyanjana
 	ctx.flushPrevContext()
-
-	contextLength := ctx.prevCtx.length()
-	output := string(ctx.result.buf)
-	if scratch != nil {
-		// hand the buffers back for reuse (`output` is a copy, so reusing `out` is safe)
-		scratch.chars, scratch.out = ctx.cursor.chars, ctx.result.buf
-	}
-	if len(customRules) > 0 {
-		output = applyCustomReplaceRules(output, toData, customRules, scriptdata.CheckInOutput)
-	}
-	return TransliterateOutput{Output: output, ContextLength: contextLength}, nil
+	return TransliterateOutput{Output: string(ctx.result.buf), ContextLength: ctx.prevCtx.length()}
 }
 
 // TransliterateError represents a transliteration error.
@@ -520,11 +505,11 @@ func Transliterate(
 	fromScript, toScript string,
 	transOptions map[string]bool,
 ) (string, error) {
-	fromNorm, err := scriptdata.GetNormalizedScriptName(fromScript)
+	fromData, err := scriptdata.GetScriptData(fromScript)
 	if err != nil {
 		return "", err
 	}
-	toNorm, err := scriptdata.GetNormalizedScriptName(toScript)
+	toData, err := scriptdata.GetScriptData(toScript)
 	if err != nil {
 		return "", err
 	}
@@ -538,23 +523,15 @@ func Transliterate(
 			return "", fmt.Errorf("unknown trans_options key: %s", key)
 		}
 	}
-	if fromNorm == toNorm {
+	if fromData == toData {
 		return text, nil
-	}
-	fromData, err := scriptdata.GetScriptData(fromNorm)
-	if err != nil {
-		return "", err
-	}
-	toData, err := scriptdata.GetScriptData(toNorm)
-	if err != nil {
-		return "", err
 	}
 	// Keep only the custom options active for this script pair and flatten the rules of the
 	// enabled ones into one list: the core reads these, not the input options.
 	resolved := resolveTransliterationRules(fromData, toData, customOpts, transOptions)
 	activeResolvedTransOptions, resolvedCustomRules := resolved.TransOptions, resolved.CustomRules
 	out, err := TransliterateTextCore(
-		text, fromNorm, toNorm,
+		text, fromData.ScriptName, toData.ScriptName,
 		fromData, toData,
 		activeResolvedTransOptions, resolvedCustomRules,
 		nil,

@@ -1,10 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { transliterate } from '../../index';
-import {
-  COMPACT_FLAG_HAS_NEXT,
-  ensureTypingMapLoaded,
-  getScriptData
-} from '../../utils/get_script_data';
+import { getScriptData, typing_map_of } from '../../utils/get_script_data';
 import { SCRIPT_LIST } from '../../utils/lang_list';
 import { kramaLabelIndex } from '@lipilekhika/script-data/krama_array_keys';
 import { emulateTyping } from '../test_commons';
@@ -142,21 +138,20 @@ describe('Typing data map lists every typable key', () => {
       if (script === 'Normal') continue;
       const map = getScriptTypingDataMap(script);
       const data = getScriptData(script);
-      ensureTypingMapLoaded(data);
       const listed = new Set(
         [...map.common_krama_map, ...map.script_specific_krama_map].flatMap(([, , keys]) => keys)
       );
       const missing: string[] = [];
-      const trie = data.compact_typing_map;
-      for (let i = 0; i < trie.texts.length; i++) {
-        const key = trie.texts[i];
+      const typing_map = typing_map_of(data);
+      for (let i = 0; i < typing_map.texts.length; i++) {
+        const key = typing_map.texts[i];
         // a prefix of longer keys (`AU` of `AUM`) is not a key of its own
-        if (key === '' || (trie.flags[i] & COMPACT_FLAG_HAS_NEXT) !== 0) continue;
-        const cbr = trie.custom_back_ref[i];
+        if (key === '' || typing_map.next_cps[i] !== null) continue;
+        const cbr = typing_map.custom_back_ref[i];
         const text =
           cbr >= 0
-            ? data.custom_script_chars_arr[cbr][0]
-            : (trie.kramas[i] ?? []).map((k) => data.krama_texts[k] ?? '').join('');
+            ? typing_map.custom_chars[cbr][0]
+            : (typing_map.kramas[i] ?? []).map((k) => data.krama_texts[k] ?? '').join('');
         // the context clearing `q`, and `.a1` in a script without the a1 mAtrA
         if (text === '') continue;
         if (!listed.has(key)) missing.push(`${key} (${text})`);
