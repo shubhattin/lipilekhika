@@ -1,13 +1,12 @@
 import { normalizeScriptOrThrow } from './utils/errors';
 import {
-  COMPACT_FLAG_HAS_NEXT,
   LIST_KIND_MATRA,
   LIST_KIND_SVARA,
   LIST_KIND_VYANJANA,
-  ensureTypingLookups,
-  ensureTypingMapLoaded,
-  getScriptData
+  getScriptData,
+  typing_map_of
 } from './utils/get_script_data';
+import { single_code_point } from './utils/get_script_data/char_table';
 import {
   resolve_transliteration_rules,
   transliterate_text_core
@@ -17,8 +16,8 @@ import {
   transliterate_typing_fast,
   typing_context_length
 } from './transliteration/fast_paths';
-import { is_om_only_at_word_start } from './transliteration/context';
 import { load_out, out, out_text } from './transliteration/output_buffer';
+import { is_fully_read } from './transliteration/text_map';
 import type { ScriptLangType } from './types';
 import { is_surrogate_code_point } from './utils/validate_input';
 import {
@@ -142,15 +141,13 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
   // that every key is only the transliteration of the context.
   const from_script_data = getScriptData('Normal');
   const to_script_data = getScriptData(normalized_typing_lang);
-  ensureTypingMapLoaded(to_script_data);
+  typing_map_of(to_script_data);
   const { trans_options, custom_rules } = resolve_transliteration_rules(
     from_script_data,
     to_script_data
   );
-  const om_only_at_word_start = is_om_only_at_word_start(from_script_data, to_script_data);
   /** (`Normal` has no typing map, it takes the generic path) */
   const use_fast_path = custom_rules.length === 0 && normalized_typing_lang !== 'Normal';
-  if (use_fast_path) ensureTypingLookups(to_script_data, from_script_data);
   const is_tamil_extended = normalized_typing_lang === 'Tamil-Extended';
 
   /** Cleares all internal states and contexts */
@@ -171,20 +168,11 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
    * the last vyanjana of the text (`kkk` is क्क्क, its head `kk` on its own would be क्क)
    */
   const transliterateInput = (input: string, at_text_end = true) =>
-    transliterate_text_core(
-      input,
-      'Normal',
-      normalized_typing_lang,
-      from_script_data,
-      to_script_data,
-      trans_options,
-      custom_rules,
-      {
-        typing_mode: true,
-        useNativeNumerals: use_native_numerals,
-        includeInherentVowel: include_inherent_vowel && at_text_end
-      }
-    );
+    transliterate_text_core(input, from_script_data, to_script_data, trans_options, custom_rules, {
+      typing_mode: true,
+      useNativeNumerals: use_native_numerals,
+      includeInherentVowel: include_inherent_vowel && at_text_end
+    });
 
   /** Goes back to the start of the context: the next key transliterates all of the input again.
    * (Called before an option is changed.) */
@@ -277,8 +265,7 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
         from_script_data,
         to_script_data,
         use_native_numerals,
-        include_inherent_vowel,
-        om_only_at_word_start
+        include_inherent_vowel
       );
       context_length = typing_context_length();
     } else {
@@ -791,16 +778,8 @@ export function getScriptKramaData(script: ScriptLangType) {
 export function getScriptInputTexts(script: ScriptLangType): string[] {
   const normalized_typing_lang = normalizeScriptOrThrow(script);
   const script_data = getScriptData(normalized_typing_lang);
-  const out: string[] = [];
-  const trie = script_data.compact_map;
-  for (let i = 0; i < trie.texts.length; i++) {
-    const text = trie.texts[i];
-    const krama = trie.kramas[i];
-    if (text && krama && krama.length > 0 && krama.every((k) => k >= 0)) {
-      out.push(text);
-    }
-  }
-  return out;
+  const { texts, kramas } = script_data.map;
+  return texts.filter((text, i) => text !== '' && is_fully_read(kramas[i]));
 }
 
 /**
@@ -811,46 +790,18 @@ export function getScriptInputTexts(script: ScriptLangType): string[] {
 export function getScriptTypingDataMap(script: ScriptLangType) {
   const normalized_typing_lang = normalizeScriptOrThrow(script);
   const script_data = getScriptData(normalized_typing_lang);
-  const normal_script_data = getScriptData('Normal');
-  ensureTypingMapLoaded(script_data);
+  const typing_map = typing_map_of(script_data);
   type Item = [text: string, type: ListType, mappings: string[]];
-  const mergeDuplicateTextMappings = (items: Item[]) => {
-    // Merge items that end up with the same displayed text (and type), and keep mappings unique.
-    // We do this at the end so we don't disturb index-based mapping during population.
-    const keyToIndex = new Map<string, number>();
-    const mappingSets: Set<string>[] = [];
-    const out: Item[] = [];
-
+  /** The items with the same text (and type) as one, without the ones that have no key, or no text
+   * to show. We do this at the end so we don't disturb index-based mapping during population. */
+  const mergeItems = (items: Item[]) => {
+    const merged = new Map<string, Item>();
     for (const [text, type, mappings] of items) {
-      const key = `${text}\u0000${type}`;
-      const existingIndex = keyToIndex.get(key);
-
-      if (existingIndex === undefined) {
-        const uniq: string[] = [];
-        const set = new Set<string>();
-        for (const m of mappings) {
-          if (!set.has(m)) {
-            set.add(m);
-            uniq.push(m);
-          }
-        }
-        out.push([text, type, uniq]);
-        keyToIndex.set(key, out.length - 1);
-        mappingSets.push(set);
-      } else {
-        const set = mappingSets[existingIndex];
-        const targetMappings = out[existingIndex][2];
-        for (const m of mappings) {
-          if (!set.has(m)) {
-            set.add(m);
-            targetMappings.push(m);
-          }
-        }
-      }
+      const id = `${text}\u0000${type}`;
+      const previous = merged.get(id)?.[2] ?? [];
+      merged.set(id, [text, type, [...new Set([...previous, ...mappings])]]);
     }
-
-    // Drop items that have no typing mappings.
-    return out.filter(([, , mappings]) => mappings.length > 0);
+    return [...merged.values()].filter(([text, , mappings]) => text !== '' && mappings.length > 0);
   };
   const res: {
     common_krama_map: Item[];
@@ -864,31 +815,21 @@ export function getScriptTypingDataMap(script: ScriptLangType) {
       listTypeFromKind(script_data.krama_kinds[i]),
       []
     ]),
-    script_specific_krama_map: script_data.custom_script_chars_arr.map((val) => [
+    script_specific_krama_map: typing_map.custom_chars.map((val) => [
       val[0],
       listTypeFromKind(val[2]),
       []
     ])
   };
 
-  /** A key without a krama in the typing map is read from the Normal krama (Step 2 of the
-   * transliteration), the first index of its text wins */
-  const normal_krama_index = new Map<string, number>();
-  for (let i = 0; i < normal_script_data.krama_texts.length; i++) {
-    const text = normal_script_data.krama_texts[i];
-    if (text && !normal_krama_index.has(text)) normal_krama_index.set(text, i);
-  }
-  const typing_map_texts = new Set<string>();
   const multi_krama_keys: Item[] = [];
-  const typing_trie = script_data.compact_typing_map;
-  for (let i = 0; i < typing_trie.texts.length; i++) {
-    const normal_text_map = typing_trie.texts[i];
-    typing_map_texts.add(normal_text_map);
+  for (let i = 0; i < typing_map.texts.length; i++) {
+    const normal_text_map = typing_map.texts[i];
     if (normal_text_map === '') continue;
 
-    const custom_back_ref = typing_trie.custom_back_ref[i];
-    const krama = typing_trie.kramas[i];
-    const has_next = (typing_trie.flags[i] & COMPACT_FLAG_HAS_NEXT) !== 0;
+    const custom_back_ref = typing_map.custom_back_ref[i];
+    const krama = typing_map.kramas[i];
+    const has_next = typing_map.next_cps[i] !== null;
 
     if (custom_back_ref >= 0) {
       res.script_specific_krama_map[custom_back_ref][2].push(normal_text_map);
@@ -907,26 +848,22 @@ export function getScriptTypingDataMap(script: ScriptLangType) {
       multi_krama_keys.push([text, type, [normal_text_map]]);
     } else if (!krama?.length) {
       // a prefix of longer keys which is a character too (`sh` -> श, the start of `shh`)
-      const krama_index = normal_krama_index.get(normal_text_map);
-      if (krama_index !== undefined) res.common_krama_map[krama_index][2].push(normal_text_map);
+      // it is read from the Normal krama (Step 2 of the transliteration)
+      const krama_index = typing_map.fallback_krama_idx[i];
+      if (krama_index !== -1) res.common_krama_map[krama_index][2].push(normal_text_map);
     }
   }
   // the keys which are not in the typing map at all (`m` -> म), read by their code point
-  for (const [text, krama_index] of normal_krama_index) {
-    if (typing_map_texts.has(text) || [...text].length !== 1) continue;
+  for (const [text, krama_index] of getScriptData('Normal').krama_by_text) {
+    if (typing_map.by_text.has(text) || single_code_point(text) === -1) continue;
     res.common_krama_map[krama_index][2].push(text);
   }
 
   // A key whose character this script lacks falls back to an empty text (`.a1` to the
-  // a1 mAtrA, which is the empty a mAtrA in Devanagari), nothing to show for it
-  res.common_krama_map = mergeDuplicateTextMappings([
-    ...res.common_krama_map,
-    ...multi_krama_keys
-  ]).filter(([text]) => text !== '');
-  // the context clearing `q` has no text
-  res.script_specific_krama_map = mergeDuplicateTextMappings(res.script_specific_krama_map).filter(
-    ([text]) => text !== ''
-  );
+  // a1 mAtrA, which is the empty a mAtrA in Devanagari), nothing to show for it. The context
+  // clearing `q` has no text either.
+  res.common_krama_map = mergeItems([...res.common_krama_map, ...multi_krama_keys]);
+  res.script_specific_krama_map = mergeItems(res.script_specific_krama_map);
 
   return res;
 }

@@ -17,17 +17,13 @@ import {
   TYPING_MAP_DATA
 } from '../../script_data';
 import {
-  COMPACT_FLAG_HAS_NEXT,
-  COMPACT_FLAG_HAS_TRANS,
-  COMPACT_NO_OVERFLOW,
   KRAMA_FLAG_HALANT,
   KRAMA_FLAG_NUQTA,
   LIST_KIND_NONE,
   decodeBrahmicText,
-  ensureTypingMapLoaded,
   getScriptData,
-  kramaEntryText,
-  type CompactTrie
+  typing_map_of,
+  type TextMap
 } from './index';
 
 const OUTPUT_ROOT = path.resolve(import.meta.dirname, '../../../../../lipi_script_data/output');
@@ -46,34 +42,36 @@ const sortedCodePoints = (str: string | null | undefined): number[] => {
   return cps.sort((a, b) => a - b);
 };
 
-const trieTransitionPairs = (trie: CompactTrie, idx: number): Map<number, string> => {
-  const out = new Map<number, string>();
-  if ((trie.flags[idx] & COMPACT_FLAG_HAS_TRANS) === 0) return out;
-  if (trie.t0_cp[idx] !== -1) out.set(trie.t0_cp[idx], trie.texts[trie.t0_target[idx]]);
-  if (trie.t1_cp[idx] !== -1) out.set(trie.t1_cp[idx], trie.texts[trie.t1_target[idx]]);
-  const ovIdx = trie.overflow_idx[idx];
-  if (ovIdx !== COMPACT_NO_OVERFLOW) {
-    const ov = trie.overflow[ovIdx];
-    if (ov.cps !== null && ov.targets !== null) {
-      for (let i = 0; i < ov.cps.length; i++) {
-        out.set(ov.cps[i], trie.texts[ov.targets[i]]);
-      }
-    } else if (ov.table !== null) {
-      // Collect overflow transitions by checking every codepoint present in `trie.texts`
-      const prefix = trie.texts[idx];
-      for (let t = 0; t < trie.texts.length; t++) {
-        const cand = trie.texts[t];
-        if (!cand.startsWith(prefix) || cand.length <= prefix.length) continue;
-        const rest = cand.slice(prefix.length);
-        const cp = rest.codePointAt(0)!;
-        const cpLen = cp > 0xffff ? 2 : 1;
-        if (rest.length === cpLen && ov.table.get(cp) === t) {
-          out.set(cp, cand);
-        }
-      }
-    }
+/** Checks a map against its JSON, entry by entry in the same order */
+const expectSameMap = (
+  map: TextMap,
+  expected: readonly (TextToKramaMapEntry | TypingTextToKramaMapEntry)[],
+  /** of the script the texts are in */
+  krama_texts: readonly string[]
+) => {
+  expect(map.texts).toEqual(expected.map((entry) => entry[0]));
+  for (let i = 0; i < expected.length; i++) {
+    const [text, raw_krama, next, fallback_kind] = expected[i];
+    expect(map.by_text.get(text)).toBe(map.texts.indexOf(text));
+
+    // (`null` is kept when the text is a krama text)
+    const krama = expandKrama(raw_krama);
+    expect(map.kramas[i]).toEqual(krama);
+    expect(map.single_krama[i]).toBe(krama?.length === 1 ? krama[0] : -1);
+    expect(map.fallback_krama_idx[i]).toBe(krama === null ? krama_texts.indexOf(text) : -1);
+    expect(map.fallback_kind[i]).toBe(fallback_kind ?? 0);
+    // what `has_output` and `is_fully_read` take from it
+    if (krama !== null) expect(krama.length).toBeGreaterThan(0);
+    if (krama !== null && krama.length > 1) expect(krama.some((k) => k >= 0)).toBe(true);
+
+    const next_cps = map.next_cps[i] ?? [];
+    const next_targets = map.next_targets[i] ?? [];
+    expect(next_cps.length).toBe(next_targets.length);
+    expect([...next_cps].sort((a, b) => a - b)).toEqual(sortedCodePoints(next));
+    next_cps.forEach((cp, n) => {
+      expect(map.texts[next_targets[n]]).toBe(text + String.fromCodePoint(cp));
+    });
   }
-  return out;
 };
 
 describe('compact embedded script_data round-trip parity', () => {
@@ -111,30 +109,24 @@ describe('compact embedded script_data round-trip parity', () => {
         fs.readFileSync(path.join(SCRIPT_JSON_DIR, `${script}.json`), 'utf-8')
       );
       const actual = getScriptData(script);
-      ensureTypingMapLoaded(actual);
+      const typing_map = typing_map_of(actual);
 
       // 1. Metadata
       expect(actual.script_name).toBe(expected.script_name);
-      expect(actual.script_id).toBe(expected.script_id);
       expect(actual.script_type).toBe(expected.script_type);
-      expect(actual.typing_map_ref).toBe(expected.typing_map_ref);
-      if (expected.script_type === 'brahmic') {
-        expect(actual.script_type).toBe('brahmic');
-        if (actual.script_type === 'brahmic') {
-          expect(actual.halant).toBe(expected.halant);
-          expect(actual.nuqta ?? null).toBe(expected.nuqta ?? null);
-          expect(actual.schwa_property).toBe(expected.schwa_property);
-        }
-      } else {
-        expect(actual.script_type).toBe('other');
-        if (actual.script_type === 'other') {
-          expect(actual.schwa_character).toBe(expected.schwa_character);
-        }
-      }
+      expect(actual.typing_map_ref).toBe(expected.typing_map_ref ?? '');
+      const brahmic = expected.script_type === 'brahmic' ? expected : null;
+      expect(actual.halant).toBe(brahmic?.halant ?? '');
+      expect(actual.nuqta).toBe(brahmic?.nuqta ?? null);
+      expect(actual.schwa_property).toBe(brahmic?.schwa_property ?? false);
+      expect(actual.schwa_character).toBe(
+        expected.script_type === 'other' ? expected.schwa_character : ''
+      );
 
       // 2. Krama array & flat runtime tables
-      expect(actual.krama_text_arr).toEqual(expected.krama_text_arr);
-      const expectedKramaTexts = expected.krama_text_arr.map(kramaEntryText);
+      const expectedKramaTexts = expected.krama_text_arr.map((entry) =>
+        typeof entry === 'string' ? entry : entry[0]
+      );
       expect(actual.krama_texts).toEqual(expectedKramaTexts);
       for (let i = 0; i < expected.krama_text_arr.length; i++) {
         const entry = expected.krama_text_arr[i];
@@ -151,56 +143,10 @@ describe('compact embedded script_data round-trip parity', () => {
         expect(actual.krama_flags[i]).toBe(expFlags);
       }
 
-      // 3. custom_script_chars_arr & lookup map
-      expect(actual.custom_script_chars_arr).toEqual(expected.custom_script_chars_arr);
-      expect(actual.map_custom_script_chars_arr.size).toBe(
-        new Set(expected.custom_script_chars_arr.map((c) => c[0])).size
-      );
+      // 3. the text to krama map
+      expectSameMap(actual.map, expected.text_to_krama_map, expectedKramaTexts);
 
-      // 4. text_to_krama_map & compact_map (exact index-by-index parity, zero null->krama drift)
-      expect(actual.text_to_krama_map.length).toBe(expected.text_to_krama_map.length);
-
-      const expectedKramaLookup = new Map<string, number>();
-      expectedKramaTexts.forEach((t, i) => {
-        if (!expectedKramaLookup.has(t)) expectedKramaLookup.set(t, i);
-      });
-
-      for (let i = 0; i < expected.text_to_krama_map.length; i++) {
-        const expEntry: TextToKramaMapEntry = expected.text_to_krama_map[i];
-        const actEntry = actual.text_to_krama_map[i];
-        const key = expEntry[0];
-
-        expect(actEntry[0]).toBe(key);
-        expect(actual.map_text_to_krama_map.get(key)).toBe(i);
-
-        // Exact krama parity (including preserving null when text is in krama_text_arr)
-        const expKrama = expandKrama(expEntry[1]);
-        const actKrama = expandKrama(actEntry[1]);
-        expect(actKrama).toEqual(expKrama);
-        if (expKrama === null) {
-          expect(actual.compact_map.single_krama[i]).toBe(-1);
-          expect(actual.compact_map.fallback_krama_idx[i]).toBe(expectedKramaLookup.get(key) ?? -1);
-        }
-
-        // fallback_kind
-        expect(actual.compact_map.fallback_kind[i]).toBe(expEntry[3] ?? 0);
-
-        // next_cps & CompactTrie transitions
-        const expNextCps = sortedCodePoints(expEntry[2]);
-        const actNextCps = [...(actual.next_cps_text_to_krama_map[i] ?? [])].sort((a, b) => a - b);
-        expect(actNextCps).toEqual(expNextCps);
-        expect((actual.compact_map.flags[i] & COMPACT_FLAG_HAS_NEXT) !== 0).toBe(
-          expNextCps.length > 0
-        );
-
-        const trans = trieTransitionPairs(actual.compact_map, i);
-        expect(trans.size).toBe(expNextCps.length);
-        for (const cp of expNextCps) {
-          expect(trans.get(cp)).toBe(key + String.fromCodePoint(cp));
-        }
-      }
-
-      // 4b. Public getScriptInputTexts() matches exact entries and order
+      // 4. Public getScriptInputTexts() matches exact entries and order
       const expectedInputTexts = expected.text_to_krama_map
         .filter((e) => {
           const k = expandKrama(e[1]);
@@ -218,35 +164,23 @@ describe('compact embedded script_data round-trip parity', () => {
             )
           )
         : [];
-      expect(actual.typing_text_to_krama_map.length).toBe(expectedTyping.length);
-      for (let i = 0; i < expectedTyping.length; i++) {
-        const expEntry: TypingTextToKramaMapEntry = expectedTyping[i];
-        const actEntry = actual.typing_text_to_krama_map[i];
-        expect(actEntry[0]).toBe(expEntry[0]);
-        expect(expandKrama(actEntry[1])).toEqual(expandKrama(expEntry[1]));
-        expect(actual.compact_typing_map.fallback_kind[i]).toBe(expEntry[3] ?? 0);
-        expect(actual.compact_typing_map.custom_back_ref[i]).toBe(expEntry[4] ?? -1);
+      expectSameMap(typing_map, expectedTyping, getScriptData('Normal').krama_texts);
+      expect([...typing_map.custom_back_ref]).toEqual(
+        expectedTyping.map((entry) => entry[4] ?? -1)
+      );
 
-        const expNextCps = sortedCodePoints(expEntry[2]);
-        const actNextCps = [...(actual.next_cps_typing_text_to_krama_map[i] ?? [])].sort(
-          (a, b) => a - b
-        );
-        expect(actNextCps).toEqual(expNextCps);
-
-        const trans = trieTransitionPairs(actual.compact_typing_map, i);
-        expect(trans.size).toBe(expNextCps.length);
-        for (const cp of expNextCps) {
-          expect(trans.get(cp)).toBe(expEntry[0] + String.fromCodePoint(cp));
-        }
-      }
-
-      // 6. Verify custom_script_chars_arr back_refs are valid indices into typing_text_to_krama_map
-      for (const [, backRef] of actual.custom_script_chars_arr) {
-        if (backRef !== null) {
-          expect(backRef).toBeGreaterThanOrEqual(0);
-          expect(backRef).toBeLessThan(actual.typing_text_to_krama_map.length);
-        }
-      }
+      // 6. the custom characters, and the indexes between them and the keys
+      expect(typing_map.custom_chars).toEqual(
+        expected.custom_script_chars_arr.map(([text, back_ref, kind]) => [
+          text,
+          back_ref,
+          kind ?? LIST_KIND_NONE
+        ])
+      );
+      for (const [, back_ref] of typing_map.custom_chars)
+        if (back_ref !== null) expect(typing_map.texts[back_ref]).toBeDefined();
+      for (const custom of typing_map.custom_back_ref)
+        if (custom !== -1) expect(typing_map.custom_chars[custom]).toBeDefined();
     });
   }
 });

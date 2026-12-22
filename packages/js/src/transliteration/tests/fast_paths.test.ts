@@ -3,25 +3,15 @@ import { createTypingContext } from '../../typing';
 import {
   LIST_KIND_MATRA,
   LIST_KIND_SVARA,
-  ensureTypingLookups,
-  ensureTypingMapLoaded,
-  getScriptData
+  getScriptData,
+  typing_map_of,
+  type TextMap
 } from '../../utils/get_script_data';
 import { SCRIPT_LIST, type script_list_type } from '../../utils/lang_list';
 import { transliterate_text_core, transliterate_text_core_generic } from '../transliterate';
 import { applyTypingInputAliases } from '../helpers';
 
 type Options = { useNativeNumerals: boolean; includeInherentVowel: boolean };
-
-const get_data = (from: script_list_type, to: script_list_type) => {
-  const from_data = getScriptData(from);
-  const to_data = getScriptData(to);
-  if (from === 'Normal') {
-    ensureTypingMapLoaded(to_data);
-    ensureTypingLookups(to_data, from_data);
-  }
-  return [from_data, to_data] as const;
-};
 
 /** The generic path, the reference of the behaviour */
 const generic = (
@@ -31,13 +21,10 @@ const generic = (
   typing_mode: boolean,
   options: Options
 ) => {
-  const [from_data, to_data] = get_data(from, to);
   return transliterate_text_core_generic(
     typing_mode ? applyTypingInputAliases(input, to) : input,
-    from,
-    to,
-    from_data,
-    to_data,
+    getScriptData(from),
+    getScriptData(to),
     {},
     [],
     typing_mode,
@@ -53,8 +40,7 @@ const expect_same = (
   typing_mode: boolean,
   options: Options
 ) => {
-  const [from_data, to_data] = get_data(from, to);
-  const fast = transliterate_text_core(input, from, to, from_data, to_data, {}, [], {
+  const fast = transliterate_text_core(input, getScriptData(from), getScriptData(to), {}, [], {
     typing_mode,
     ...options
   });
@@ -119,9 +105,9 @@ const parts_of = (script: script_list_type): string[] => {
   const data = getScriptData(script);
   const signs = data.script_type === 'brahmic' ? [data.halant, data.nuqta ?? data.halant] : [];
   return [
-    ...data.compact_map.texts,
+    ...data.map.texts,
     ...data.krama_texts,
-    ...data.custom_script_chars_arr.map((item) => item[0]),
+    ...typing_map_of(data).custom_chars.map((item) => item[0]),
     ...EXTRA,
     ...Array.from({ length: 30 }, () => signs).flat()
   ];
@@ -162,8 +148,7 @@ describe('Streaming fast paths match generic path', () => {
     const next = random(0x1b873593);
     for (const to of SCRIPT_LIST) {
       if (to === 'Normal') continue;
-      const [, to_data] = get_data('Normal', to);
-      const parts = [...to_data.compact_typing_map.texts, ...'aiuAIURkgtdnmyrlvsh', ...EXTRA];
+      const parts = [...typing_map_of(getScriptData(to)).texts, ...'aiuAIURkgtdnmyrlvsh', ...EXTRA];
       for (let i = 0; i < 40; i++) {
         const options = { useNativeNumerals: next(3) > 0, includeInherentVowel: next(3) === 0 };
         const ctx = createTypingContext(to, { ...options, autoContextClearTimeMs: Infinity });
@@ -208,9 +193,8 @@ describe('What the fast paths take from the script data', () => {
       krama_kinds[k] === LIST_KIND_SVARA || krama_kinds[k] === LIST_KIND_MATRA;
     for (const script of SCRIPT_LIST) {
       const data = getScriptData(script);
-      ensureTypingMapLoaded(data);
-      const maps = [data.compact_typing_map];
-      if (data.script_type === 'other') maps.push(data.compact_map);
+      const maps: TextMap[] = [typing_map_of(data)];
+      if (data.script_type === 'other') maps.push(data.map);
       for (const { texts, kramas, single_krama } of maps) {
         texts.forEach((text, i) => {
           let vowel = false;
@@ -218,7 +202,7 @@ describe('What the fast paths take from the script data', () => {
           for (const char of text) {
             part += char;
             const krama = kramas[texts.indexOf(part)];
-            if (!krama || krama.length === 0) continue;
+            if (!krama) continue;
             if (krama.length === 1 && is_vowel(krama[0])) vowel = true;
             else if (vowel) expect(single_krama[i], `${script} ${text}`).toBeLessThanOrEqual(0);
           }

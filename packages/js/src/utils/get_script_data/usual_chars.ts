@@ -1,5 +1,4 @@
 import {
-  COMPACT_NO_OVERFLOW,
   KRAMA_FLAG_HALANT,
   KRAMA_FLAG_NUQTA,
   LIST_KIND_MATRA,
@@ -27,6 +26,9 @@ export type UsualChars = {
   entries: Int16Array;
   /** The item of each entry of the map, for the texts of more than one character */
   entry_items: Int32Array;
+  /** The entries that the two characters of the item of an entry lead to */
+  next_0: Uint16Array;
+  next_1: Uint16Array;
   /** the block (`code >> 7`) of a brahmic script, `-1` if none */
   block_id: number;
 };
@@ -52,13 +54,10 @@ export const COPY = 1 << 28;
 export const SLOW = 1 << 29;
 
 const build = (script_data: ScriptData): UsualChars => {
-  const table = script_data.combined_char_table;
-  const trie = script_data.compact_map;
+  const { map } = script_data;
   // (a character outside the BMP is two units: always the general step)
-  const block_id =
-    script_data.script_type === 'brahmic' && table.primary_block_id < 0x200
-      ? table.primary_block_id
-      : -1;
+  const { main_block_id } = map.chars;
+  const block_id = main_block_id > 0 && main_block_id < 0x200 ? main_block_id : -1;
   const index_of = (cp: number) =>
     cp < 0x80 ? cp : cp >> 7 === block_id ? (cp & 0x7f) | 0x80 : NO_INDEX;
 
@@ -66,18 +65,18 @@ const build = (script_data: ScriptData): UsualChars => {
   const item_of = (krama: number, entry: number): number => {
     let item = 0;
     if (entry !== -1) {
-      const next_0 = trie.t0_cp[entry];
-      const next_1 = trie.t1_cp[entry];
-      if (next_0 !== -1) item |= index_of(next_0) === NO_INDEX ? NEXT_NO_INDEX : index_of(next_0);
-      if (next_1 !== -1)
-        item |= index_of(next_1) === NO_INDEX ? NEXT_NO_INDEX : index_of(next_1) << NEXT_1_SHIFT;
+      const next = map.next_cps[entry] ?? [];
+      next.slice(0, 2).forEach((cp, i) => {
+        const index = index_of(cp);
+        item |= index === NO_INDEX ? NEXT_NO_INDEX : index << (i * NEXT_1_SHIFT);
+      });
       if (
         krama < 0 ||
-        trie.fallback_kind[entry] !== LIST_KIND_NONE ||
-        trie.overflow_idx[entry] !== COMPACT_NO_OVERFLOW ||
+        map.fallback_kind[entry] !== LIST_KIND_NONE ||
+        next.length > 2 ||
         entry === script_data.dead_consonant_sign_index ||
         // ॐ after a vyanjana or inside a word is not read as ॐ
-        (krama === OM_KRAMA_INDEX && single_code_point(trie.texts[entry]) === -1)
+        (krama === OM_KRAMA_INDEX && single_code_point(map.texts[entry]) === -1)
       )
         return item | SLOW;
     }
@@ -89,19 +88,26 @@ const build = (script_data: ScriptData): UsualChars => {
     return item | (krama << KRAMA_SHIFT);
   };
 
-  const entry_items = Int32Array.from(trie.texts, (_, i) =>
-    item_of(trie.single_krama[i] >= 0 ? trie.single_krama[i] : trie.fallback_krama_idx[i], i)
+  const entry_items = Int32Array.from(map.texts, (_, i) =>
+    item_of(map.single_krama[i] >= 0 ? map.single_krama[i] : map.fallback_krama_idx[i], i)
   );
   const items = new Int32Array(NO_INDEX + 1).fill(SLOW);
   const entries = new Int16Array(NO_INDEX + 1).fill(-1);
   for (let i = 0; i < (block_id === -1 ? 0x80 : NO_INDEX); i++) {
-    const raw = table.getRaw(i < 0x80 ? i : (block_id << 7) | (i & 0x7f));
+    const raw = map.chars.get(i < 0x80 ? i : (block_id << 7) | (i & 0x7f));
     if (raw >= SKIP_CHAR_TAG) items[i] = COPY | ENDS_SYLLABLE;
     else if (raw >= DIRECT_KRAMA_FLAG) items[i] = item_of(raw & 0x7fff, -1);
     else items[i] = entry_items[(entries[i] = raw)];
     if (i >= 0x30 && i <= 0x39) items[i] |= IS_ASCII_DIGIT;
   }
-  return { items, entries, entry_items, block_id };
+  return {
+    items,
+    entries,
+    entry_items,
+    next_0: Uint16Array.from(map.next_targets, (targets) => targets?.[0] ?? 0),
+    next_1: Uint16Array.from(map.next_targets, (targets) => targets?.[1] ?? 0),
+    block_id
+  };
 };
 
 /** The action table of `script_data` when reading it, built on first use */
