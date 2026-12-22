@@ -148,15 +148,17 @@ fn split_last_char(text: &str) -> (&str, char) {
 /// character that is not of the block. The first two lines are the places in the block of these
 /// characters, in order.
 fn decode(text: &str, block: u32, out: &mut String) {
+    let is_place = |c: &u8| !b"\"',/:\\`~".iter().any(|n| n == c);
     let of_block = |offsets: usize, c: char| {
-        let skipped = "\"',/:\\`~";
-        if !('!'..='~').contains(&c) || skipped.contains(c) {
+        let Some(c) = u8::try_from(c)
+            .ok()
+            .filter(|c| c.is_ascii_graphic() && is_place(c))
+        else {
             return c;
-        }
-        let place = c as usize - '!' as usize;
-        let place = place - skipped.chars().filter(|&s| s < c).count();
+        };
+        let place = (b'!'..c).filter(is_place).count();
         let offset = number(items(line(offsets), b',').at(place));
-        char::from_u32(block + offset as u32).unwrap_or(c)
+        char::from_u32(block + offset as u32).unwrap_or_default()
     };
     let mut chars = text.chars();
     while let Some(mut c) = chars.next() {
@@ -353,7 +355,7 @@ fn map_table(entries: Vec<Entry>, krama_index: impl Fn(&str) -> Option<usize>) -
                 } else {
                     0
                 }
-                | (entry.text.chars().count() as u8) << 4,
+                | (entry.text.chars().fold(0, |n, _| n + 1)) << 4,
         });
     }
     MapTable {
