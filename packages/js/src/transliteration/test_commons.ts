@@ -1,5 +1,10 @@
 import { z } from 'zod';
-import type { script_and_lang_list_type } from '../utils/lang_list';
+import type { script_and_lang_list_type, script_list_type } from '../utils/lang_list';
+import { getScriptData } from '../utils/get_script_data';
+import { create_ctx } from './context';
+import { TYPING_ALIASES } from './helpers';
+import { output_text } from './output_buffer';
+import { new_checkpoints, transliterate_typing } from './transliterate';
 import { createTypingContext } from '../typing';
 
 export const TAMIL_EXTENDED_SUPERSCRIPT_NUMBERS = ['²', '³', '⁴'] as const;
@@ -43,6 +48,21 @@ export function emulateTyping(
   }
   return result;
 }
+
+/** All of the keys typed so far, transliterated at once */
+export const type_at_once = (
+  input: string,
+  to: script_list_type,
+  options = { useNativeNumerals: true, includeInherentVowel: false }
+) => {
+  const ctx = create_ctx(getScriptData('Normal'), getScriptData(to), true);
+  ctx.use_native_numerals = options.useNativeNumerals;
+  ctx.include_inherent_vowel = options.includeInherentVowel;
+  const aliases = TYPING_ALIASES[to] ?? {};
+  const text = Array.from(input, (key) => aliases[key] ?? key).join('');
+  const context_length = transliterate_typing(ctx, text, new_checkpoints().end, new_checkpoints());
+  return { output: output_text(), context_length };
+};
 
 export const patch_old_tamil_extended_vedic_text = (text: string) => {
   for (const svara of VEDIC_SVARAS) {

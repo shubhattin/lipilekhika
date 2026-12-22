@@ -1,16 +1,16 @@
 import {
-  KRAMA_FLAG_HALANT,
-  KRAMA_FLAG_NUQTA,
+  KRAMA_HALANT_IDX,
   LIST_KIND_MATRA,
-  LIST_KIND_NONE,
+  LIST_KIND_SVARA,
   LIST_KIND_VYANJANA,
+  brahmic_krama_kind,
   type ScriptData
 } from './index';
 import { DIRECT_KRAMA_FLAG, SKIP_CHAR_TAG, single_code_point } from './char_table';
 import { OM_KRAMA_INDEX } from '../../transliteration/helpers';
 
 /**
- * The action table of the usual characters of a script, for the loops of `fast_paths.ts` (the
+ * The action table of the usual characters of a script, for the loop of `transliterate.ts` (the
  * same as `usual_chars.rs` of the rust package).
  *
  * Most of a text is characters which are read on their own and written as one krama. Whether that
@@ -36,13 +36,18 @@ export type UsualChars = {
 /** The index of a character without one */
 export const NO_INDEX = 256;
 
+/** The index of a character in `items` */
+export const index_of = (cp: number, block_id: number): number =>
+  cp < 0x80 ? cp : cp >> 7 === block_id ? (cp & 0x7f) | 0x80 : NO_INDEX;
+
 // Bits 0..8 and 8..16 of an item: the indexes of two characters that continue it (a longer text of
 // the map), `0` none. (`0` is the index of NUL: after it a text just takes the general step.)
 export const NEXT_1_SHIFT = 8;
 /** The krama that is written */
 export const KRAMA_SHIFT = 16;
-/** Not a mAtrA or halant: a vyanjana before it keeps its inherent vowel */
-export const ENDS_SYLLABLE = 1 << 24;
+/** Not a vowel (sign) or halant that goes with a vyanjana before it: that one takes its joiner (the
+ * inherent vowel to an `other` script, the halant to a brahmic one) */
+export const TAKES_JOINER = 1 << 24;
 export const IS_VYANJANA = 1 << 25;
 /** A character without an index can continue this one. The bit is `NO_INDEX << 18`. */
 export const NEXT_NO_INDEX = 1 << 26;
@@ -50,16 +55,16 @@ export const NEXT_NO_INDEX = 1 << 26;
 export const IS_ASCII_DIGIT = 1 << 27;
 /** Copied as it is, there is no krama */
 export const COPY = 1 << 28;
+/** From an `other` script: a svara, after a vyanjana it is its mAtrA */
+export const IS_VOWEL_KEY = 1 << 29;
 /** Everything else, see above */
-export const SLOW = 1 << 29;
+export const SLOW = 1 << 30;
 
 const build = (script_data: ScriptData): UsualChars => {
   const { map } = script_data;
   // (a character outside the BMP is two units: always the general step)
   const { main_block_id } = map.chars;
   const block_id = main_block_id > 0 && main_block_id < 0x200 ? main_block_id : -1;
-  const index_of = (cp: number) =>
-    cp < 0x80 ? cp : cp >> 7 === block_id ? (cp & 0x7f) | 0x80 : NO_INDEX;
 
   /** The item of a krama and of the entry `entry` of the map it is of (`-1` none) */
   const item_of = (krama: number, entry: number): number => {
@@ -67,12 +72,12 @@ const build = (script_data: ScriptData): UsualChars => {
     if (entry !== -1) {
       const next = map.next_cps[entry] ?? [];
       next.slice(0, 2).forEach((cp, i) => {
-        const index = index_of(cp);
+        const index = index_of(cp, block_id);
         item |= index === NO_INDEX ? NEXT_NO_INDEX : index << (i * NEXT_1_SHIFT);
       });
       if (
         krama < 0 ||
-        map.fallback_kind[entry] !== LIST_KIND_NONE ||
+        map.kinds[entry] !== brahmic_krama_kind(krama) ||
         next.length > 2 ||
         entry === script_data.dead_consonant_sign_index ||
         // ॐ after a vyanjana or inside a word is not read as ॐ
@@ -80,22 +85,28 @@ const build = (script_data: ScriptData): UsualChars => {
       )
         return item | SLOW;
     }
-    const flags = script_data.krama_flags[krama];
-    const kind = script_data.krama_kinds[krama];
-    if ((flags & KRAMA_FLAG_NUQTA) !== 0) return item | SLOW;
-    if (kind !== LIST_KIND_MATRA && (flags & KRAMA_FLAG_HALANT) === 0) item |= ENDS_SYLLABLE;
+    const kind = brahmic_krama_kind(krama);
+    const is_sign = kind === LIST_KIND_MATRA || krama === KRAMA_HALANT_IDX;
     if (kind === LIST_KIND_VYANJANA) item |= IS_VYANJANA;
+    if (script_data.script_type === 'brahmic') {
+      if (script_data.krama_texts[krama] === script_data.nuqta) return item | SLOW;
+      if (!is_sign) item |= TAKES_JOINER;
+    } else {
+      if (is_sign) return item | SLOW;
+      item |= kind === LIST_KIND_SVARA ? IS_VOWEL_KEY : TAKES_JOINER;
+    }
     return item | (krama << KRAMA_SHIFT);
   };
 
-  const entry_items = Int32Array.from(map.texts, (_, i) =>
-    item_of(map.single_krama[i] >= 0 ? map.single_krama[i] : map.fallback_krama_idx[i], i)
+  const entry_items = Int32Array.from(map.kramas, (krama, i) =>
+    item_of(krama.length === 1 ? krama[0] : -1, i)
   );
   const items = new Int32Array(NO_INDEX + 1).fill(SLOW);
   const entries = new Int16Array(NO_INDEX + 1).fill(-1);
-  for (let i = 0; i < (block_id === -1 ? 0x80 : NO_INDEX); i++) {
+  // (NUL is always the general step, `0` is no character in an item)
+  for (let i = 1; i < (block_id === -1 ? 0x80 : NO_INDEX); i++) {
     const raw = map.chars.get(i < 0x80 ? i : (block_id << 7) | (i & 0x7f));
-    if (raw >= SKIP_CHAR_TAG) items[i] = COPY | ENDS_SYLLABLE;
+    if (raw >= SKIP_CHAR_TAG) items[i] = COPY | TAKES_JOINER;
     else if (raw >= DIRECT_KRAMA_FLAG) items[i] = item_of(raw & 0x7fff, -1);
     else items[i] = entry_items[(entries[i] = raw)];
     if (i >= 0x30 && i <= 0x39) items[i] |= IS_ASCII_DIGIT;

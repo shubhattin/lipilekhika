@@ -58,14 +58,16 @@ export function transliterate<T extends TransliterateInput>(
 
   // a lone surrogate is read as U+FFFD, like the Rust based bindings do
   if (typeof text === 'string') {
-    return transliterate_text(to_well_formed(text), normalized_from, normalized_to, trans_options)
-      .output as TransliterateOutput<T>;
+    return transliterate_text(
+      to_well_formed(text),
+      normalized_from,
+      normalized_to,
+      trans_options
+    ) as TransliterateOutput<T>;
   }
 
-  return text.map(
-    (piece) =>
-      transliterate_text(to_well_formed(piece), normalized_from, normalized_to, trans_options)
-        .output
+  return text.map((piece) =>
+    transliterate_text(to_well_formed(piece), normalized_from, normalized_to, trans_options)
   ) as TransliterateOutput<T>;
 }
 

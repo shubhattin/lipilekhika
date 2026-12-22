@@ -2,7 +2,8 @@ import {
   LIST_KIND_MATRA,
   LIST_KIND_NONE,
   LIST_KIND_VYANJANA,
-  type ScriptData
+  type ScriptData,
+  type TextMap
 } from '../utils/get_script_data';
 import type { script_list_type } from '../utils/lang_list';
 
@@ -21,6 +22,12 @@ export const krama_kind = (script_data: ScriptData, krama_index: number): number
 /** The krama of the mAtrA of a svara, `-1` if none */
 export const krama_matra = (script_data: ScriptData, krama_index: number): number =>
   script_data.krama_matra_idx[krama_index] ?? -1;
+
+/** The text that `cp` continues the text `index` of the map to, `-1` if none */
+export function next_text(map: TextMap, index: number, cp: number): number {
+  const next = map.next_cps[index]?.indexOf(cp) ?? -1;
+  return next === -1 ? -1 : map.next_targets[index]![next];
+}
 
 /** Whether the character is a mAtrA (vowel sign) of the script */
 export const is_matra_cp = (script_data: ScriptData, cp: number): boolean =>
@@ -59,24 +66,16 @@ export const is_superscript = (cp: number): boolean => cp === 0xb2 || cp === 0xb
 export const is_vedic_svara = (cp: number): boolean =>
   cp === 0x952 || cp === 0x951 || cp === 0x1cda || cp === 0x1cdb;
 
-/** The keys of the Vedic svaras in Tamil-Extended typing, as the texts of Normal */
-const VEDIC_SVARA_KEYS = [
-  ['_', '↓'],
-  ["'", '↑']
-] as const;
 /**
- * Applying custom typing alias rules
+ * What a key is typed as, by the script typed in:
  *
- * Handling Vedic Svara input in tamil Extended
- *
- * `x` -> `kSh` (क्ष) is a key in the typing data of each script, so that its `k` does not join
- * the key before it. Normal has no typing data, there it is replaced in the input.
+ * - The keys of the Vedic svaras in Tamil-Extended, as the texts of Normal
+ * - `x` -> `kSh` (क्ष) is a key in the typing data of each script, so that its `k` does not join
+ *   the key before it. Normal has no typing data.
  */
-export const applyTypingInputAliases = (text: string, to_script_name: script_list_type): string => {
-  if (to_script_name === 'Normal') return text.replaceAll('x', 'kSh');
-  if (to_script_name === 'Tamil-Extended')
-    for (const [key, svara] of VEDIC_SVARA_KEYS) text = text.replaceAll(key, svara);
-  return text;
+export const TYPING_ALIASES: { [script in script_list_type]?: Record<string, string> } = {
+  Normal: { x: 'kSh' },
+  'Tamil-Extended': { _: '↓', "'": '↑' }
 };
 
 /** ZERO WIDTH JOINER: asks for a conjunct / half form, eg. क्‍ष (shown as the half क्) */

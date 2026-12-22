@@ -17,9 +17,8 @@ import {
   TYPING_MAP_DATA
 } from '../../script_data';
 import {
-  KRAMA_FLAG_HALANT,
-  KRAMA_FLAG_NUQTA,
   LIST_KIND_NONE,
+  brahmic_krama_kind,
   decodeBrahmicText,
   getScriptData,
   typing_map_of,
@@ -51,15 +50,17 @@ const expectSameMap = (
 ) => {
   expect(map.texts).toEqual(expected.map((entry) => entry[0]));
   for (let i = 0; i < expected.length; i++) {
-    const [text, raw_krama, next, fallback_kind] = expected[i];
+    const [text, raw_krama, next, kind] = expected[i];
     expect(map.by_text.get(text)).toBe(map.texts.indexOf(text));
 
     // (`null` is kept when the text is a krama text)
     const krama = expandKrama(raw_krama);
-    expect(map.kramas[i]).toEqual(krama);
-    expect(map.single_krama[i]).toBe(krama?.length === 1 ? krama[0] : -1);
-    expect(map.fallback_krama_idx[i]).toBe(krama === null ? krama_texts.indexOf(text) : -1);
-    expect(map.fallback_kind[i]).toBe(fallback_kind ?? 0);
+    const same_text = krama_texts.indexOf(text);
+    expect(map.has_krama[i]).toBe(krama !== null);
+    expect(map.kramas[i]).toEqual(krama ?? (same_text === -1 ? [] : [same_text]));
+    if (kind) expect(map.kinds[i]).toBe(kind);
+    else if (map.kramas[i].length === 1)
+      expect(map.kinds[i]).toBe(brahmic_krama_kind(map.kramas[i][0]));
     // what `has_output` and `is_fully_read` take from it
     if (krama !== null) expect(krama.length).toBeGreaterThan(0);
     if (krama !== null && krama.length > 1) expect(krama.some((k) => k >= 0)).toBe(true);
@@ -134,13 +135,6 @@ describe('compact embedded script_data round-trip parity', () => {
         const expMatra = typeof entry === 'string' ? -1 : (entry[2] ?? -1);
         expect(actual.krama_kinds[i]).toBe(expKind);
         expect(actual.krama_matra_idx[i]).toBe(expMatra);
-        const text = expectedKramaTexts[i];
-        let expFlags = 0;
-        if (expected.script_type === 'brahmic') {
-          if (text === expected.halant) expFlags |= KRAMA_FLAG_HALANT;
-          if (expected.nuqta && text === expected.nuqta) expFlags |= KRAMA_FLAG_NUQTA;
-        }
-        expect(actual.krama_flags[i]).toBe(expFlags);
       }
 
       // 3. the text to krama map
