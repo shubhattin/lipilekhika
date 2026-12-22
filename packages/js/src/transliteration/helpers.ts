@@ -1,8 +1,10 @@
 import type { ListKind } from '@lipilekhika/script-data/output_script_data_schema';
 import {
+  COMPACT_NO_OVERFLOW,
   LIST_KIND_MATRA,
   LIST_KIND_NONE,
   LIST_KIND_VYANJANA,
+  type CompactTrie,
   type ScriptData
 } from '../utils/get_script_data';
 import type { script_list_type } from '../utils/lang_list';
@@ -485,3 +487,19 @@ export const emit_krama_pieces = (
     if (krama[i] >= 0) result.emit(kramaTextOrEmpty(to_script_data, krama[i]));
   }
 };
+
+/** The entry of `trie` that `next_cp` leads to from the entry `match_index`, `-1` if none */
+export function trie_next_target(trie: CompactTrie, match_index: number, next_cp: number): number {
+  if (trie.t0_cp[match_index] === next_cp) return trie.t0_target[match_index];
+  if (trie.t1_cp[match_index] === next_cp) return trie.t1_target[match_index];
+  const ov_idx = trie.overflow_idx[match_index];
+  if (ov_idx !== COMPACT_NO_OVERFLOW) {
+    const ov = trie.overflow[ov_idx];
+    if (ov.table !== null) return ov.table.get(next_cp);
+    const cps = ov.cps!;
+    for (let i = 0; i < cps.length; i++) {
+      if (cps[i] === next_cp) return ov.targets![i];
+    }
+  }
+  return -1;
+}

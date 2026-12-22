@@ -117,6 +117,12 @@ export type TransliterateCtx = {
   matched_superscript_detached: boolean;
 };
 
+/** `om_only_at_word_start` of the context */
+export const is_om_only_at_word_start = (from: ScriptData, to: ScriptData): boolean =>
+  from.script_type === 'other' &&
+  to.script_type === 'other' &&
+  (STANDARD_SCHEMES.includes(from.script_name) || STANDARD_SCHEMES.includes(to.script_name));
+
 /**
  * @param text the prepared input (typing aliases and the input replace rules applied)
  */
@@ -191,10 +197,7 @@ export function create_transliterate_ctx(
     tilde_is_text:
       textToKramaMapIndex(lookup_data, '~', use_typing_map) !== -1 ||
       kramaIndexOfText(from_script_data, '~') !== -1,
-    om_only_at_word_start:
-      from_script_data.script_type === 'other' &&
-      to_script_data.script_type === 'other' &&
-      (STANDARD_SCHEMES.includes(from_script_name) || STANDARD_SCHEMES.includes(to_script_name)),
+    om_only_at_word_start: is_om_only_at_word_start(from_script_data, to_script_data),
     preserve_specific_chars:
       trans_options['all_to_normal:preserve_specific_chars'] === true &&
       to_script_name === 'Normal',

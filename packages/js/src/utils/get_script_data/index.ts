@@ -16,6 +16,7 @@ import {
   TYPING_MAP_DATA
 } from '../../script_data';
 import { CharIndexTable, DIRECT_KRAMA_FLAG, SKIP_CHAR_TAG, single_code_point } from './char_table';
+import type { UsualChars } from './usual_chars';
 
 /**
  * The runtime script data of each script used so far. The script data of all scripts is embedded
@@ -270,6 +271,13 @@ export type ScriptData = OutputScriptData & {
   dead_consonant_sign_index: number;
   /** Flat krama text strings (avoids tuple indirection) */
   krama_texts: string[];
+  /** The UTF-16 units of the krama texts, 8 per krama (`krama_lengths` of them are used) */
+  krama_units: Uint16Array;
+  krama_lengths: Uint8Array;
+  /** The unit of the krama texts of one unit, `0` for the others */
+  single_units: Uint16Array;
+  /** The action table of the usual characters (`usual_chars_of`), built on first use */
+  usual_chars: UsualChars | null;
   /** Flat per-krama ListKind tags (`LIST_KIND_*`) */
   krama_kinds: Uint8Array;
   /** Flat per-krama flags (`KRAMA_FLAG_HALANT | KRAMA_FLAG_NUQTA`) */
@@ -617,6 +625,9 @@ const decode_runtime_script_data = (script_name: script_list_type, raw: string):
   const krama_kinds = new Uint8Array(krama_len);
   const krama_flags = new Uint8Array(krama_len);
   const krama_matra_idx = new Int16Array(krama_len).fill(-1);
+  const krama_units = new Uint16Array(krama_len << 3);
+  const krama_lengths = new Uint8Array(krama_len);
+  const single_units = new Uint16Array(krama_len);
   const krama_text_arr: KramaTextEntry[] = Array.from({ length: krama_len });
 
   const halant = is_brahmic ? krama_keys[KRAMA_HALANT_IDX] : null;
@@ -624,6 +635,9 @@ const decode_runtime_script_data = (script_name: script_list_type, raw: string):
 
   for (let i = 0; i < krama_len; i++) {
     const text = krama_keys[i];
+    krama_lengths[i] = text.length;
+    if (text.length === 1) single_units[i] = text.charCodeAt(0);
+    for (let j = 0; j < text.length; j++) krama_units[(i << 3) + j] = text.charCodeAt(j);
     if (is_brahmic) {
       let kind = LIST_KIND_NONE;
       let matra = -1;
@@ -725,6 +739,10 @@ const decode_runtime_script_data = (script_name: script_list_type, raw: string):
     map_custom_script_chars_arr: customBundle.map,
     dead_consonant_sign_index: dead_consonant_sign_index(baseData, krama_keys, krama_kinds),
     krama_texts: krama_keys,
+    krama_units,
+    krama_lengths,
+    single_units,
+    usual_chars: null,
     krama_kinds,
     krama_flags,
     krama_matra_idx,

@@ -12,7 +12,13 @@ import {
   resolve_transliteration_rules,
   transliterate_text_core
 } from './transliteration/transliterate';
-import { transliterate_other_to_brahmic_fast } from './transliteration/fast_paths';
+import {
+  new_checkpoint,
+  transliterate_typing_fast,
+  typing_context_length
+} from './transliteration/fast_paths';
+import { is_om_only_at_word_start } from './transliteration/context';
+import { load_out, out, out_text } from './transliteration/output_buffer';
 import type { ScriptLangType } from './types';
 import { is_surrogate_code_point } from './utils/validate_input';
 import {
@@ -60,9 +66,9 @@ const isHighSurrogate = (code: number) => code >= 0xd800 && code <= 0xdbff;
 const isLowSurrogate = (code: number) => code >= 0xdc00 && code <= 0xdfff;
 
 /**
- * Typing keeps the input of the current context and transliterates all of it on every key. The
- * context is cleared at a space or punctuation, but a long run of letters would keep growing.
- * Once the context input is `CONTEXT_TRIM_LENGTH` keys (code points) long, its start is
+ * Typing keeps the input of the current context: a key transliterates it from the last token on
+ * (see `TypingCheckpoint`), an option change all of it. The context is cleared at a space or
+ * punctuation, but a long run of letters would keep growing. Once the context input is `CONTEXT_TRIM_LENGTH` keys (code points) long, its start is
  * committed, keeping about the last `CONTEXT_KEEP_LENGTH` (see `commitContextStart`).
  * Counted in code points, like the Rust and Go versions, so all of them commit at the same keys.
  */
@@ -114,10 +120,15 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
   let use_native_numerals = resolved_options.use_native_numerals;
   let include_inherent_vowel = resolved_options.include_inherent_vowel;
 
+  /** The input of the context which the next key does not change (kept for a change of the options
+   * and `commitContextStart`) */
+  let settled_input = '';
+  /** The rest of it, from the checkpoint on (mostly the last token), and the output of the rest */
   let curr_input = '';
   let curr_output = '';
+  let checkpoint = new_checkpoint();
 
-  /** `curr_input` length in code points (keys) */
+  /** length of the whole input in code points (keys) */
   let curr_input_length = 0;
   let curr_context_length = 0;
   /** `curr_input_length` at which `commitContextStart` is tried next */
@@ -136,19 +147,19 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
     from_script_data,
     to_script_data
   );
-  const use_fast_brahmic_typing =
-    custom_rules.length === 0 &&
-    normalized_typing_lang !== 'Tamil-Extended' &&
-    to_script_data.script_type === 'brahmic';
-  if (use_fast_brahmic_typing) {
-    ensureTypingLookups(to_script_data, from_script_data);
-  }
+  const om_only_at_word_start = is_om_only_at_word_start(from_script_data, to_script_data);
+  /** (`Normal` has no typing map, it takes the generic path) */
+  const use_fast_path = custom_rules.length === 0 && normalized_typing_lang !== 'Normal';
+  if (use_fast_path) ensureTypingLookups(to_script_data, from_script_data);
+  const is_tamil_extended = normalized_typing_lang === 'Tamil-Extended';
 
   /** Cleares all internal states and contexts */
   function clearContext() {
     last_time_ms = null;
+    settled_input = '';
     curr_input = '';
     curr_output = '';
+    checkpoint = new_checkpoint();
     curr_input_length = 0;
     curr_context_length = 0;
     next_trim_length = CONTEXT_TRIM_LENGTH;
@@ -159,18 +170,8 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
    * context, see `commitContextStart`) the inherent vowel option does not apply, it is only for
    * the last vyanjana of the text (`kkk` is क्क्क, its head `kk` on its own would be क्क)
    */
-  const transliterateInput = (input: string, at_text_end = true) => {
-    if (use_fast_brahmic_typing) {
-      return transliterate_other_to_brahmic_fast(
-        input,
-        from_script_data,
-        to_script_data,
-        use_native_numerals,
-        include_inherent_vowel && at_text_end,
-        true
-      );
-    }
-    return transliterate_text_core(
+  const transliterateInput = (input: string, at_text_end = true) =>
+    transliterate_text_core(
       input,
       'Normal',
       normalized_typing_lang,
@@ -184,7 +185,18 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
         includeInherentVowel: include_inherent_vowel && at_text_end
       }
     );
-  };
+
+  /** Goes back to the start of the context: the next key transliterates all of the input again.
+   * (Called before an option is changed.) */
+  function resetCheckpoint() {
+    if (settled_input !== '') {
+      curr_input = settled_input + curr_input;
+      settled_input = '';
+      // the output of the settled input was not kept, this is what was typed so far
+      curr_output = transliterateInput(curr_input).output;
+    }
+    checkpoint = new_checkpoint();
+  }
 
   /**
    * Commits the start of a long context, so that a long run of letters does not make each key
@@ -194,6 +206,7 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
    * The head's output is then final, the context continues with the tail.
    */
   function commitContextStart() {
+    resetCheckpoint();
     // start of the last `CONTEXT_KEEP_LENGTH` code points, each try moves one code point back
     let split = curr_input.length;
     for (let i = 0; i < CONTEXT_KEEP_LENGTH; i++) split = prevCodePointIndex(curr_input, split);
@@ -244,30 +257,53 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
     ) {
       clearContext();
     }
-    curr_input +=
-      first_code_point <= 0xffff && key.length === 1 && first_code_point === key.charCodeAt(0)
-        ? key
-        : String.fromCodePoint(first_code_point);
+    if (is_tamil_extended) {
+      // the typing aliases of the Vedic svaras (`applyTypingInputAliases`), a key at a time
+      if (first_code_point === 0x27)
+        first_code_point = 0x2191; // ' -> ↑
+      else if (first_code_point === 0x5f) first_code_point = 0x2193; // _ -> ↓
+    }
+    curr_input += String.fromCodePoint(first_code_point);
     curr_input_length++;
     const prev_output = curr_output;
-    const { context_length, output } = transliterateInput(curr_input);
 
-    // calculate the diff
-    let common_index = 0;
-    const min_len = output.length < prev_output.length ? output.length : prev_output.length;
-    while (
-      common_index < min_len &&
-      output.charCodeAt(common_index) === prev_output.charCodeAt(common_index)
-    ) {
-      common_index++;
+    /** the output is in `out[0..length]` */
+    let length: number;
+    let context_length: number;
+    if (use_fast_path) {
+      length = transliterate_typing_fast(
+        curr_input,
+        checkpoint,
+        from_script_data,
+        to_script_data,
+        use_native_numerals,
+        include_inherent_vowel,
+        om_only_at_word_start
+      );
+      context_length = typing_context_length();
+    } else {
+      const result = transliterateInput(curr_input);
+      length = load_out(result.output);
+      context_length = result.context_length;
     }
+
+    // calculate the diff (the settled output before it is the same)
+    const min_length = length < prev_output.length ? length : prev_output.length;
+    let common_index = 0;
+    while (common_index < min_length && out[common_index] === prev_output.charCodeAt(common_index))
+      common_index++;
     // do not split a surrogate pair: if only its high surrogate is common, it is replaced as well
-    if (common_index > 0 && isHighSurrogate(output.charCodeAt(common_index - 1))) common_index--;
-    const diff_add_text = output.substring(common_index);
+    if (common_index > 0 && isHighSurrogate(out[common_index - 1])) common_index--;
+    const diff_add_text = out_text(common_index, length);
     const to_delete_chars_count = prev_output.length - common_index;
 
     if (context_length > 0) {
-      curr_output = output;
+      const { in_pos, out_pos } = checkpoint;
+      if (in_pos > 0) {
+        settled_input += curr_input.substring(0, in_pos);
+        curr_input = curr_input.substring(in_pos);
+      }
+      curr_output = out_pos === common_index ? diff_add_text : out_text(out_pos, length);
       curr_context_length = context_length;
       if (curr_input_length >= next_trim_length) commitContextStart();
     } else {
@@ -298,11 +334,13 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
     /** @throws TypeError if the value is not a boolean */
     updateUseNativeNumerals: (useNativeNumerals: boolean) => {
       checkBooleanOption('useNativeNumerals', useNativeNumerals, false);
+      if (use_native_numerals !== useNativeNumerals) resetCheckpoint();
       use_native_numerals = useNativeNumerals;
     },
     /** @throws TypeError if the value is not a boolean */
     updateIncludeInherentVowel: (includeInherentVowel: boolean) => {
       checkBooleanOption('includeInherentVowel', includeInherentVowel, false);
+      if (include_inherent_vowel !== includeInherentVowel) resetCheckpoint();
       include_inherent_vowel = includeInherentVowel;
     },
     getUseNativeNumerals: () => use_native_numerals,

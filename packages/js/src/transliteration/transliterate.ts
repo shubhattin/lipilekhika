@@ -41,6 +41,7 @@ import {
   context_text_of_match,
   create_transliterate_ctx,
   flush_prev_context,
+  is_om_only_at_word_start,
   prev_context_cleanup,
   result_ends_with_ta_ext_superscript,
   MODE_BRAHMIC_TO_OTHER,
@@ -56,10 +57,13 @@ import {
   ta_ext_unconsumed_superscript_units
 } from './tamil_ext';
 import {
-  transliterate_brahmic_to_brahmic_fast,
-  transliterate_brahmic_to_other_fast,
-  transliterate_other_to_brahmic_fast
+  new_checkpoint,
+  transliterate_from_brahmic_fast,
+  transliterate_from_other_fast,
+  transliterate_typing_fast,
+  typing_context_length
 } from './fast_paths';
+import { out_text } from './output_buffer';
 import {
   kramaTextOrEmpty,
   kramaIndexOfText,
@@ -519,7 +523,7 @@ function emit_krama_char(
 /**
  * Synchronous version for low latency use cases
  *
- * Like typing
+ * Like typing. (`context_length` is only for typing mode, the fast paths do not count it else.)
  */
 export const transliterate_text_core = (
   text: string,
@@ -560,48 +564,39 @@ export const transliterate_text_core = (
     custom_rules.length === 0 &&
     !sinhala_conjunct_halant &&
     !isScriptTamilExt(from_script_name) &&
-    !isScriptTamilExt(to_script_name)
+    // (typing into `Normal` has no typing map)
+    (typing_mode ? to_script_name !== 'Normal' : !use_typing_chars && !preserve_specific_chars)
   ) {
-    const from_brahmic = from_script_data.script_type === 'brahmic';
-    const to_brahmic = to_script_data.script_type === 'brahmic';
-    if (from_brahmic && to_brahmic && !use_typing_chars) {
-      return transliterate_brahmic_to_brahmic_fast(
+    const om_only_at_word_start = is_om_only_at_word_start(from_script_data, to_script_data);
+    if (typing_mode) {
+      const length = transliterate_typing_fast(
         text,
+        new_checkpoint(),
         from_script_data,
         to_script_data,
-        use_native_numerals
+        use_native_numerals,
+        include_inherent_vowel,
+        om_only_at_word_start
       );
+      return { output: out_text(0, length), context_length: typing_context_length() };
     }
-    if (!from_brahmic && to_brahmic) {
-      if (typing_mode) {
-        return transliterate_other_to_brahmic_fast(
-          text,
-          from_script_data,
-          to_script_data,
-          use_native_numerals,
-          include_inherent_vowel,
-          true
-        );
-      }
-      if (!use_typing_chars) {
-        return transliterate_other_to_brahmic_fast(
-          text,
-          from_script_data,
-          to_script_data,
-          use_native_numerals,
-          include_inherent_vowel,
-          false
-        );
-      }
-    }
-    if (from_brahmic && !to_brahmic && !use_typing_chars && !preserve_specific_chars) {
-      return transliterate_brahmic_to_other_fast(
-        text,
-        from_script_data,
-        to_script_data,
-        use_native_numerals
-      );
-    }
+    const output =
+      from_script_data.script_type === 'brahmic'
+        ? transliterate_from_brahmic_fast(
+            text,
+            from_script_data,
+            to_script_data,
+            use_native_numerals
+          )
+        : transliterate_from_other_fast(
+            text,
+            from_script_data,
+            to_script_data,
+            use_native_numerals,
+            include_inherent_vowel,
+            om_only_at_word_start
+          );
+    return { output, context_length: 0 };
   }
 
   return transliterate_text_core_generic(

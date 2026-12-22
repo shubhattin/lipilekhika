@@ -8,11 +8,9 @@
  */
 import {
   COMPACT_FLAG_HAS_TRANS,
-  COMPACT_NO_OVERFLOW,
   LIST_KIND_MATRA,
   LIST_KIND_SVARA,
   LIST_KIND_VYANJANA,
-  type CompactTrie,
   type ScriptData
 } from '../utils/get_script_data';
 import { MODE_OTHER_TO_BRAHMIC, prev_ends_with_vyanjana, type TransliterateCtx } from './context';
@@ -30,6 +28,7 @@ import {
   make_input_cursor,
   textToKramaMapCharIndex,
   textToKramaMapIndex,
+  trie_next_target,
   OM_KRAMA_INDEX
 } from './helpers';
 
@@ -155,21 +154,6 @@ function nfd_split_before_marked_letter(
     ) !== -1
   )
     return head_index;
-  return -1;
-}
-
-function trie_next_target(trie: CompactTrie, match_index: number, next_cp: number): number {
-  if (trie.t0_cp[match_index] === next_cp) return trie.t0_target[match_index];
-  if (trie.t1_cp[match_index] === next_cp) return trie.t1_target[match_index];
-  const ov_idx = trie.overflow_idx[match_index];
-  if (ov_idx !== COMPACT_NO_OVERFLOW) {
-    const ov = trie.overflow[ov_idx];
-    if (ov.table !== null) return ov.table.get(next_cp);
-    const cps = ov.cps!;
-    for (let i = 0; i < cps.length; i++) {
-      if (cps[i] === next_cp) return ov.targets![i];
-    }
-  }
   return -1;
 }
 

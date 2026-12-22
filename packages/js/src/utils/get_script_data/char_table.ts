@@ -30,7 +30,7 @@ export class CharIndexTable {
   /** code points 0..127 */
   private readonly ascii: Uint16Array;
   /** most-populated non-ASCII block id (`cp >>> 7`), or `-1` if none */
-  private readonly primary_block_id: number;
+  readonly primary_block_id: number;
   /** 128-slot table for `primary_block_id`, or `null` if none */
   private readonly primary_block: Uint16Array | null;
   /** remaining block ids */
