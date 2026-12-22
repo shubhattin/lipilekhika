@@ -556,29 +556,20 @@ pub fn transliterate_text(
     )
 }
 
-/// The generic path with the default options and no custom rules: the reference the fast paths
-/// are tested against.
-#[cfg(test)]
+/// The generic path with the default options and no custom rules: for typing into `Normal`, and the
+/// reference the fast paths are tested against
 pub(crate) fn transliterate_plain_generic(
     text: &str,
-    from: ScriptListEnum,
-    to: ScriptListEnum,
+    from: &ScriptData,
+    to: &ScriptData,
     opts: TransliterationFnOptions,
 ) -> TransliterationOutput {
-    let to = ScriptData::get_script_data(&to);
     let text = if opts.typing_mode {
         apply_typing_input_aliases(text, to)
     } else {
         Cow::Borrowed(text)
     };
-    transliterate_generic(
-        &text,
-        ScriptData::get_script_data(&from),
-        to,
-        &CustomOptions::default(),
-        &[],
-        opts,
-    )
+    transliterate_generic(&text, from, to, &CustomOptions::default(), &[], opts)
 }
 
 #[cfg(test)]
@@ -591,7 +582,8 @@ mod fast_path_parity_tests {
         to: ScriptListEnum,
         opts: TransliterationFnOptions,
     ) -> TransliterationOutput {
-        transliterate_plain_generic(text, from, to, opts)
+        let data = |script| ScriptData::get_script_data(&script);
+        transliterate_plain_generic(text, data(from), data(to), opts)
     }
 
     /// The same output, in typing mode the same context length too

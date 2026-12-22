@@ -2,7 +2,6 @@
 //! and script typing-data helpers. Enable the crate `std` feature for idle auto-clear via
 //! `std::time`; otherwise clear context explicitly.
 
-use crate::custom_options::CustomOptions;
 use crate::scripts::{Script, ScriptListEnum};
 use alloc::borrow::ToOwned;
 use alloc::string::{String, ToString};
@@ -22,7 +21,7 @@ use crate::transliterate::fast_paths::{
 };
 use crate::transliterate::helpers::{common_prefix_len, is_om_only_at_word_start, typing_alias};
 use crate::transliterate::transliterate::{
-    TransliterationFnOptions, TransliterationOutput, transliterate_text_core,
+    TransliterationFnOptions, TransliterationOutput, transliterate_plain_generic,
 };
 
 /// Default time in milliseconds after which the context will be cleared automatically.
@@ -147,9 +146,6 @@ pub struct TypingContext {
     /// the diff text, when it is not left in `curr_output` / `spare_out`
     diff_buf: String,
     diff_text: DiffText,
-    /// tests: transliterate with the generic cursor path (no fast paths at all)
-    #[cfg(test)]
-    generic_core: bool,
 }
 
 impl TypingContext {
@@ -193,8 +189,6 @@ impl TypingContext {
             spare_out: String::new(),
             diff_buf: String::new(),
             diff_text: DiffText::Buf,
-            #[cfg(test)]
-            generic_core: false,
         }
     }
 
@@ -225,21 +219,10 @@ impl TypingContext {
                 use_native_numerals: self.use_native_numerals,
                 include_inherent_vowel,
             };
-            #[cfg(test)]
-            if self.generic_core {
-                return crate::transliterate::transliterate::transliterate_plain_generic(
-                    input,
-                    ScriptListEnum::Normal,
-                    ScriptListEnum::from_id(self.to_script_data.script_id).unwrap(),
-                    options,
-                );
-            }
-            return transliterate_text_core(
+            return transliterate_plain_generic(
                 input,
                 self.from_script_data,
                 self.to_script_data,
-                &CustomOptions::default(),
-                &[],
                 options,
             );
         };
@@ -1207,7 +1190,7 @@ mod tests {
                 if case.preserve_check {
                     preserve_checks += 1;
                     // Transliterate back to Normal with `all_to_normal:preserve_specific_chars`
-                    let mut trans_options = CustomOptions::default();
+                    let mut trans_options = crate::CustomOptions::default();
                     trans_options
                         .try_set("all_to_normal:preserve_specific_chars", true)
                         .unwrap();
@@ -1460,7 +1443,6 @@ mod tests {
         let mut generic = TypingContext::new(script, Some(opts.clone()));
         let compare_generic = generic.fast_path.is_some();
         generic.fast_path = None;
-        generic.generic_core = true;
         for (i, ch) in text.chars().enumerate() {
             let (toggle_numerals, toggle_inherent_vowel) = toggles(i);
             if toggle_numerals {

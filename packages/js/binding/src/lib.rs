@@ -215,12 +215,13 @@ fn clear_time_ms_from_js(ms: f64) -> u64 {
 
 // Kept for direct `.node` callers; `node.ts` uses `transliterate_by_id*`.
 #[napi]
-pub fn transliterate(
-    text: String,
+pub fn transliterate<'e>(
+    env: &'e Env,
+    text: JsString<'_>,
     from: String,
     to: String,
     trans_options: Option<HashMap<String, bool>>,
-) -> Result<String> {
+) -> Result<JsString<'e>> {
     let from_script = Script::from_str(&from)
         .map_err(|e| Error::from_reason(format!("invalid from script: {e}")))?;
     let to_script =
@@ -228,10 +229,7 @@ pub fn transliterate(
 
     let trans_options = parse_trans_options(trans_options)?;
 
-    Ok(
-        lipilekhika::transliterate(&text, from_script, to_script, trans_options.as_ref())
-            .into_owned(),
-    )
+    transliterate_js_string(env, text, from_script, to_script, trans_options.as_ref())
 }
 
 #[napi]
