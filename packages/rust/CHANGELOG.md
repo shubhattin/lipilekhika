@@ -2,7 +2,9 @@
 
 ## rust-lib@2.0.0 (Unreleased)
 
-- Transliteration in half the time (criterion: `11.8` → `5.6 ms`, multi-thread `2.95` → `1.53 ms`) and faster typing (`26.3` → `20.9 ms`, into Tamil-Extended about 2.7×): one table per script with everything the loop has to know about each usual character, output written through registers with 8-byte stores and no branch on what the item before was, and fast paths for Tamil-Extended as the target
+- Transliteration in half the time (criterion: `11.8` → `5.4 ms`, multi-thread `2.95` → `1.47 ms`) and faster typing (`26.3` → `20.9 ms`, into Tamil-Extended about 2.7×): one table per script with everything the loop has to know about each usual character, output written through registers with 8-byte stores and no branch on what the item before was, and fast paths for Tamil-Extended as the target
+- New `transliterate_utf16(&[u16], ...)`: reads and writes UTF-16 directly, for languages whose strings are UTF-16 (the JavaScript, Kotlin, Python and Dart bindings use it: a conversion to UTF-8 and back took longer than the transliteration). For typing there are `TypingContext::take_key_input_char_utf16`, which counts what to delete in UTF-16 units, and `last_diff_text`
+- `Other → Other` (between Normal, Romanized, IAST, ITRANS, Harvard-Kyoto and SLP1) in less than half the time
 - New feature `compact-data`: embeds the script data as compact text (15 KB instead of the 84 KB of `lipi_data.bin`) and builds the tables of a script on its first use, for builds whose size matters more than their first call. The WASM module of the npm package is built with it. The behaviour is the same
 - The generic path (custom rules, from Tamil-Extended, the options with the typing characters) is about half the code it was
 - Smaller `lipi_data.bin` (v4, `225.8 → 81.8 KiB`, −64%): shared typing maps, compact SoA map columns, inline single-krama encoding, dropped `list_meta`, and WASM size reductions (`lipilekhika.wasm` `365 → 188 KB` raw, `96.6 → 74.0 KB` gzip) with no steady-state performance regression

@@ -24,7 +24,7 @@
 
 ## ⚡ Performance
 
-The pure JS engine transliterates about 130 MB of text per second on Node.js (170 MB/s on Bun), so most apps need nothing else. For more throughput on Node.js use the native [N-API](https://lipilekhika.in/getting-started/javascript/#nodejs-native-module) binding (`transliterate_node`, about 1.5× faster). [WebAssembly](https://lipilekhika.in/getting-started/wasm/) (`transliterate_wasm`) is about as fast as the JS engine. Both run the Rust engine. [Compare all implementations →](https://github.com/shubhattin/lipilekhika#-performance)
+The pure JS engine transliterates about 130 MB of text per second on Node.js (170 MB/s on Bun), so most apps need nothing else. For more throughput on Node.js use the native [N-API](https://lipilekhika.in/getting-started/javascript/#nodejs-native-module) binding (`transliterate_node`, about 2.5× faster). [WebAssembly](https://lipilekhika.in/getting-started/wasm/) (`transliterate_wasm`) is about 1.8× faster on Node.js and 1.1–1.2× on Bun and in browsers. Both run the Rust engine. [Compare all implementations →](https://github.com/shubhattin/lipilekhika#-performance)
 
 ## 📦 Bundle Size
 
@@ -33,11 +33,11 @@ The pure JS engine bundles data for all 24 scripts (and their typing maps) in a 
 | What you load                                                                |         Raw |        gzip |      brotli |
 | ---------------------------------------------------------------------------- | ----------: | ----------: | ----------: |
 | UMD build (`dist/lipilekhika.umd.js`, transliteration + typing, all scripts) |     49.9 KB |     19.4 KB |     16.9 KB |
-| `lipilekhika` (ESM, `transliterate`; excludes the WASM module)               |     54.6 KB |     19.1 KB |     16.3 KB |
-| `lipilekhika/typing` (ESM, typing + transliteration engine)                  |     60.2 KB |     21.1 KB |     18.0 KB |
-| `lipilekhika/wasm` in the browser: JS glue                                   |     13.7 KB |      4.7 KB |      4.2 KB |
-| + `lipilekhika.wasm` (Rust engine with all script data)                      |     65.5 KB |     30.1 KB |     25.8 KB |
-| **`lipilekhika/wasm` total**                                                 | **79.2 KB** | **34.8 KB** | **30.0 KB** |
+| `lipilekhika` (ESM, `transliterate`; excludes the WASM module)               |     54.7 KB |     19.1 KB |     16.2 KB |
+| `lipilekhika/typing` (ESM, typing + transliteration engine)                  |     60.4 KB |     21.2 KB |     17.9 KB |
+| `lipilekhika/wasm` in the browser: JS glue                                   |     14.2 KB |      4.9 KB |      4.4 KB |
+| + `lipilekhika.wasm` (Rust engine with all script data)                      |     70.0 KB |     32.4 KB |     27.6 KB |
+| **`lipilekhika/wasm` total**                                                 | **84.2 KB** | **37.3 KB** | **32.0 KB** |
 
 The ESM sizes include their static imports; an app that imports both `lipilekhika` and `lipilekhika/typing` loads the shared engine once. Measured on the built package (gzip level 9, brotli quality 11).
 
