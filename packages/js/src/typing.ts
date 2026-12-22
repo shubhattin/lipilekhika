@@ -336,43 +336,38 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
   };
 }
 
-function isTextInputElement(value: unknown): value is HTMLInputElement | HTMLTextAreaElement {
-  return (
-    (typeof HTMLInputElement !== 'undefined' && value instanceof HTMLInputElement) ||
-    (typeof HTMLTextAreaElement !== 'undefined' && value instanceof HTMLTextAreaElement)
-  );
+type TypingContext = ReturnType<typeof createTypingContext>;
+type TextInputElement = HTMLInputElement | HTMLTextAreaElement;
+
+/** `value` if it is an instance of the global class `name` (there is none without a DOM) */
+function instanceOf<T>(value: unknown, name: string): T | null {
+  const global_class = (globalThis as Record<string, unknown>)[name];
+  return typeof global_class === 'function' && value instanceof global_class ? (value as T) : null;
 }
 
-function inputElementFromTypingEvent(
-  event: unknown
-): HTMLInputElement | HTMLTextAreaElement | null {
-  if (!event || typeof event !== 'object') return null;
-  const o = event as {
+/** The parts of an event that are used, `{}` if it is not an object. A React event has the event
+ * of the browser as its `nativeEvent`. */
+const eventFields = (event: unknown) =>
+  (typeof event === 'object' && event !== null ? event : {}) as {
     currentTarget?: unknown;
     target?: unknown;
     nativeEvent?: { target?: unknown };
   };
-  const fromCurrent = o.currentTarget;
-  if (isTextInputElement(fromCurrent)) {
-    return fromCurrent;
-  }
-  const fromNativeTarget = o.nativeEvent?.target;
-  if (isTextInputElement(fromNativeTarget)) {
-    return fromNativeTarget;
-  }
-  const fromTarget = o.target;
-  if (isTextInputElement(fromTarget)) {
-    return fromTarget;
+
+function inputElementFromTypingEvent(event: unknown): TextInputElement | null {
+  const { currentTarget, nativeEvent, target } = eventFields(event);
+  for (const element of [currentTarget, nativeEvent?.target, target]) {
+    const input =
+      instanceOf<TextInputElement>(element, 'HTMLInputElement') ??
+      instanceOf<TextInputElement>(element, 'HTMLTextAreaElement');
+    if (input) return input;
   }
   return null;
 }
 
-function inputEventFromTypingEvent(event: unknown): InputEvent | null {
-  if (typeof InputEvent !== 'undefined' && event instanceof InputEvent) return event;
-  if (!event || typeof event !== 'object' || !('nativeEvent' in event)) return null;
-  const n = (event as { nativeEvent: unknown }).nativeEvent;
-  return typeof InputEvent !== 'undefined' && n instanceof InputEvent ? n : null;
-}
+/** The event of the browser: the event itself, or the one of a React event */
+const nativeEventOf = <T>(event: unknown, name: string): T | null =>
+  instanceOf<T>(event, name) ?? instanceOf<T>(eventFields(event).nativeEvent, name);
 
 type BeforeInputEventLike = Pick<
   InputEvent,
@@ -391,25 +386,15 @@ function isBeforeInputEventLike(value: unknown): value is BeforeInputEventLike {
 }
 
 function beforeInputEventFromTypingEvent(event: unknown): BeforeInputEventLike | null {
-  if (typeof InputEvent !== 'undefined' && event instanceof InputEvent) return event;
-  if (!event || typeof event !== 'object') return null;
-
-  const o = event as { nativeEvent?: unknown };
-  const nativeEvent = o.nativeEvent;
-  if (typeof InputEvent !== 'undefined' && nativeEvent instanceof InputEvent) {
-    return nativeEvent;
-  }
-
-  // React polyfills `onBeforeInput`, so the synthetic wrapper can expose the
-  // useful `data`/`type`/`preventDefault` fields even when `nativeEvent` is not
-  // a real `InputEvent`.
-  if (isBeforeInputEventLike(event)) {
-    return event;
-  }
-  if (isBeforeInputEventLike(nativeEvent)) {
-    return nativeEvent;
-  }
-  return null;
+  const { nativeEvent } = eventFields(event);
+  return (
+    nativeEventOf<InputEvent>(event, 'InputEvent') ??
+    // React polyfills `onBeforeInput`, so the synthetic wrapper can expose the
+    // useful `data`/`type`/`preventDefault` fields even when `nativeEvent` is not
+    // a real `InputEvent`.
+    [event, nativeEvent].find(isBeforeInputEventLike) ??
+    null
+  );
 }
 
 /**
@@ -425,25 +410,58 @@ type TypingAnchor = {
 };
 const typing_anchors = new WeakMap<object, TypingAnchor>();
 
-function setTypingAnchor(typingContext: object, element: HTMLInputElement | HTMLTextAreaElement) {
+/** Clears the context and forgets where it was left */
+function resetTypingContext(typingContext: TypingContext) {
+  typing_anchors.delete(typingContext);
+  typingContext.clearContext();
+}
+
+/** Starts a new context if the text or the caret is not where the last key left it */
+function checkTypingAnchor(
+  typingContext: TypingContext,
+  element: TextInputElement,
+  value: string,
+  caret: number
+) {
+  const anchor = typing_anchors.get(typingContext);
+  if (anchor?.element !== element || anchor.caret !== caret || anchor.value !== value)
+    resetTypingContext(typingContext);
+}
+
+/**
+ * Types a key at `start`: what it gives replaces the end of the text of the context, before
+ * `start`, and the text up to `end` (the key itself, if the browser has inserted it).
+ * @returns `false` if there is no room for it (`maxlength`): like in the browser it is dropped
+ */
+function typeKey(
+  typingContext: TypingContext,
+  element: TextInputElement,
+  key: string,
+  start: number,
+  end: number
+): boolean {
+  const { diff_add_text, to_delete_chars_count } = typingContext.takeKeyInput(key);
+  const replaceStart = Math.max(0, start - to_delete_chars_count);
+  if (!fitsMaxLength(element, replaceStart, end, diff_add_text)) {
+    if (start !== end) element.setRangeText('', start, end, 'end');
+    // The context has already taken the key, so it no longer matches the text.
+    resetTypingContext(typingContext);
+    return false;
+  }
+  element.setRangeText(diff_add_text, replaceStart, end, 'end');
   typing_anchors.set(typingContext, {
     element,
     value: element.value,
     caret: element.selectionStart ?? element.value.length
   });
-}
-
-/** Clears the context and forgets where it was left */
-function resetTypingContext(typingContext: ReturnType<typeof createTypingContext>) {
-  typing_anchors.delete(typingContext);
-  typingContext.clearContext();
+  return true;
 }
 
 /**
  * `input` types like `email` and `number` have no selection API: `selectionStart` is `null` and
  * `setRangeText` throws. Keys typed into them are left to the browser.
  */
-function hasSelectionApi(element: HTMLInputElement | HTMLTextAreaElement) {
+function hasSelectionApi(element: TextInputElement) {
   return element.selectionStart !== null && element.selectionEnd !== null;
 }
 
@@ -452,23 +470,11 @@ function hasSelectionApi(element: HTMLInputElement | HTMLTextAreaElement) {
  * units). The browser does not let typing grow the text past it, but `setRangeText` does not check
  * it. Edits which do not make the text longer are always allowed, like in the browser.
  */
-function fitsMaxLength(
-  element: HTMLInputElement | HTMLTextAreaElement,
-  start: number,
-  end: number,
-  text: string
-) {
+function fitsMaxLength(element: TextInputElement, start: number, end: number, text: string) {
   const maxLength = element.maxLength;
   if (typeof maxLength !== 'number' || maxLength < 0) return true;
   const newLength = element.value.length - (end - start) + text.length;
   return newLength <= maxLength || newLength <= element.value.length;
-}
-
-function keyboardEventFromTypingEvent(event: unknown): KeyboardEvent | null {
-  if (typeof KeyboardEvent !== 'undefined' && event instanceof KeyboardEvent) return event;
-  if (!event || typeof event !== 'object' || !('nativeEvent' in event)) return null;
-  const n = (event as { nativeEvent: unknown }).nativeEvent;
-  return typeof KeyboardEvent !== 'undefined' && n instanceof KeyboardEvent ? n : null;
 }
 
 /**
@@ -485,7 +491,7 @@ function keyboardEventFromTypingEvent(event: unknown): KeyboardEvent | null {
  * @param enabled_ - Optional flag to enable/disable transliteration (defaults to true)
  */
 export function handleTypingInputEvent(
-  typingContext: ReturnType<typeof createTypingContext>,
+  typingContext: TypingContext,
   event: unknown,
   onValueChange?: (updatedValue: string) => void,
   enabled_?: boolean
@@ -498,9 +504,7 @@ export function handleTypingInputEvent(
     return;
   }
 
-  const nativeEvent = inputEventFromTypingEvent(event);
-  const isReactSyntheticEvent =
-    typeof event === 'object' && event !== null && 'nativeEvent' in event;
+  const nativeEvent = nativeEventOf<InputEvent>(event, 'InputEvent');
   const inputElement = inputElementFromTypingEvent(event);
 
   if (!nativeEvent || !inputElement) return;
@@ -508,73 +512,34 @@ export function handleTypingInputEvent(
   // Don’t interfere with IME/composition; this breaks mobile/IME typing.
   if (nativeEvent.isComposing) return;
 
-  // Only handle actual single-character insertions.
-  // For deletes/paste/etc, let the browser handle it and clear context.
-  if (nativeEvent.inputType !== 'insertText') {
-    onValueChange?.(inputElement.value);
-    resetTypingContext(typingContext);
-    return;
-  }
-
   const inputData: unknown = nativeEvent.data;
-  if (typeof inputData !== 'string' || inputData.length !== 1) {
-    onValueChange?.(inputElement.value);
-    resetTypingContext(typingContext);
-    return;
-  }
-
-  if (!hasSelectionApi(inputElement)) {
-    onValueChange?.(inputElement.value);
-    resetTypingContext(typingContext);
-    return;
-  }
-
-  // If there is a selection, we don’t have a clean incremental diff story yet.
-  // Let the browser replace the selection and reset the typing context.
-  const selectionStart = inputElement.selectionStart ?? 0;
-  const selectionEnd = inputElement.selectionEnd ?? selectionStart;
-  if (selectionStart !== selectionEnd) {
-    onValueChange?.(inputElement.value);
+  const { selectionStart: caret, value } = inputElement;
+  if (
+    // Only handle actual single-character insertions.
+    // For deletes/paste/etc, let the browser handle it and clear context.
+    nativeEvent.inputType !== 'insertText' ||
+    typeof inputData !== 'string' ||
+    inputData.length !== 1 ||
+    !hasSelectionApi(inputElement) ||
+    caret === null ||
+    // If there is a selection, we don’t have a clean incremental diff story yet.
+    // Let the browser replace the selection and reset the typing context.
+    caret !== inputElement.selectionEnd
+  ) {
+    onValueChange?.(value);
     resetTypingContext(typingContext);
     return;
   }
 
   // The browser has already inserted `inputData` at the caret: the context is only still valid
   // if that is the only change since the last key.
-  const value = inputElement.value;
-  const anchor = typing_anchors.get(typingContext);
-  const anchorCaret = selectionStart - inputData.length;
-  if (
-    !anchor ||
-    anchor.element !== inputElement ||
-    anchor.caret !== anchorCaret ||
-    anchor.value !== value.slice(0, anchorCaret) + value.slice(selectionStart)
-  ) {
-    resetTypingContext(typingContext);
-  }
+  const start = caret - inputData.length;
+  checkTypingAnchor(typingContext, inputElement, value.slice(0, start) + value.slice(caret), start);
 
-  if (isReactSyntheticEvent && onValueChange) {
-    // Extra step required in React for controlled inputs: first acknowledge the browser's edit.
-    onValueChange(inputElement.value);
-  }
+  // Extra step required in React for controlled inputs: first acknowledge the browser's edit.
+  if (eventFields(event).nativeEvent !== undefined) onValueChange?.(value);
 
-  const { diff_add_text, to_delete_chars_count } = typingContext.takeKeyInput(inputData);
-
-  // In the `input` event, the browser has already inserted `inputData` at the caret.
-  // Replace: [ ... (previous context) + inserted raw char ] with transliterated diff.
-  const replaceEnd = selectionStart;
-  const replaceStart = Math.max(0, replaceEnd - to_delete_chars_count - inputData.length);
-  if (!fitsMaxLength(inputElement, replaceStart, replaceEnd, diff_add_text)) {
-    // Like the browser at `maxlength`, drop the key: remove the raw character it inserted. The
-    // context has already taken the key, so it no longer matches the text.
-    inputElement.setRangeText('', replaceEnd - inputData.length, replaceEnd, 'end');
-    resetTypingContext(typingContext);
-    onValueChange?.(inputElement.value);
-    return;
-  }
-  inputElement.setRangeText(diff_add_text, replaceStart, replaceEnd, 'end');
-  setTypingAnchor(typingContext, inputElement);
-
+  typeKey(typingContext, inputElement, inputData, start, caret);
   onValueChange?.(inputElement.value);
 }
 
@@ -587,7 +552,7 @@ export function handleTypingInputEvent(
  * @param enabled_ - Optional flag to enable/disable transliteration (defaults to true)
  */
 export function handleTypingBeforeInputEvent(
-  typingContext: ReturnType<typeof createTypingContext>,
+  typingContext: TypingContext,
   event: unknown,
   onValueChange?: (updatedValue: string) => void,
   enabled_?: boolean
@@ -623,25 +588,16 @@ export function handleTypingBeforeInputEvent(
   const isTypedText = beforeInputEvent.inputType
     ? beforeInputEvent.inputType === 'insertText'
     : beforeInputEvent.type === 'beforeinput' || beforeInputEvent.type === 'textInput';
-  if (!isTypedText) {
-    resetTypingContext(typingContext);
-    return;
-  }
   const inputData: unknown = beforeInputEvent.data;
-  if (typeof inputData !== 'string' || inputData.length === 0) {
-    resetTypingContext(typingContext);
-    return;
-  }
-
-  // Only intercept real single-character typing.
-  // In some environments (notably React), paste can surface as a `textInput` event
-  // with multi-character `data`. Preventing default in that case breaks Ctrl+V.
-  if (inputData.length !== 1) {
-    resetTypingContext(typingContext);
-    return;
-  }
-
-  if (!hasSelectionApi(inputElement)) {
+  if (
+    !isTypedText ||
+    // Only intercept real single-character typing.
+    // In some environments (notably React), paste can surface as a `textInput` event
+    // with multi-character `data`. Preventing default in that case breaks Ctrl+V.
+    typeof inputData !== 'string' ||
+    inputData.length !== 1 ||
+    !hasSelectionApi(inputElement)
+  ) {
     resetTypingContext(typingContext);
     return;
   }
@@ -651,56 +607,21 @@ export function handleTypingBeforeInputEvent(
 
   // Typing over a selection: remove it like the browser would, the key is then typed at its start
   // in a new context (the text before the caret is not what the context holds).
-  const { selectionStart: selStart, selectionEnd: selEnd } = inputElement;
-  const removedSelection = selStart !== null && selEnd !== null && selStart !== selEnd;
+  const { selectionStart, selectionEnd } = inputElement;
+  const removedSelection = selectionStart !== selectionEnd;
   if (removedSelection) {
-    inputElement.setRangeText('', selStart, selEnd, 'end');
+    inputElement.setRangeText('', selectionStart!, selectionEnd!, 'end');
     resetTypingContext(typingContext);
   }
 
-  const selectionStart = inputElement.selectionStart ?? 0;
-  const anchor = typing_anchors.get(typingContext);
-  if (
-    !anchor ||
-    anchor.element !== inputElement ||
-    anchor.caret !== selectionStart ||
-    anchor.value !== inputElement.value
-  ) {
-    resetTypingContext(typingContext);
-  }
-
-  const { diff_add_text, to_delete_chars_count } = typingContext.takeKeyInput(inputData);
-
-  // Replace the "context" immediately before the caret with the transliterated diff.
-  const replaceStart = Math.max(0, selectionStart - to_delete_chars_count);
-  if (!fitsMaxLength(inputElement, replaceStart, selectionStart, diff_add_text)) {
-    // Like the browser at `maxlength`, drop the key. The context has already taken it, so it no
-    // longer matches the text.
-    resetTypingContext(typingContext);
-    if (removedSelection) onValueChange?.(inputElement.value);
-    return;
-  }
-  inputElement.setRangeText(diff_add_text, replaceStart, selectionStart, 'end');
-  setTypingAnchor(typingContext, inputElement);
-
-  onValueChange?.(inputElement.value);
+  const caret = inputElement.selectionStart ?? 0;
+  checkTypingAnchor(typingContext, inputElement, inputElement.value, caret);
+  if (typeKey(typingContext, inputElement, inputData, caret, caret) || removedSelection)
+    onValueChange?.(inputElement.value);
 }
 
-const CONTEXT_CLEAR_KEYS = new Set([
-  'Backspace',
-  'Delete',
-  'Enter',
-  'Tab',
-  'Escape',
-  'ArrowLeft',
-  'ArrowRight',
-  'ArrowUp',
-  'ArrowDown',
-  'Home',
-  'End',
-  'PageUp',
-  'PageDown'
-]);
+const CONTEXT_CLEAR_KEYS =
+  /^(Backspace|Delete|Enter|Tab|Escape|Arrow(Left|Right|Up|Down)|Home|End|Page(Up|Down))$/;
 
 /**
  * Checks if the keydown event should clear the typing context
@@ -708,29 +629,16 @@ const CONTEXT_CLEAR_KEYS = new Set([
  * @param ctx - The typing context
  * @returns True if the keydown event should clear the typing context, false otherwise
  */
-export function clearTypingContextOnKeyDown(
-  event: unknown,
-  ctx: ReturnType<typeof createTypingContext>
-) {
-  const e = keyboardEventFromTypingEvent(event);
-  if (e) {
-    // Mobile virtual keyboards and IME/composition frequently report keys like
-    // "Unidentified"/"Process". Clearing context here breaks typing on Android/iOS.
-    if (e.isComposing) return false;
-
-    const key = e.key;
-    if (!key) return false;
-
-    if (key === 'Unidentified' || key === 'Process' || key === 'Dead') return false;
-
-    // Also with Ctrl/Alt/Meta: these still move the caret (word or line jumps) or delete text.
-    // Other shortcut chords (copy, select all...) are not in the list and keep the context.
-    if (CONTEXT_CLEAR_KEYS.has(key)) {
-      ctx.clearContext();
-      return true;
-    }
-  }
-  return false;
+export function clearTypingContextOnKeyDown(event: unknown, ctx: TypingContext) {
+  const e = nativeEventOf<KeyboardEvent>(event, 'KeyboardEvent');
+  // Mobile virtual keyboards and IME/composition frequently report keys like
+  // "Unidentified"/"Process". Clearing context here breaks typing on Android/iOS.
+  if (!e || e.isComposing) return false;
+  // Also with Ctrl/Alt/Meta: these still move the caret (word or line jumps) or delete text.
+  // Other shortcut chords (copy, select all...) are not in the list and keep the context.
+  const clears = CONTEXT_CLEAR_KEYS.test(e.key);
+  if (clears) ctx.clearContext();
+  return clears;
 }
 
 type ListType = 'svara' | 'vyanjana' | 'anya' | 'mAtrA';
@@ -873,7 +781,7 @@ export function getScriptTypingDataMap(script: ScriptLangType) {
 Old Approach without `setRangeText`
 
 async function handleTypingInputEvent(
-  typingContext: ReturnType<typeof createTypingContext>,
+  typingContext: TypingContext,
   event: any,
   onValueChange?: (updatedValue: string) => void,
   enabled_?: boolean
