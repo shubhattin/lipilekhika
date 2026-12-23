@@ -183,7 +183,18 @@ const needs_joiner = ({ mode, prev_items }: Ctx): boolean =>
     ? ends_with_vyanjana(prev_items)
     : mode === MODE_OTHER_TO_BRAHMIC && (prev_items & KIND_MASK) === LIST_KIND_VYANJANA;
 
-/** Reads all of the text, the usual characters with a loop */
+/**
+ * Reads all of the text, handling the ~95% usual characters in a tight inner loop and yielding to
+ * `step(ctx)` whenever an unusual character or edge case is reached.
+ *
+ * Key V8 / JIT invariants kept deliberately here:
+ * - `units` is a loop-invariant `const` TypedArray, so `make_room` is only called *outside* the
+ *   inner `while` (otherwise V8 reloads `output.units` from memory on every iteration).
+ * - `char_code_at = ''.charCodeAt` avoids megamorphic `text.charCodeAt` deopts when callers pass
+ *   more than 4 internal V8 string representations (flat, sliced, cons, 1-byte, 2-byte).
+ * - Only `after_vyanjana` is tracked inside the inner loop (richer states like `nuqta` have `SLOW`
+ *   set in `UsualChars` and always go through `step`).
+ */
 function transliterate_usual(ctx: Ctx) {
   const { text, from, to, mode, joiner } = ctx;
   const { items, entries, entry_items, next_0, next_1, block_id } = usual_chars_of(from);
@@ -195,12 +206,10 @@ function transliterate_usual(ctx: Ctx) {
   const joiner_0 = joiner.charCodeAt(0);
   const joiner_1 = joiner.length > 1 ? joiner.charCodeAt(1) : 0;
   const last = text.length - 1;
-  // (V8 has several kinds of strings, `text.charCodeAt` is not inlined after more than four of them)
   const char_code_at = ''.charCodeAt;
 
   while (ctx.pos <= last) {
     if (!is_after_superscript(to)) {
-      // (locals: the fields of an object are read from memory every time)
       const { units } = output;
       const limit = units.length - ROOM;
       let { at } = output;
@@ -211,7 +220,8 @@ function transliterate_usual(ctx: Ctx) {
       while (pos <= last && at <= limit) {
         let item = items[index];
         let end = pos + 1;
-        let next = pos < last ? char_code_at.call(text, end) : 0xffff; // (no index, not a mark)
+        // `0xffff` at EOF maps to `NO_INDEX` and is not a Latin combining mark (0x0300..0x036f)
+        let next = pos < last ? char_code_at.call(text, end) : 0xffff;
         let next_index = index_of(next, block_id);
         if (next_index === (item & 0xff) || next_index === ((item >> NEXT_1_SHIFT) & 0xff)) {
           // follow the map to the longest text
@@ -224,8 +234,12 @@ function transliterate_usual(ctx: Ctx) {
             end++;
             next_index = index_of(next, block_id);
           } while (next_index === (item & 0xff) || next_index === ((item >> NEXT_1_SHIFT) & 0xff));
-          if (next === 0 || (next >= 0x300 && next <= 0x36f)) break; // `is_latin_combining_mark`
+          // Bail out to `step` on NUL or a following NFD combining mark (which may split the match
+          // via `split_before_mark`, e.g. `ka` + `i` + U+0304 -> `k a ī`).
+          if (next === 0 || (next >= 0x300 && next <= 0x36f)) break;
         }
+        // Single-mask bailout: catches `SLOW`, `IS_ASCII_DIGIT`, and `NEXT_NO_INDEX` when
+        // `next_index === NO_INDEX (256)` (`256 << 18 === NEXT_NO_INDEX`).
         if ((item & (slow_bits | ((next_index << 18) & NEXT_NO_INDEX))) !== 0) break;
         let krama_index = (item >> KRAMA_SHIFT) & 0xff;
         if (after_vyanjana !== 0) {
@@ -248,16 +262,22 @@ function transliterate_usual(ctx: Ctx) {
             const length = krama_lengths[krama_index];
             for (let i = 0; i < length; i++) units[at + i] = krama_units[(krama_index << 3) + i];
             at += length;
+            // A Tamil-Extended superscript was just emitted: break after advancing `pos` so the
+            // next char goes to `step` + `move_before_superscript` if it is a mAtrA/halant/svara.
             if (is_tamil_ext && length > 1 && is_superscript(units[at - 1])) break;
           }
         }
         unit = next;
         index = next_index;
       }
+      // Only overwrite `ctx.prev_items` if the inner loop actually consumed characters (otherwise
+      // preserve whatever richer history, like `vyanjana + nuqta`, `step` left).
       if (pos !== ctx.pos)
         ctx.prev_items = after_vyanjana !== 0 ? LIST_KIND_VYANJANA : LIST_KIND_NONE;
       output.at = at;
       ctx.pos = pos;
+      // If we exited only because the buffer filled (`at > limit`), grow it and re-enter the fast
+      // loop directly instead of falling through to `step(ctx)`.
       if (at > limit) make_room(ROOM);
       if (pos > last || at > limit) continue;
     }
@@ -313,8 +333,16 @@ export type Checkpoint = {
   prev_count: number;
 };
 
-/** The two places where the next key can resume. So a key gives only the text from there, and costs
- * about the same whatever the length of the word is. */
+/**
+ * The two places where the next key can resume in O(1) per keystroke.
+ *
+ * Example (typing into Devanagari):
+ * - After `k` -> `क्`: `before_last` is before `k`, `end` is after `k`, `last_entry = entry("k")`.
+ * - Next key `h`: `next_text(map, last_entry, 'h')` exists (`kh`) -> resume at `before_last` so
+ *   `kh` is re-read as one token (`ख्`).
+ * - Next key `a`: no continuation from `k` -> resume at `end` so `k` stays settled and only `a`
+ *   is read with `prev = Vyanjana` (turning `क्` into `क`).
+ */
 export type Checkpoints = {
   /** before the last token */
   before_last: Checkpoint;

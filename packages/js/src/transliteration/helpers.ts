@@ -40,17 +40,25 @@ export const cp_at = (text: string, index: number): number => text.codePointAt(i
 /** UTF-16 code units taken by the code point */
 export const cp_width = (cp: number): number => (cp > 0xffff ? 2 : 1);
 
-// The last (at most 3) items read, a byte each, the last one the lowest: its kind and whether it is
-// a nuqta. What is written for an item between a brahmic and an `other` script depends on them.
+// Packed 24-bit history of the last (at most 3) items read, one byte per item (newest in bits 0..7):
+//   byte 2 (bits 16..23): 3rd-most-recent item
+//   byte 1 (bits  8..15): 2nd-most-recent item
+//   byte 0 (bits  0.. 7): most-recent item
+// Each item byte encodes `LIST_KIND_*` in bits 0..3 (`KIND_MASK`) and `NUQTA_BIT` in bit 4.
+// (Count is stored separately in `ctx.prev_count`, unlike Rust where it sits in byte 3 of a u32.)
 export const KIND_MASK = 0x0f;
 const NUQTA_BIT = 0x10;
 export const MAX_PREV_ITEMS = 3;
 
-/** The last items with one more */
 export const push_item = (items: number, kind: number, is_nuqta: boolean): number =>
   ((items << 8) & 0x00ffffff) | kind | (is_nuqta ? NUQTA_BIT : 0);
 
-/** The last item is a vyanjana, or the nuqta of one */
+/**
+ * The last item is a vyanjana, or a vyanjana followed by a nuqta (e.g. क़ = क + ़).
+ * Contrast with `(items & KIND_MASK) === LIST_KIND_VYANJANA`: a mAtrA attaches immediately after a
+ * bare vyanjana, whereas an inherent vowel (`Brahmic -> Other`) or delayed halant
+ * (`include_inherent_vowel`) still applies after `vyanjana + nuqta`.
+ */
 export const ends_with_vyanjana = (items: number): boolean =>
   (items & KIND_MASK) === LIST_KIND_VYANJANA ||
   (items & ((KIND_MASK << 8) | NUQTA_BIT)) === ((LIST_KIND_VYANJANA << 8) | NUQTA_BIT);

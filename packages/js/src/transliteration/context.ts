@@ -162,7 +162,9 @@ export function move_before_superscript(to: ScriptData, start: number, kind: num
  * @param has_next typing: longer keys start with this one, the context is kept while they can follow
  * @param ends_with_superscript typing: what is written for it ends with a Tamil-Extended
  * superscript, eg `RR` -> `ரூ²`. The context is kept, so that a Vedic svara typed next goes before it
- * @returns `true` when the item was written here
+ * @returns `true` when the item itself was already written here (in `Other -> Brahmic`, a
+ * vowel/mAtrA after a vyanjana is emitted as its mAtrA form here, so `step()` skips emitting the
+ * standalone vowel)
  */
 export function join(
   ctx: Ctx,

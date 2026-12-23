@@ -197,7 +197,11 @@ fn build_map(mut entries: Entries, krama_texts: &[&'static str], block: u32) -> 
     for c in " \n\r\t,!@?%".chars() {
         chars.add(c, SKIP_CHAR_TAG);
     }
-    // the entries that the one at `i` continues, from the shortest on
+    // Reconstruct trie transitions (`entry.next`) in a single O(n) pass over the sorted entries.
+    // `path` is a monotonic stack of open ancestor prefixes: popping until `entries[parent].text`
+    // equals `head` (entry text minus its last char) directly links each entry to its immediate
+    // parent without hash lookups, since lexicographic order guarantees a prefix always precedes
+    // all of its extensions.
     let mut path: Vec<usize> = Vec::new();
     for i in 0..entries.len() {
         let text = entries[i].text;
@@ -257,8 +261,13 @@ fn read_script(index: usize) -> ScriptData {
     let krama_index = KramaIndex::of(&krama_texts);
     let mut entries = Entries::new();
     read_entries(&mut entries, map, block);
-    // The entries which are what their text is in the krama texts are left out in the data: the
-    // kramas of more than one character...
+    // To keep `script_data.txt` small (~15 KB), the generator omits two kinds of entries that can
+    // be reconstructed losslessly here:
+    // 1. Multi-character krama texts (e.g. `kh`, `ai`) whose map entry simply points to their own
+    //    krama index — except vocalic r/l (`KRAMA_VOCALIC`) on scripts with flags `3`/`4` (like
+    //    Tamil, where ரு is two separate letters ர + ு, not vocalic ऋ).
+    // 2. Intermediate ancestor prefixes of longer entries (e.g. `a` before `ai`, or `kS` before
+    //    `kSh`), needed so the character-by-character trie walk can reach the longer entry.
     let add = |entries: &mut Entries, text: &'static str| {
         let krama = krama_index.get(text);
         let entry = Entry {

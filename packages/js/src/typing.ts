@@ -142,7 +142,6 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
   ctx.include_inherent_vowel = resolved_options.include_inherent_vowel;
   const aliases = TYPING_ALIASES[normalized_typing_lang];
 
-  /** Cleares all internal states and contexts */
   function clearContext() {
     last_time_ms = null;
     settled_input = '';
@@ -248,6 +247,11 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
 
     const from = checkpoint_for(ctx, checkpoints, typed.codePointAt(0)!);
     const { in_pos, out_pos } = from;
+    // Unlike Rust (which keeps one full `curr_input` string and indexes at `start.in_pos`), JS
+    // slices off the settled prefix into `settled_input` so `transliterate_typing` always runs on
+    // a tiny 1-2 token `curr_input`. Because `start === 0` in `curr_input` may now actually be
+    // mid-word, we remember whether the char right before `in_pos` was a word char (`starts_in_word`)
+    // so `is_om_only_at_word_start` still behaves identically.
     if (in_pos > 0) {
       if (is_om_only_at_word_start(ctx.from, ctx.to))
         ctx.starts_in_word = is_word_cp(
@@ -283,11 +287,8 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
 
     last_time_ms = curr_time_ms;
     return {
-      /** These number of characters need to be deleted from the current "app" input state */
       to_delete_chars_count,
-      /** These characters need to be added to the current "app" input state */
       diff_add_text,
-      /** Remaining internal context length (0 means context was cleared) */
       context_length
     };
   }

@@ -1148,22 +1148,32 @@ const JS_BRAHMIC_ALPHABET = (() => {
 const JS_BRAHMIC_ALPHABET_SET = new Set(JS_BRAHMIC_ALPHABET);
 
 /**
- * The JS package embeds the script data of all scripts in one compact module,
- * `src/script_data/index.ts` (gitignored there), so every build (ESM, CommonJS, UMD) has it
- * without a fetch or a dynamic import.
+ * Emits the compact script data shared by JS, Rust, and Go:
+ * - `packages/js/src/script_data/index.ts` (gitignored, bundled into ESM/CJS/UMD)
+ * - `packages/rust/src/generated/script_data.txt` (committed)
+ * - `packages/go/lipilekhika/data/script_data.txt` (committed)
  *
- * Layout optimizations (verified by generation-time assertions, decoded lazily per script):
- * - Positional delimited strings instead of repeated JSON object keys and array syntax
- * - `krama_kinds`, `krama_matra_idx`, `halant`, `nuqta`, `schwa_character`, and `script_id` are
- *   derived at decode time (zero bytes stored)
- * - Brahmic codepoints in each script's dominant 128-cp Unicode block are encoded as 1-byte
- *   (top 86 offsets) or 2-byte `~X` (remaining offsets) ASCII, turning 3/4-byte UTF-8 into 1 byte
- *   and aligning ISCII scripts so gzip/brotli deduplicate them across scripts
- * - `next` continuation strings are omitted (derived in O(n) from keys) and losslessly
- *   reconstructable ancestor prefixes in `text_to_krama_map` are omitted (rebuilt & re-sorted), as
- *   are the krama texts of more than one character (read as that krama, unless they are listed)
- * - `custom_script_chars_arr` is deduplicated onto its shared `typing_map_ref`, and the 7 shared
- *   typing maps are delta-encoded against their best subset parent
+ * `script_data.txt` line layout (43 lines total; decoders rely on exact line positions):
+ * - Line 0:     `JS_BRAHMIC_ALPHABET` (86 safe ASCII chars)
+ * - Line 1:     top 86 Brahmic block offsets (1-byte encoded as `alphabet[i]`)
+ * - Line 2:     remaining Brahmic block offsets (2-byte encoded as `~` + `alphabet[i]`)
+ * - Lines 3..:  one line per script in `script_list_obj` order (`flags baseHex tmIdx kramaStr mapStr`)
+ * - Next 7:     one line per shared typing map in sorted name order (`parentIdx deltaMapStr customStr`)
+ * - Remaining:  one line per custom option in `CustomOptionsInput` order (`from to rules`)
+ *
+ * Note: script/language lists, aliases, and Rust/Go enums are NOT in `script_data.txt`; they are
+ * generated as source code (`scripts.rs`, `custom_options.rs`, `script_list_gen.go`, and TS imports
+ * from `@lipilekhika/script-data/lang_list`).
+ *
+ * Compression techniques (all verified by assertions below, decoded lazily per script):
+ * - Derived metadata (`krama_kinds`, `krama_matra_idx`, `halant`, `nuqta`, `schwa_character`,
+ *   `script_id`) is omitted completely (zero bytes stored).
+ * - Brahmic chars in each script's dominant 128-cp block use 1-byte / 2-byte ASCII offsets,
+ *   turning 3/4-byte UTF-8 into 1 byte and aligning ISCII blocks for gzip/brotli.
+ * - Trie `next` edges, multi-char krama entries, and reconstructable ancestor prefixes are omitted
+ *   from `mapStr` and rebuilt on decode.
+ * - `custom_script_chars_arr` is attached to its shared typing map, and the 7 typing maps are
+ *   delta-encoded against their best subset parent.
  */
 function write_js_script_data() {
   const js_src = path.resolve(PACKAGES_DIR, 'js/src');
@@ -1306,7 +1316,9 @@ function write_js_script_data() {
     }
   }
 
-  // 2. Build the shared 1-byte (top 86) and 2-byte `~X` (remaining) Brahmic block-offset tables
+  // 2. Build the shared 1-byte (top 86) and 2-byte `~X` (remaining) Brahmic block-offset tables.
+  // Pick the 86 most frequent offsets across all scripts, then re-sort each bucket ascending for
+  // deterministic output and stable ASCII symbol assignment.
   const sortedByFreq = [...offsetFreq.entries()]
     .sort((a, b) => b[1] - a[1] || a[0] - b[0])
     .map(([off]) => off);
@@ -1318,6 +1330,8 @@ function write_js_script_data() {
   const offToAscii = new Map(topOffsets.map((off, i) => [off, JS_BRAHMIC_ALPHABET[i]]));
   const extToAscii = new Map(extOffsets.map((off, i) => [off, JS_BRAHMIC_ALPHABET[i]]));
 
+  // Encodes chars in `base..base+0x7f` via the 1-byte/2-byte offset tables; any literal char that
+  // collides with `~`, `` ` ``, or the offset alphabet is escaped with a leading `` ` ``.
   const encodeBrahmicText = (text: string, base: number): string => {
     let out = '';
     for (const ch of text) {
@@ -1440,7 +1454,8 @@ function write_js_script_data() {
   for (const name of tmNames) {
     const entries = typingMaps[name];
     const myKeys = tmEntryKeyMaps.get(name)!;
-    // Choose a strict-subset parent (fewer entries, or same size + lexicographically smaller) with smallest delta
+    // Choose a strict-subset parent (fewer entries, or same size + lexicographically smaller) with
+    // the smallest delta; the strict size/name tie-breaker guarantees an acyclic parent chain.
     let bestParent = '';
     let bestDelta: TypingTextToKramaMapEntry[] = entries;
     for (const cand of tmNames) {
@@ -1629,7 +1644,8 @@ async function copy_script_data_json() {
     } else {
       fs.writeFileSync(target + '/script_list.json', JSON.stringify(script_list_data, null, 2));
     }
-    // Generate the committed binary artifacts from the JSON copied above.
+    // Generate the committed Rust source files (`src/scripts.rs`, `src/custom_options.rs`) from the
+    // JSON copied above.
     if (cmd) {
       try {
         execSync(cmd, { stdio: 'inherit', cwd });

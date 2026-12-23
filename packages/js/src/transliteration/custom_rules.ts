@@ -10,7 +10,11 @@ const krama_at = (ctx: Ctx, index: number): number =>
     ? -1
     : find_krama(ctx.from, String.fromCodePoint(cp_at(ctx.text, index)));
 
-/** Writes `texts` in place of the last `count` pieces of the output */
+/**
+ * Rolls back the last `count` emitted pieces in `output.units` and writes `texts` in their place.
+ * (`output.pieces` records the starting UTF-16 offset of each emitted piece so rollback works
+ * regardless of each piece's UTF-16 length.)
+ */
 function replace_last_pieces(count: number, texts: string[]) {
   output.at = output.pieces!.splice(-count)[0] ?? output.at;
   texts.forEach(put_text);

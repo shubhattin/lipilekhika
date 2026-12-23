@@ -188,7 +188,12 @@ impl ScriptData {
             .get_or_init(|| Box::new(UsualChars::of(self)))
     }
 
-    /// The kramas in the encoding `E`
+    /// The kramas in the encoding `E`.
+    ///
+    /// In the canonical krama layout (`1..=44`), every svara sits at an odd index `i` and its
+    /// corresponding mAtrA sits at `i + 1`. When a script writes a short and long vowel identically
+    /// (so `krama_texts[i] == krama_texts[i - 2]`, e.g. Devanagari short `e`/`o` reusing `E`/`O`),
+    /// `after_vyanjana` points back to the earlier mAtrA at `i - 1` (`(i + 1) - 2`).
     pub(crate) fn make_kramas<E: Encoding>(&self) -> Vec<Krama<E::Unit>> {
         let kramas = self.krama_texts.iter().enumerate().map(|(i, &text)| {
             let is_svara = self.krama_kind(i as i16) == ListKind::Svara;

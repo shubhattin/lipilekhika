@@ -23,14 +23,16 @@ function skip_vedic_svaras(text: string, index: number): number {
 }
 
 /**
- * The match `match_index`, which ends at `ctx.pos`, followed by a superscript that comes after a
- * halant or a mAtrA and Vedic svaras, as the writer puts them before it:
+ * Peeks ahead past an intervening halant/mAtrA and Vedic svaras to find a trailing superscript
+ * belonging to `match_index` (which currently ends at `ctx.pos`):
  * `[halant | mAtrA | mAtrA mAtrA]? svara* superscript`
  *
- * eg. க்² (ख्), கி⁴ (घि), கொ⁴ (घो as ெ + ா), க॒॑⁴ (घ॒॑), க்॒² (ख्॒), கி॒⁴ (घि॒), ரு॒॑² (ऋ॒॑)
+ * Examples: க்² (ख्), கி⁴ (घि), கொ⁴ (घो as ெ + ா), க॒॑⁴ (घ॒॑), க்॒² (ख्॒), கி॒⁴ (घि॒), ரு॒॑² (ऋ॒॑)
  *
- * In the match the superscript takes the place of these, which are read next. It is then skipped
- * (`ctx.skipped_superscript`).
+ * Key trick: `ctx.pos` is **not** moved past the halant/mAtrA/svaras. Only the superscript's index
+ * is stored in `ctx.skipped_superscript`, so the consonant+superscript is emitted now, the next
+ * iteration reads the halant/mAtrA/svaras normally, and `step` / `ta_ext_walk` skips that
+ * superscript when `ctx.pos` reaches it.
  *
  * @returns index in the map of the match with the superscript, `-1` if this is not the case
  */
@@ -40,7 +42,7 @@ function match_with_later_superscript(ctx: Ctx, match_index: number): number {
   let sign_cp = cp_at(text, index);
   if (sign_cp !== -1 && String.fromCodePoint(sign_cp) === from.halant) index += cp_width(sign_cp);
   else
-    // (twice: mAtrA duplicates like O = E + A in gEA (or gO as visible when))
+    // Up to 2 mAtrA code points for split/two-part vowel signs (e.g. கொ⁴ = க + ெ + ா + ⁴)
     for (let i = 0; i < 2 && is_matra_cp(from, sign_cp); i++) {
       index += cp_width(sign_cp);
       sign_cp = cp_at(text, index);
@@ -51,8 +53,10 @@ function match_with_later_superscript(ctx: Ctx, match_index: number): number {
   if (
     index === pos ||
     !is_superscript(superscript) ||
-    // no superscript is being skipped, or (with only svaras in between) the skipped one
-    // is inside this match: the ² of க்² in க்²ரு॑² (खृ॑)
+    // Why overwriting `skipped_superscript` is allowed when `!has_sign && skipped_superscript < pos`:
+    // in `க்²ரு॑²` (`खृ॑`), `க்²` set `skipped_superscript` to the first `²`. On the next token
+    // (`்ரு²`), `ta_ext_walk` already stepped past that first `²` (`skipped_superscript < pos`),
+    // matched `்ரு`, and now only the Vedic svara `॑` (`!has_sign`) precedes the second `²`.
     (skipped_superscript !== -1 && (has_sign || skipped_superscript >= pos))
   )
     return -1;
@@ -98,8 +102,9 @@ function split_before_halant_matra(ctx: Ctx, matched_text: string): number {
 /**
  * Follows the map from its text `match_index` to the longest text, and moves `ctx.pos` with it.
  *
- * A superscript which was read with the match before (`ctx.skipped_superscript`) is left out of the
- * text: க்⁴ரு² -> ghR
+ * A superscript already consumed by the previous token (`ctx.skipped_superscript`) is skipped
+ * mid-walk so compound signs written across it still match: e.g. in `க்⁴ரு²` (`ghR`), `க⁴`
+ * consumed `⁴`, and this walk reads `்` + (skips `⁴`) + `ரு²` as the mAtrA `்ரு²` (`ृ`).
  *
  * @returns index in the map, `-1` if no match
  */
@@ -108,6 +113,8 @@ export function ta_ext_walk(ctx: Ctx, match_index: number): number {
   while (true) {
     let cp = cp_at(text, ctx.pos);
     if (ctx.skipped_superscript !== -1 && is_superscript(cp)) {
+      // Skip if this is the already-consumed superscript; otherwise it is a new superscript
+      // belonging to this match (e.g. the ending `²` of `்ரு²`), so advance the trie with it.
       if (ctx.pos !== ctx.skipped_superscript) match_index = next_text(map, match_index, cp);
       if (match_index === -1) return -1;
       cp = cp_at(text, ++ctx.pos);

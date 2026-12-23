@@ -48,7 +48,7 @@ func (r *Run) matchWithLaterSuperscript(entry *scriptdata.Entry) *scriptdata.Ent
 	from, pos := r.Config.from, r.pos
 	isHalant := func(ch rune) bool { return from.KramaOfChar(ch) == scriptdata.KramaHalant }
 	isMatra := func(ch rune) bool { return scriptdata.KindOfKrama(from.KramaOfChar(ch)) == kindMatra }
-	// (a mAtrA twice: duplicates like O = E + A in gEA (or gO as visible when))
+	// Up to 2 mAtrA runes for split/two-part vowel signs (e.g. கொ⁴ = க + ெ + ா + ⁴)
 	if !r.skipChar(&pos, isHalant) && r.skipChar(&pos, isMatra) {
 		r.skipChar(&pos, isMatra)
 	}

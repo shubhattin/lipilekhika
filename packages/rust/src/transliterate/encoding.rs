@@ -107,12 +107,13 @@ impl Encoding for Utf8 {
 
     #[inline(always)]
     fn usual_char(units: &[u8], pos: usize, block: Block) -> UsualChar {
-        // the 4 bytes from it on
+        // Load 4 bytes starting at `pos` as a little-endian u32 `[b0, b1, b2, b3]` so we can
+        // classify ASCII (1 byte) or a 3-byte Brahmic block char without UTF-8 branch chains.
         let units = if let Some(&[a, b, c, d]) = units.get(pos..pos + 4) {
             u32::from_le_bytes([a, b, c, d])
         } else if pos < units.len() {
             cold();
-            // (at the end of the text there are less)
+            // Near the end of the slice (< 4 bytes left): assemble up to 3 bytes safely.
             let at = |i| {
                 units
                     .get(pos + i)
@@ -123,6 +124,11 @@ impl Encoding for Utf8 {
             cold();
             return UsualChar::END;
         };
+        // See `BLOCK_KEY_MASK` in `usual_chars.rs` for the UTF-8 bit layout:
+        // - `is_block` checks `b0` (all 8 bits) and `b1` (bits 1..=5) against `block.key`.
+        // - `place` reconstructs the 7-bit offset `cp & 0x7F` inside the 128-char block:
+        //     bit 6 of `cp` is bit 0 of `b1` (bit 8 of `units`), shifted right by 2 -> bit 6 (`0x40`)
+        //     bits 0..=5 of `cp` are bits 0..=5 of `b2` (bits 16..=21 of `units`) -> `0x3f`
         let is_block = units & BLOCK_KEY_MASK == block.key;
         let place = (units >> 2 & 0x40) | (units >> 16 & 0x3f);
         let first = units & 0xff;

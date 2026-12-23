@@ -234,22 +234,29 @@ const decode_script_data = (script_name: script_list_type): ScriptData => {
     if (text.length === 1) single_units[i] = text.charCodeAt(0);
     if (!is_brahmic) return;
     krama_kinds[i] = brahmic_krama_kind(i);
-    // (a short and a long vowel written the same have the mAtrA of the short one)
+    // In the canonical layout (`1..=44`), every svara sits at an odd index `i` with its mAtrA at
+    // `i + 1`. When a script writes a short and long vowel identically (`text === krama_texts[i - 2]`,
+    // e.g. Devanagari short `e`/`o` reusing `E`/`O`), point to the earlier mAtrA at `i - 1`.
     if (krama_kinds[i] === LIST_KIND_SVARA)
       krama_matra_idx[i] = i >= 3 && text === krama_texts[i - 2] ? i - 1 : i + 1;
   });
 
   const entries = decode_entries(map_data, base);
   const texts = new Set(entries.map(([text]) => text));
-  // The krama texts of more than one character are only in the data if they are read as something
-  // else. (Tamil ரு is ர + ு, not the vocalic r.)
+  // To keep the embedded script data compact (~16 KB), the generator omits two kinds of entries
+  // that are reconstructed losslessly here:
+  // 1. Multi-character krama texts (e.g. `kh`, `ai`) that simply map to their own krama index
+  //    (except vocalic r/l on scripts with flags > 2 like Tamil, where ரு is ர + ு, not ऋ).
   krama_texts.forEach((text, i) => {
     if (prefix_of(text) === '' || texts.has(text)) return;
     if (Number(flags) > 2 && i >= KRAMA_VOCALIC_START && i <= KRAMA_SVARA_MATRA_END) return;
     texts.add(text);
     entries.push([text, [i], LIST_KIND_NONE, -1]);
   });
-  // The same for the starts of longer texts. (The loop goes on to the ones it adds.)
+  // 2. Intermediate ancestor prefixes of longer entries (e.g. `kS` before `kSh`), needed so the
+  //    character-by-character trie walk can reach them. Note: iterating `entries` while pushing
+  //    new prefixes intentionally visits newly added prefixes too, walking all the way down to
+  //    length 1.
   for (const [text] of entries) {
     const prefix = prefix_of(text);
     if (prefix === '' || texts.has(prefix)) continue;

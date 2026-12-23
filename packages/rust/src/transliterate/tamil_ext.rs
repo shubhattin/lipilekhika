@@ -23,21 +23,23 @@ impl<E: Encoding> Run<'_, E> {
         E::char_at(self.text, *pos).filter(|&c| is_superscript(Some(c)))
     }
 
-    /// The match `index`, which ends at `pos`, followed by a superscript that comes after a
-    /// halant or a mAtrA and Vedic svaras, as the writer puts them before it:
+    /// Peeks ahead past an intervening halant/mAtrA and Vedic svaras to find a trailing superscript
+    /// belonging to the match `index` (which currently ends at `self.pos`):
     ///   `[halant | mAtrA | mAtrA mAtrA]? svara* superscript`
     ///
-    /// eg. க்² (ख्), கி⁴ (घि), கொ⁴ (घो as ெ + ா), க॒॑⁴ (घ॒॑), க்॒² (ख्॒), கி॒⁴ (घि॒), ரு॒॑² (ऋ॒॑).
+    /// Examples: க்² (ख्), கி⁴ (घि), கொ⁴ (घो as ெ + ா), க॒॑⁴ (घ॒॑), க்॒² (ख्॒), கி॒⁴ (घि॒), ரு॒॑² (ऋ॒॑).
     ///
-    /// In the match the superscript takes the place of these, which are read next. It is then
-    /// skipped (`skipped_superscript`).
+    /// Key trick: `self.pos` is **not** advanced past the halant/mAtrA/svaras! Only the superscript's
+    /// position is recorded in `self.skipped_superscript`, so the consonant+superscript is emitted
+    /// now, the next iteration reads the halant/mAtrA/svaras normally, and when `read()` or
+    /// `ta_ext_walk()` reaches `skipped_superscript`, it skips that already-consumed superscript.
     ///
-    /// Returns the index in the map of the match with the superscript
+    /// Returns the index in the map of the match with the superscript.
     fn match_with_later_superscript(&mut self, index: usize) -> Option<usize> {
         let from = self.config.from;
         let mut pos = self.pos;
         if self.take_char(&mut pos, |c| from.is_halant(c)).is_none() {
-            // (twice: mAtrA duplicates like O = E + A in gEA (or gO as visible when))
+            // Up to 2 mAtrA code points for split/two-part vowel signs (e.g. கொ⁴ = க + ெ + ா + ⁴)
             let is_matra = |c: char| from.krama_kind(from.krama_of_char(c)) == ListKind::Matra;
             for _ in 0..2 {
                 self.take_char(&mut pos, is_matra);
@@ -45,8 +47,11 @@ impl<E: Encoding> Run<'_, E> {
         }
         let has_sign = pos > self.pos;
         let superscript = self.superscript_after_svaras(&mut pos)?;
-        // no superscript is being skipped, or (with only svaras in between) the skipped one is
-        // inside this match: the ² of க்² in க்²ரு॑² (खृ॑)
+        // Why `can_skip` allows overwriting `skipped_superscript` when `!has_sign && skipped < self.pos`:
+        // in `க்²ரு॑²` (`खृ॑`), `க்²` first set `skipped_superscript` to the first `²`. On the next
+        // token (`்ரு²`), `ta_ext_walk` already stepped past that first `²` (`skipped < self.pos`),
+        // matched `்ரு`, and now only the Vedic svara `॑` (`!has_sign`) separates it from the
+        // second `²`. Since the first `²` is already behind `self.pos`, it is safe to overwrite.
         let can_skip = match self.skipped_superscript {
             Some(skipped) => !has_sign && skipped < self.pos,
             None => true,
@@ -97,8 +102,9 @@ impl<E: Encoding> Run<'_, E> {
 
     /// Follows the map from its text `index` to the longest text, and moves `pos` with it.
     ///
-    /// A superscript which was read with the match before (`skipped_superscript`) is left out of
-    /// the text: க்⁴ரு² -> ghR
+    /// A superscript that was already consumed by the previous token (`skipped_superscript`) is
+    /// skipped mid-walk so compound signs written across it still match: e.g. in `க்⁴ரு²` (`ghR`),
+    /// `க⁴` consumed `⁴`, and this walk reads `்` + (skips `⁴`) + `ரு²` as the mAtrA `்ரு²` (`ृ`).
     pub(super) fn ta_ext_walk(&mut self, mut index: usize) -> Option<usize> {
         let entries = &self.config.map.entries;
         loop {
@@ -106,6 +112,8 @@ impl<E: Encoding> Run<'_, E> {
             if self.skipped_superscript.is_some()
                 && let Some(superscript) = next.filter(|&c| is_superscript(Some(c)))
             {
+                // If this is the exact superscript already consumed earlier, ignore it; if it is a
+                // different superscript (e.g. the ending `²` of `்ரு²`), advance the trie with it.
                 if self.skipped_superscript != Some(self.pos) {
                     index = entries[index].next(superscript)?;
                 }

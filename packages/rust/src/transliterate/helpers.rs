@@ -19,9 +19,16 @@ const VYANJANA: u32 = ListKind::Vyanjana as u32;
 const NUQTA_BIT: u32 = 0x10;
 const COUNT_SHIFT: u32 = 24;
 
-/// The last (at most 3) items read, a byte each, the last one the lowest: its kind and whether it
-/// is a nuqta. What is written for an item between a brahmic and an `other` script depends on them.
-/// The highest byte is how many they are. (It is one number: a copy of it is one load and store.)
+/// Packed 32-bit history of the last (at most 3) items read, stored in one integer so copying it
+/// into/out of a `Checkpoint` is a single register move:
+///
+///   byte 3 (bits 24..31): count (0..=3) — typing clears external context when this is 0
+///   byte 2 (bits 16..23): 3rd-most-recent item
+///   byte 1 (bits  8..15): 2nd-most-recent item
+///   byte 0 (bits  0.. 7): most-recent item
+///
+/// Each item byte encodes: `ListKind` in bits 0..=3 (`KIND_MASK`), and `NUQTA_BIT` in bit 4.
+/// Pushing a new item shifts the 3 item bytes left by 8 and inserts the new byte at bits 0..=7.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PrevItems(u32);
 
@@ -45,7 +52,11 @@ impl PrevItems {
         self.0 & KIND_MASK == VYANJANA
     }
 
-    /// The last item is a vyanjana, or the nuqta of one
+    /// The last item is a vyanjana, or a vyanjana followed by a nuqta (e.g. क़ = क + ़).
+    ///
+    /// Contrast with `last_is_vyanjana`: a mAtrA attaches immediately after a bare vyanjana, while
+    /// an inherent vowel (`Brahmic -> Other`) or delayed halant (`include_inherent_vowel`) still
+    /// applies after `vyanjana + nuqta`.
     pub fn ends_with_vyanjana(self) -> bool {
         self.last_is_vyanjana()
             || self.0 & (KIND_MASK << 8 | NUQTA_BIT) == VYANJANA << 8 | NUQTA_BIT

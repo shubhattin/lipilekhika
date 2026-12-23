@@ -22,7 +22,7 @@ const is_for_script = (
 ): boolean => type === 'all' || type === script_type || !!names?.includes(script_name);
 
 /**
- * Returns the active custom options to applied based on the `from` and `to` script information
+ * Returns the active custom options to be applied based on the `from` and `to` script information
  */
 export const get_active_custom_options = (
   from: ScriptData,

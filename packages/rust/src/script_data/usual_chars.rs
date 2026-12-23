@@ -14,8 +14,15 @@ use alloc::vec::Vec;
 /// The index of a character without one in [`UsualChars::items`]
 pub const NO_INDEX: usize = 256;
 
-// Bits 0..8 and 8..16 of an item: the indexes of two characters that continue it (a longer text of
-// the map), `0` none. (`0` is the index of NUL, which is always `SLOW`.)
+// Packed 32-bit action entry layout (`UsualChars::items` and `entry_items`):
+//
+//   bits  0..8  : `next_0` index (0..=255) of 1st continuation char in the map, or 0 = none
+//   bits  8..16 : `next_1` index (0..=255) of 2nd continuation char in the map, or 0 = none
+//   bits 16..24 : target krama index (0..=116) to emit
+//   bits 24..30 : flags (see constants below)
+//
+// Why `0` means "no continuation": ASCII NUL (`0`) is always marked `SLOW`, and `follow_usual`
+// bails out if `next.index == 0`, so an actual NUL byte can never falsely match an empty slot.
 const NEXT_1_SHIFT: u32 = 8;
 /// The krama that is written
 pub const KRAMA_SHIFT: u32 = 16;
@@ -23,7 +30,12 @@ pub const KRAMA_SHIFT: u32 = 16;
 /// inherent vowel to an `other` script, the halant to a brahmic one)
 pub const TAKES_JOINER: u32 = 1 << 24;
 pub const IS_VYANJANA: u32 = 1 << 25;
-/// A character without an index can continue this one. The bit is `NO_INDEX << 18`.
+/// A character without an index (`NO_INDEX = 256`) can continue this entry (e.g. a non-ASCII
+/// diacritic or character outside the script's 128-char block).
+///
+/// Branchless trick: `NO_INDEX` is `1 << 8` (`256`), so shifting `next.index << 18` produces
+/// `1 << 26 == NEXT_NO_INDEX` iff `next.index == NO_INDEX`, and `0` at bit 26 for all `0..=255`.
+/// This lets `read_usual` check `SLOW`, `IS_ASCII_DIGIT`, and `NEXT_NO_INDEX` in a single mask.
 pub const NEXT_NO_INDEX: u32 = 1 << 26;
 /// An ASCII digit (kept as it is when the native numerals are off)
 pub const IS_ASCII_DIGIT: u32 = 1 << 27;
@@ -64,8 +76,18 @@ pub fn continues(item: u32, next: usize) -> bool {
     (next == item & 0xff) | (next == item >> NEXT_1_SHIFT & 0xff)
 }
 
-/// The first byte and the bits of the second one which are the same in a block of 128 characters
-/// of 3 bytes
+/// Mask for checking whether a little-endian 4-byte UTF-8 load `[b0, b1, b2, b3]` belongs to a
+/// specific 128-codepoint BMP Brahmic block (`U+0800..=U+D7FF`, always 3-byte UTF-8).
+///
+/// For any 3-byte UTF-8 char `cp` in block `block_id = cp >> 7`:
+///   - `b0` = `1110_xxxx` = `0xE0 | (block_id >> 5)`         (all 8 bits fixed -> mask `0xFF`)
+///   - `b1` = `10xx_xxxx` = `0x80 | ((block_id << 1) & 0x3E) | ((cp >> 6) & 1)`
+///     Because input is valid UTF-8, `b0 = 1110_xxxx` already guarantees `b1`'s top bits are `10`.
+///     Bits 1..=5 (`0x3E`) identify the block; bit 0 is bit 6 of `cp` (lower/upper 64 chars of the
+///     block) and varies freely, so it is masked out.
+///   - `b2` = `10xx_xxxx` holds bits 0..=5 of `cp` (varies freely -> mask `0x00`).
+///
+/// Hence little-endian mask `0x00_00_3E_FF` (`0x3eff`) tests block membership in one `AND` + `CMP`.
 pub const BLOCK_KEY_MASK: u32 = 0x3eff;
 
 impl UsualChars {
@@ -135,7 +157,15 @@ fn index_of(c: char, block_id: u32) -> usize {
     }
 }
 
-/// The item of an entry, and the entries that its two characters lead to
+/// The item of an entry, and the entries that its two characters lead to.
+///
+/// Any entry that cannot be emitted in one step by `read_usual` gets the `SLOW` bit so the hot
+/// loop hands off to `Run::step`:
+/// - multi-krama entries or prefix-only entries (no single krama)
+/// - multi-char ॐ (e.g. `AUM`/`oṃ`): may need word-start or vowel-retraction checks
+/// - entries whose explicit `kind` overrides the default krama kind
+/// - entries with >2 continuation chars (only 2 fit in bits 0..16; `entry_items` still stores
+///   the first two so `follow_usual` only needs 2 targets)
 fn entry_item(script_data: &ScriptData, entry: &Entry, block_id: u32) -> (u32, [u16; 2]) {
     let mut item = match entry.krama {
         // ॐ (0) after a vyanjana or inside a word is not read as ॐ

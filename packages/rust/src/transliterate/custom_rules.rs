@@ -55,7 +55,11 @@ impl<E: Encoding> Run<'_, E> {
         }
     }
 
-    /// Whether the text that was written last is `krama` (the first one with its text)
+    /// Whether the text that was written last is `krama`.
+    ///
+    /// Checks `first_with_text() == Some(krama)` because multiple kramas can share the same output
+    /// text in a script (e.g. short/long `e` in Devanagari), and `DirectReplace` rules identify
+    /// pieces by the canonical first krama index for that text.
     fn last_piece_is(&self, krama: i16) -> bool {
         let to = self.config.to;
         let text = to.krama_text(krama);
@@ -65,7 +69,9 @@ impl<E: Encoding> Run<'_, E> {
         }) && first_with_text() == Some(krama as usize)
     }
 
-    /// Writes the texts of `krama` in place of the last `count` pieces of the output
+    /// Truncates the last `count` emitted pieces from `self.out` and writes `krama` in their place.
+    /// (`self.pieces` stores the starting unit offset of every emitted piece so rollback works
+    /// regardless of each piece's UTF-8/UTF-16 length.)
     fn replace_last_pieces(&mut self, count: usize, krama: &[i16]) {
         let kept = self.pieces.len().saturating_sub(count);
         if let Some(&start) = self.pieces.get(kept) {

@@ -40,8 +40,16 @@ export const NO_INDEX = 256;
 export const index_of = (cp: number, block_id: number): number =>
   cp < 0x80 ? cp : cp >> 7 === block_id ? (cp & 0x7f) | 0x80 : NO_INDEX;
 
-// Bits 0..8 and 8..16 of an item: the indexes of two characters that continue it (a longer text of
-// the map), `0` none. (`0` is the index of NUL: after it a text just takes the general step.)
+// Packed 32-bit action entry layout (`items` and `entry_items`):
+//
+//   bits  0..8  : `next_0` index (0..=255) of 1st continuation char in the map, or 0 = none
+//   bits  8..16 : `next_1` index (0..=255) of 2nd continuation char in the map, or 0 = none
+//   bits 16..24 : target krama index (0..=116) to emit
+//   bits 24..30 : flags (see constants below)
+//
+// Why `0` means "no continuation": ASCII NUL (`0`) is always marked `SLOW`, and the loop in
+// `transliterate_usual` breaks if `next === 0`, so a NUL in input never falsely matches an empty
+// continuation slot.
 export const NEXT_1_SHIFT = 8;
 /** The krama that is written */
 export const KRAMA_SHIFT = 16;
@@ -49,7 +57,12 @@ export const KRAMA_SHIFT = 16;
  * inherent vowel to an `other` script, the halant to a brahmic one) */
 export const TAKES_JOINER = 1 << 24;
 export const IS_VYANJANA = 1 << 25;
-/** A character without an index can continue this one. The bit is `NO_INDEX << 18`. */
+/** A character without an index (`NO_INDEX = 256`) can continue this entry (e.g. a combining mark
+ * or out-of-block char).
+ *
+ * Branchless trick: `NO_INDEX` is `1 << 8` (`256`), so `(next_index << 18) & NEXT_NO_INDEX` is
+ * `1 << 26` iff `next_index === NO_INDEX`, and `0` for every indexed char `0..=255`. That lets
+ * `transliterate_usual` test `SLOW`, `IS_ASCII_DIGIT`, and `NEXT_NO_INDEX` in a single bitmask. */
 export const NEXT_NO_INDEX = 1 << 26;
 /** An ASCII digit (kept as it is when the native numerals are off) */
 export const IS_ASCII_DIGIT = 1 << 27;

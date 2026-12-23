@@ -162,7 +162,15 @@ struct Checkpoint {
     prev: PrevItems,
 }
 
-/// The two places where the next key can resume
+/// The two places where the next key can resume in O(1) per keystroke.
+///
+/// Example (typing into Devanagari):
+/// - After `k` -> `क्`: `before_last` is at `0` (before `k`), `end` is at `1` (after `k`),
+///   `last_entry = entry("k")`.
+/// - Next key `h`: `entry("k").next('h')` exists (`kh`), so we resume at `before_last` (`0`) and
+///   re-read `kh` as a single token (`ख्`).
+/// - Next key `a`: `entry("k").next('a')` does NOT exist, so we resume at `end` (`1`), keeping
+///   `k` settled and only reading `a` with `prev = Vyanjana` (turning `क्` into `क`).
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Checkpoints {
     /// before the last token
@@ -370,7 +378,9 @@ impl<'a, E: Encoding> Run<'a, E> {
     /// inherent vowel, the halant, or the item itself as its mAtrA), then adds the item to the
     /// context.
     ///
-    /// Returns `true` when the item was written here
+    /// Returns `true` when the item itself was already written here (in `Other -> Brahmic`, a
+    /// vowel/mAtrA following a vyanjana is emitted as its mAtrA form here, so `write()` skips
+    /// emitting the standalone vowel).
     #[inline(always)]
     fn join(&mut self, item: &Item) -> bool {
         let config = self.config;
@@ -620,7 +630,16 @@ impl<'a, E: Encoding> Run<'a, E> {
         (next.index != usual::NO_INDEX || end == units.len()).then_some((item, end))
     }
 
-    /// Reads the usual characters from `pos` on, up to one that is left to [`Self::step`]
+    /// Reads the usual characters from `pos` on, up to one that is left to [`Self::step`].
+    ///
+    /// Why this is fast:
+    /// - `self.out` is temporarily moved into local raw pointers `(at, limit)` so the hot loop
+    ///   keeps the write cursor in registers instead of spilling `&mut Vec` to memory.
+    /// - Each step guarantees `ROOM` spare units ahead, so writing a joiner + krama is 1-2 fixed
+    ///   unaligned stores (`put_units`) with no per-byte bounds checks.
+    /// - Only `after_vyanjana` is tracked here (not full `PrevItems`), because every case needing
+    ///   deeper history (e.g. `nuqta`, custom rules, typing context length) either disables this
+    ///   loop or has the `SLOW` bit set in `UsualChars`.
     #[inline(never)]
     fn read_usual<const HAS_CONTEXT: bool>(&mut self) {
         let config = self.config;
@@ -656,6 +675,9 @@ impl<'a, E: Encoding> Run<'a, E> {
                 if HAS_CONTEXT && after_vyanjana && item & usual::IS_VOWEL_KEY != 0 {
                     krama = kramas.get_unchecked(usize::from(krama.after_vyanjana));
                 }
+                // Branchless bailout check: `next.index == NO_INDEX (256)` sets `NEXT_NO_INDEX`
+                // (`1 << 26`), catching entries that have a non-indexed continuation (e.g. a
+                // combining mark or out-of-block char) together with `SLOW` and `IS_ASCII_DIGIT`.
                 let next_bits = (next.index as u32) << 18 & usual::NEXT_NO_INDEX;
                 if item & (slow_bits | next_bits) != 0
                     || (E::HAS_LONG_KRAMAS && usize::from(krama.len) > TEXT_UNITS)
@@ -667,8 +689,9 @@ impl<'a, E: Encoding> Run<'a, E> {
                     (at, limit) = make_room(&mut buffer);
                 }
                 if HAS_CONTEXT {
-                    // (always stored, only the length depends on the condition: there is no branch
-                    // to mispredict)
+                    // Branchless joiner write: always store `joiner.units` speculatively into the
+                    // spare `ROOM` space, and only advance `at` when `takes_joiner` is true (if
+                    // false, the write right below overwrites it). Cuts branch misses by ~60%.
                     put_units(at, joiner.units);
                     let takes_joiner = after_vyanjana & (item & usual::TAKES_JOINER != 0);
                     at = at.add(if takes_joiner { joiner.len.into() } else { 0 });
@@ -680,6 +703,9 @@ impl<'a, E: Encoding> Run<'a, E> {
                 } else {
                     put_units(at, krama.units);
                     at = at.add(krama.len.into());
+                    // A Tamil-Extended superscript was just written: break after advancing `pos`
+                    // so the next char (if a halant/mAtrA/Vedic svara) goes through `step`, which
+                    // rotates it before this superscript via `move_before_superscript`.
                     if krama.ends_with_superscript {
                         pos = end;
                         break;
@@ -691,6 +717,8 @@ impl<'a, E: Encoding> Run<'a, E> {
             buffer.set_len(at.offset_from(buffer.as_ptr()) as usize);
         }
         self.out = buffer;
+        // Re-sync `self.prev` from `after_vyanjana` only if this loop actually consumed input
+        // (otherwise preserve whatever richer state, such as `vyanjana + nuqta`, `step` left).
         if pos != self.pos {
             self.pos = pos;
             self.prev.clear();
