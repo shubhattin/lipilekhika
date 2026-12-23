@@ -1,81 +1,62 @@
 package scriptdata
 
-import (
-	"fmt"
-	"sync"
+import "sync"
 
-	embedded "github.com/shubhattin/lipilekhika/packages/go/lipilekhika/data"
-)
+// ScriptListData are the names of the scripts and languages.
+type ScriptListData struct {
+	Scripts             []string
+	Langs               []string
+	LangScriptMap       map[string]string
+	ScriptAlternatesMap map[string]string
+}
 
 var (
-	lipiDataOnce sync.Once
-	lipiData     *loadedLipiData
-	lipiDataErr  error
-
-	scriptListOnce sync.Once
-	scriptListData ScriptListData
+	scriptList = generatedScriptListData()
+	// script name -> index in scriptList.Scripts
+	scriptIndexes = func() map[string]int {
+		indexes := make(map[string]int, len(scriptList.Scripts))
+		for i, name := range scriptList.Scripts {
+			indexes[name] = i
+		}
+		return indexes
+	}()
+	scripts = make([]struct {
+		once sync.Once
+		data *ScriptData
+	}, len(scriptList.Scripts))
+	typingMaps [typingMapCount + 1]struct {
+		once sync.Once
+		data *TypingMap
+	}
 )
 
-func loadLipiData() (*loadedLipiData, error) {
-	lipiDataOnce.Do(func() {
-		lipiData, lipiDataErr = loadLipiDataBin(embedded.LipiDataBin)
-	})
-	return lipiData, lipiDataErr
+func scriptOf(index int) *ScriptData {
+	script := &scripts[index]
+	script.once.Do(func() { script.data = readScript(index) })
+	return script.data
 }
 
-// GetScriptData returns the (shared, read-only) script data for a script/lang name.
+// GetScriptData returns the (shared, read-only) data of a script by its name, or the name of a language
+// or an alias. It is decoded on its first use.
 func GetScriptData(name string) (*ScriptData, error) {
-	loaded, err := loadLipiData()
-	if err != nil {
-		return nil, err
-	}
 	// (a script name, the usual case)
-	if data, ok := loaded.scripts[name]; ok {
-		return data, nil
-	}
-	normalized, err := GetNormalizedScriptName(name)
-	if err != nil {
-		return nil, err
-	}
-	data, ok := loaded.scripts[normalized]
+	index, ok := scriptIndexes[name]
 	if !ok {
-		return nil, fmt.Errorf("script %q not found after normalization", normalized)
+		normalized, err := GetNormalizedScriptName(name)
+		if err != nil {
+			return nil, err
+		}
+		index = scriptIndexes[normalized]
 	}
-	return data, nil
+	return scriptOf(index), nil
 }
 
-func MustGetScriptData(name string) *ScriptData {
-	out, err := GetScriptData(name)
-	if err != nil {
-		panic(err)
-	}
-	return out
+// TypingMap returns the typing map of the script (with no keys for Normal), built on its first use: only
+// typing and the options with the typing characters read it.
+func (s *ScriptData) TypingMap() *TypingMap {
+	typingMap := &typingMaps[s.typingMap+1]
+	typingMap.once.Do(func() { typingMap.data = readTypingMap(s.typingMap) })
+	return typingMap.data
 }
 
-func GetScriptListData() (ScriptListData, error) {
-	scriptListOnce.Do(func() {
-		scriptListData = generatedScriptListData()
-	})
-	return scriptListData, nil
-}
-
-func MustGetScriptListData() ScriptListData {
-	out, _ := GetScriptListData()
-	return out
-}
-
-func GetCustomOptionsMap() (map[string]CustomOption, error) {
-	loaded, err := loadLipiData()
-	if err != nil {
-		return nil, err
-	}
-	return loaded.customOptions, nil
-}
-
-func MustGetCustomOptionsMap() map[string]CustomOption {
-	out, err := GetCustomOptionsMap()
-	if err != nil {
-		panic(err)
-	}
-	return out
-}
+func GetScriptListData() ScriptListData { return scriptList }

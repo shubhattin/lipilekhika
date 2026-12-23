@@ -1,461 +1,419 @@
 /**
  * The transliteration core.
  *
- * `transliterate_text_core` reads the input once, character by character:
+ * The input is read once, from the start to the end, by two functions:
  *
- * 1. The input is prepared: the typing aliases, then the custom rules that are a plain replace
- *    on the input (`apply_custom_replace_rules`).
- * 2. A character that is copied as it is (space, punctuation, an ASCII digit when native
- *    numerals are off, a preserved custom character) is emitted and the loop goes on.
- * 3. Step 1 (`matcher.ts`): the longest text of the text to krama map at this position.
- *    `emit_match` writes its krama in the target script.
- * 4. Step 2 (`emit_krama_char`): a character without a match (or a match without a krama of its
- *    own) is looked up in the krama array directly. An unknown character is copied.
- * 5. Before every item is written `prev_context_cleanup` (`context.ts`) looks at the last items
- *    (`prev_context`): between a brahmic and an `other` script the inherent vowel, the halant
- *    and the mAtrA form of a vowel depend on what came before (`ContextMode`).
- * 6. After every match the custom rules of the enabled options are applied on the end of the
- *    result (`custom_rules.ts`), and at the end the ones that are a plain replace on the output.
+ * - `step` reads the text at a position, whatever it is:
+ *   1. A character that is copied as it is (space, punctuation, an ASCII digit when native
+ *      numerals are off) or a preserved custom character.
+ *   2. Step 1 (`matcher.ts`): the longest text of the text to krama map at this position.
+ *   3. Step 2: a character without a match (or a match without a krama of its own) is the krama
+ *      with the same text. An unknown character is copied.
+ *   Before an item is written `join` (`context.ts`) looks at the last ones: between a brahmic and an
+ *   `other` script the inherent vowel, the halant and the mAtrA form of a vowel depend on what came
+ *   before. After it the custom rules of the enabled options are applied (`custom_rules.ts`).
+ * - `transliterate_usual` is a loop for the usual characters, the ones that are read on their own (or
+ *   as an ASCII text) and written as one krama. What to do with one is a number of the action table
+ *   of the script (`usual_chars.ts`), and one check tells if the next character could make a longer
+ *   text with it. Everything else is left to `step`: the loop only makes the usual case fast.
  *
- * Tamil-Extended has its own handling in Step 1 and when writing (`tamil_ext.ts`).
+ * Tamil-Extended has its own handling in Step 1 (`tamil_ext.ts`) and when writing (`context.ts`).
  */
 import {
-  LIST_KIND_ANYA,
+  KRAMA_HALANT_IDX,
   LIST_KIND_MATRA,
   LIST_KIND_NONE,
   LIST_KIND_VYANJANA,
-  KRAMA_FLAG_HALANT,
-  getScriptData,
-  type ScriptData
+  getScriptData
 } from '../utils/get_script_data';
 import { DIRECT_KRAMA_FLAG, SKIP_CHAR_TAG } from '../utils/get_script_data/char_table';
-import type { script_list_type } from '../utils/lang_list';
 import {
-  resolve_transliteration_rules,
-  type CustomOptionType,
-  type CustomRulesType
-} from './options';
-import { apply_custom_replace_rules, apply_custom_trans_rules } from './custom_rules';
+  COPY,
+  IS_ASCII_DIGIT,
+  IS_VOWEL_KEY,
+  IS_VYANJANA,
+  KRAMA_SHIFT,
+  NEXT_1_SHIFT,
+  NEXT_NO_INDEX,
+  SLOW,
+  TAKES_JOINER,
+  index_of,
+  usual_chars_of
+} from '../utils/get_script_data/usual_chars';
+import type { script_list_type } from '../utils/lang_list';
+import { set_options, type CustomOptionType } from './options';
+import { apply_custom_rules } from './custom_rules';
 import {
   clear_context,
-  create_transliterate_ctx,
-  emit,
-  flush_prev_context,
-  prev_context_cleanup,
-  result_ends_with_superscript,
+  create_ctx,
+  is_after_superscript,
+  join,
+  move_before_superscript,
+  put_krama,
   MODE_BRAHMIC_TO_OTHER,
   MODE_NONE,
   MODE_OTHER_TO_BRAHMIC,
-  type TransliterateCtx
+  type Ctx
 } from './context';
-import { match_text_to_krama, only_read_in_longer_text } from './matcher';
-import { emit_krama_after_superscript, ta_ext_unconsumed_superscript_units } from './tamil_ext';
+import { has_output, match_text_to_krama, only_read_in_longer_text } from './matcher';
+import { ROOM, make_room, output, output_text, put_text } from './output_buffer';
 import {
-  new_checkpoint,
-  transliterate_from_brahmic_fast,
-  transliterate_from_other_fast,
-  transliterate_typing_fast,
-  typing_context_length
-} from './fast_paths';
-import { out_text } from './output_buffer';
-import { has_output } from './text_map';
-import {
-  applyTypingInputAliases,
-  cp_at,
   cp_width,
+  ends_with_vyanjana,
   find_krama,
+  is_latin_combining_mark,
   is_superscript,
-  krama_kind,
-  krama_matra,
-  krama_text,
+  next_text,
+  KIND_MASK,
   ZWJ,
   ZWNJ
 } from './helpers';
 
-export {
-  get_active_custom_options,
-  resolve_transliteration_rules,
-  type CustomOptionList,
-  type CustomOptionType
-} from './options';
-export { apply_custom_replace_rules } from './custom_rules';
+export { get_active_custom_options, type CustomOptionList, type CustomOptionType } from './options';
 
-/**
- * Options of the core transliterator call (not the custom transliteration options).
- *
- * Not available on the main `transliterate` function of the `index.ts`, which uses the
- * `normal_to_brahmic:keep_ascii_numerals` and `normal_to_brahmic:include_inherent_vowel`
- * custom options instead (either one turns the behaviour on).
- */
-type TransliterationFnOptions = {
-  /** This enables typing mode, returns a context length which will be used to clear the external context */
-  typing_mode?: boolean;
-  /** Use native numerals in transliteration/typing */
-  useNativeNumerals?: boolean;
-  /** Include inherent vowels(schwa character) in transliteration/typing
-   * @default false
-   */
-  includeInherentVowel?: boolean;
-};
-
-/**
- * In Preserve mode, first check if the character is a custom script character
- * (unless it starts a longer text, the Sinhala ZWJ + al-lakuna `‍්` is a halant)
- * @returns `true` when the character was a custom script character (written as its Normal key)
- */
-function emit_preserved_custom_char(ctx: TransliterateCtx, char: string): boolean {
-  const typing_map = ctx.preserved_chars_map!;
-  const custom_char = typing_map.custom_chars.filter(([text]) => text === char).pop();
-  if (custom_char === undefined || only_read_in_longer_text(ctx.from, ctx.text, ctx.pos))
-    return false;
-  const [, back_ref, kind] = custom_char;
-  prev_context_cleanup(ctx, char, kind);
-  emit(ctx, typing_map.texts[back_ref ?? -1] ?? '');
-  return true;
+/** Starts reading `text` with `ctx`, and the output */
+function start(ctx: Ctx, text: string) {
+  ctx.text = text;
+  ctx.pos = 0;
+  output.at = 0;
+  output.pieces = ctx.custom_rules === null ? null : [];
+  make_room(text.length * 2 + ROOM);
 }
 
-/** brahmic -> other: the `ListKind` that stands for a match of the brahmic text */
-function source_kind_of_match(ctx: TransliterateCtx, fallback_kind: number, krama: number[]) {
-  const { from } = ctx;
-  if (fallback_kind !== LIST_KIND_NONE) return fallback_kind;
-  // if otherwise then follow the the last kram ref
-  // use last as that is prev which will be used to decide svara or vyanjana
-  // This condition very well may change in the future so be careful
-  const first_kind = krama_kind(from, krama[0]);
-  if (!ctx.is_from_tamil_ext) return first_kind;
-  const kinds = krama.map((krama_index) => krama_kind(from, krama_index));
-  // if mixture of vyanjana and mAtrA then return anya type
-  if (kinds.includes(LIST_KIND_MATRA) && kinds.includes(LIST_KIND_VYANJANA)) return LIST_KIND_ANYA;
-  return kinds.includes(LIST_KIND_NONE) ? kinds[kinds.length - 1] : first_kind;
+/** `ONE_KRAMA[i]` is `[i]` */
+const ONE_KRAMA = Array.from({ length: 0x80 }, (_, i) => [i]);
+const NO_KRAMA: readonly number[] = [];
+
+/** A text that is copied. It also ends the context, unless `keeps_context` */
+function copy(ctx: Ctx, text: string, has_next: boolean, keeps_context: boolean) {
+  // (first what the context still needs, a pending halant goes before the text: k0 -> क्0)
+  join(ctx, text, LIST_KIND_NONE, text === ctx.brahmic.halant, -1, has_next);
+  if (!keeps_context) clear_context(ctx);
+  put_text(text);
 }
 
-/**
- * The context update for a match with a krama, by the mode.
- * @returns `true` when the cleanup already wrote the item (as the mAtrA of the vyanjana before)
- */
-function update_context_for_match(
-  ctx: TransliterateCtx,
-  matched_text: string,
-  fallback_kind: number,
-  has_next: boolean,
-  krama: number[]
-): boolean {
-  const { from, to, mode } = ctx;
-  if (mode === MODE_NONE) return false;
-  // A match which is the halant is passed as the halant itself, so that the cleanup does not add
-  // an inherent vowel or a second halant before it: a halant variant matched as a whole (Sinhala
-  // al-lakuna + ZWJ `්‍`, ක්‍ෂ -> kSha, not kaSha), or the halant typed by its own key (`.h`,
-  // k.h -> क्, not क््)
-  const item_text =
-    krama.length === 1 &&
-    (mode === MODE_BRAHMIC_TO_OTHER ? from : to).krama_flags[krama[0]] & KRAMA_FLAG_HALANT
-      ? ctx.halant
-      : matched_text;
-  if (mode === MODE_BRAHMIC_TO_OTHER)
-    return prev_context_cleanup(ctx, item_text, source_kind_of_match(ctx, fallback_kind, krama));
-  if (mode === MODE_OTHER_TO_BRAHMIC)
-    return prev_context_cleanup(
-      ctx,
-      item_text,
-      fallback_kind || krama_kind(to, krama[0]),
-      fallback_kind ? -1 : krama_matra(to, krama[0]),
-      has_next,
-      ctx.is_to_tamil_ext &&
-        is_superscript(
-          krama_text(to, krama[krama.length - 1])
-            .slice(-1)
-            .charCodeAt(0)
-        )
-    );
-  return prev_context_cleanup(ctx, matched_text, LIST_KIND_NONE, -1, has_next);
-}
-
-/**
- * Writes the krama of a match (which are not in the context already). The rules that can apply
- * inside a match see every piece of it, not only the last: Romanized sh (स्ह) -> ස්‍හ with the
- * Sinhala conjunct ZWJ, Sinhala ඟ (ङ्ग) -> nga, or -> ंग with the anusvAra option
- */
-function emit_krama(ctx: TransliterateCtx, krama: number[], match_start: number) {
-  if (result_ends_with_superscript(ctx)) {
-    emit_krama_after_superscript(ctx, krama);
-    return;
+/** Reads the text at `ctx.pos`: one character or the longest text of the map there */
+function step(ctx: Ctx) {
+  const { text, pos, from, to, map, typing_map, mode } = ctx;
+  const cp = text.codePointAt(pos)!;
+  ctx.pos = pos + cp_width(cp);
+  if (ctx.skipped_superscript !== -1 && pos >= ctx.skipped_superscript) {
+    // a Tamil-Extended superscript that was read with a match before it (and is not inside another)
+    const is_here = pos === ctx.skipped_superscript;
+    ctx.skipped_superscript = -1;
+    if (is_here) return;
   }
-  for (let i = 0; i < krama.length; i++) {
-    const piece = krama_text(ctx.to, krama[i]);
-    emit(ctx, piece);
-    if (ctx.has_in_match_rules && piece !== '' && i < krama.length - 1)
-      apply_custom_trans_rules(ctx, match_start, ctx.pos, krama.slice(0, i + 1), krama[i + 1]);
+  const first_index = map.chars.get(cp);
+  ctx.last_entry = -1;
+  if (first_index === SKIP_CHAR_TAG) return copy(ctx, text[pos], false, false);
+  if (!ctx.use_native_numerals && cp >= 0x30 && cp <= 0x39)
+    return copy(ctx, text[pos], false, true);
+  if (ctx.preserved_chars_map !== null) {
+    // (unless it starts a longer text, the Sinhala ZWJ + al-lakuna `‍්` is a halant)
+    const { custom_chars, texts } = ctx.preserved_chars_map;
+    const char = String.fromCodePoint(cp);
+    const custom_char = custom_chars.filter((item) => item[0] === char).pop();
+    if (custom_char !== undefined && !only_read_in_longer_text(from, text, pos)) {
+      join(ctx, char, custom_char[2]);
+      return put_text(texts[custom_char[1] ?? -1] ?? '');
+    }
   }
-}
 
-/**
- * Writes the match of Step 1 and advances over it.
- * @returns `false` when the entry has no krama of its own: its text is read in Step 2
- */
-function emit_match(ctx: TransliterateCtx, match_index: number): boolean {
-  const { map, typing_map } = ctx;
-  const matched_text = map.texts[match_index];
-  const krama = map.kramas[match_index];
-  const has_next = map.next_cps[match_index] !== null;
-  const match_start = ctx.pos;
-  // we have to componsate for the superscript number's length
-  ctx.pos += matched_text.length - ta_ext_unconsumed_superscript_units(ctx, matched_text, krama);
-  const custom_back_ref = typing_map?.custom_back_ref[match_index] ?? -1;
-  if (custom_back_ref >= 0) {
+  // Step 1: Search for the character in the text to krama map
+  const index = first_index < DIRECT_KRAMA_FLAG ? match_text_to_krama(ctx, first_index, pos) : -1;
+  ctx.last_entry = index;
+  const item_text = index === -1 ? text.substring(pos, ctx.pos) : map.texts[index];
+  let has_next = index !== -1 && map.next_cps[index] !== null;
+  if (typing_map !== null && index !== -1 && typing_map.custom_back_ref[index] >= 0) {
     // A key of the typing map that is a custom script character of the target script
-    const [text, , kind] = typing_map!.custom_chars[custom_back_ref];
-    // cleanup first, so a pending halant goes before the custom character
-    // (kqq -> क्q, k.qSha -> क्‍ष)
-    // custom characters are never svara/mAtrA, so cleanup never emits them itself
-    prev_context_cleanup(ctx, matched_text, kind, -1, has_next);
-    emit(ctx, text);
-    return true;
+    const [custom_text, , kind] = typing_map.custom_chars[typing_map.custom_back_ref[index]];
+    join(ctx, item_text, kind, false, -1, has_next);
+    return put_text(custom_text);
   }
-  if (krama === null) return false;
-  if (has_output(krama)) {
-    const fallback_kind = map.fallback_kind[match_index];
-    if (!update_context_for_match(ctx, matched_text, fallback_kind, has_next, krama))
-      emit_krama(ctx, krama, match_start);
-    apply_custom_trans_rules(ctx, match_start, ctx.pos, krama);
-    return true;
-  }
-  // Only the start of longer texts (like `c` of `ch` or `S` of `Sh`), emitted as it is.
-  // Cleanup first, so a pending halant goes before the text (kc -> क्c)
-  if (ctx.typing_mode) prev_context_cleanup(ctx, matched_text, LIST_KIND_NONE, -1, has_next);
-  else end_context(ctx, matched_text);
-  emit(ctx, matched_text);
-  return true;
-}
-
-/** Before a text that is copied: what the context still owes, then it is empty (`kca` -> क्cअ) */
-function end_context(ctx: TransliterateCtx, text: string) {
-  if (ctx.mode === MODE_NONE) return;
-  prev_context_cleanup(ctx, text, LIST_KIND_NONE);
-  clear_context(ctx);
-}
-
-/**
- * Step 2: a text without a match, or without a krama of its own (`match_index`), read as the
- * krama with the same text. It is already advanced over.
- */
-function emit_krama_text(
-  ctx: TransliterateCtx,
-  text: string,
-  krama_index: number,
-  has_next: boolean
-) {
-  const { mode } = ctx;
-  if (krama_index === -1) {
-    // text not matched so ignore and return as it is
-    // A ZWJ / ZWNJ only changes how a Brahmic text is shown (a conjunct, half form or the
-    // eyelash ra र‍्), it is not written in Normal / Romanized and does not end the syllable:
-    // क्‍ष and क‍्ष are kSha (were k‍Sha and ka‍Sha)
-    if (mode === MODE_BRAHMIC_TO_OTHER && (text === ZWJ || text === ZWNJ)) return;
-    end_context(ctx, text);
-    emit(ctx, text);
-    return;
-  }
-  let is_written = false;
-  if (mode === MODE_BRAHMIC_TO_OTHER || mode === MODE_OTHER_TO_BRAHMIC) {
-    const brahmic_side = mode === MODE_BRAHMIC_TO_OTHER ? ctx.from : ctx.to;
-    is_written = prev_context_cleanup(
-      ctx,
-      text,
-      krama_kind(brahmic_side, krama_index),
-      krama_matra(brahmic_side, krama_index)
-    );
-  } else if (mode !== MODE_NONE) {
-    // Typing into an `other` script: a key with no krama in the typing map (Romanized `sh` /
-    // `ch`, prefixes of `shh` / `sh^` / `chh`) is resolved here. Pass its `next` as in Step 1,
-    // so the context is kept while more keys can follow (else `shh` at the start of a word
-    // comes out as `śh`), and cleared like in Step 1 when none can.
-    prev_context_cleanup(ctx, text, LIST_KIND_NONE, -1, has_next);
-  }
-  if (!is_written) {
-    if (result_ends_with_superscript(ctx)) emit_krama_after_superscript(ctx, [krama_index]);
-    else emit(ctx, krama_text(ctx.to, krama_index));
-  }
-}
-
-/**
- * Synchronous version for low latency use cases
- *
- * Like typing. (`context_length` is only for typing mode, the fast paths do not count it else.)
- */
-export const transliterate_text_core = (
-  text: string,
-  from: ScriptData,
-  to: ScriptData,
-  trans_options: CustomOptionType,
-  custom_rules: CustomRulesType,
-  options?: TransliterationFnOptions
-) => {
-  const typing_mode = options?.typing_mode === true;
-  const use_native_numerals =
-    options?.useNativeNumerals !== false &&
-    trans_options['normal_to_brahmic:keep_ascii_numerals'] !== true;
-  const include_inherent_vowel =
-    options?.includeInherentVowel === true ||
-    trans_options['normal_to_brahmic:include_inherent_vowel'] === true;
-  if (typing_mode) {
-    if (from.script_name !== 'Normal')
-      throw new Error('Typing mode is only supported with Normal script as the input');
-    text = applyTypingInputAliases(text, to.script_name);
-  }
-  text = apply_custom_replace_rules(text, from, custom_rules, 'input');
-
-  if (
-    custom_rules.length > 0 ||
-    from.script_name === 'Tamil-Extended' ||
-    // (`Normal` has no typing map)
-    (typing_mode && to.script_name === 'Normal') ||
-    trans_options['normal_to_all:use_typing_chars'] === true ||
-    trans_options['all_to_normal:preserve_specific_chars'] === true ||
-    trans_options['all_to_sinhala:use_conjunct_enabling_halant'] === true
-  )
-    return transliterate_text_core_generic(
-      text,
-      from,
-      to,
-      trans_options,
-      custom_rules,
-      typing_mode,
-      use_native_numerals,
-      include_inherent_vowel
-    );
-  if (typing_mode) {
-    const length = transliterate_typing_fast(
-      text,
-      new_checkpoint(),
-      from,
-      to,
-      use_native_numerals,
-      include_inherent_vowel
-    );
-    return { output: out_text(0, length), context_length: typing_context_length() };
-  }
-  const output =
-    from.script_type === 'brahmic'
-      ? transliterate_from_brahmic_fast(text, from, to, use_native_numerals)
-      : transliterate_from_other_fast(text, from, to, use_native_numerals, include_inherent_vowel);
-  return { output, context_length: 0 };
-};
-
-/** Generic transliteration loop (used for custom rules, Tamil-Extended, and tests). */
-export const transliterate_text_core_generic = (
-  text: string,
-  from: ScriptData,
-  to: ScriptData,
-  trans_options: CustomOptionType,
-  custom_rules: CustomRulesType,
-  typing_mode: boolean,
-  use_native_numerals: boolean,
-  include_inherent_vowel: boolean
-) => {
-  const ctx = create_transliterate_ctx(
-    text,
-    from,
-    to,
-    trans_options,
-    custom_rules,
-    typing_mode,
-    use_native_numerals,
-    include_inherent_vowel
-  );
-  const { map } = ctx;
-
-  while (ctx.pos < text.length) {
-    /** start index of the current character */
-    const start = ctx.pos;
-    const cp = cp_at(text, start);
-    const end = start + cp_width(cp);
-
-    // a Tamil-Extended superscript that was read with a match before it
-    if (ctx.ta_ext_skip_index !== -1 && start >= ctx.ta_ext_skip_index) {
-      ctx.ta_ext_skip_index = -1;
-      ctx.pos = end;
-      continue;
-    }
-    const first_index = map.chars.get(cp);
-    if (first_index === SKIP_CHAR_TAG) {
-      // blank spaces and punctuation, they also end the context
-      const char = text.substring(start, end);
-      ctx.pos = end;
-      end_context(ctx, char);
-      emit(ctx, char);
-      continue;
-    }
-    if (!use_native_numerals && cp >= 0x30 && cp <= 0x39) {
-      ctx.pos = end;
-      // cleanup first, so a pending halant/schwa goes before the digit (k0 -> क्0)
-      if (ctx.mode !== MODE_NONE) prev_context_cleanup(ctx, text[start], LIST_KIND_NONE);
-      emit(ctx, text[start]);
-      continue;
-    }
-    if (
-      ctx.preserved_chars_map !== null &&
-      emit_preserved_custom_char(ctx, text.substring(start, end))
-    ) {
-      ctx.pos = end;
-      continue;
-    }
-
-    // Step 1: Search for the character in the text to krama map
-    const match_index = match_text_to_krama(ctx, first_index, end);
-    // a Tamil-Extended superscript read with the match is skipped when the loop gets there
-    if (ctx.matched_superscript_index !== -1) ctx.ta_ext_skip_index = ctx.matched_superscript_index;
-    if (match_index !== -1) {
-      if (emit_match(ctx, match_index)) continue;
-    } else {
-      ctx.pos = end;
-    }
-
+  const has_krama = index !== -1 && map.has_krama[index];
+  let krama: readonly number[];
+  if (index !== -1) krama = map.kramas[index];
+  else {
     // Step 2: Search for it in the krama texts
-    const item = match_index === -1 ? text.substring(start, end) : map.texts[match_index];
-    let krama_index: number;
-    if (match_index !== -1) krama_index = map.fallback_krama_idx[match_index];
-    else if (first_index >= DIRECT_KRAMA_FLAG)
-      krama_index = first_index > SKIP_CHAR_TAG ? -1 : first_index & 0x7fff;
-    else krama_index = find_krama(from, item);
-    emit_krama_text(
-      ctx,
-      item,
-      krama_index,
-      match_index !== -1 && map.next_cps[match_index] !== null
-    );
-    // (the start given to the rules is one character before the end, as it always was: for a
-    // match of several characters without krama that is not the start of the match)
-    if (krama_index !== -1)
-      apply_custom_trans_rules(ctx, ctx.pos - (end - start), ctx.pos, [krama_index]);
+    const krama_index =
+      first_index >= DIRECT_KRAMA_FLAG ? first_index & 0x7fff : find_krama(from, item_text);
+    krama = ONE_KRAMA[krama_index] ?? NO_KRAMA; // (`-1` and `0x7fff`: none)
   }
-  // the inherent vowel / halant of a last vyanjana
-  flush_prev_context(ctx);
 
-  return {
-    output: apply_custom_replace_rules(ctx.result.join(''), to, custom_rules, 'output'),
-    /** Can be used to manage context while using the typing feature.
-     * If this is 0, the external context can be cleared
-     */
-    context_length: ctx.prev_count
-  };
-};
+  if (!has_output(krama)) {
+    // Not read as any krama: written as it is. A ZWJ / ZWNJ only changes how a Brahmic text is
+    // shown (a conjunct, half form or the eyelash ra र‍्), it is not written in Normal / Romanized
+    // and does not end the syllable: क्‍ष and क‍्ष are kSha (were k‍Sha and ka‍Sha)
+    if (!has_krama && mode === MODE_BRAHMIC_TO_OTHER && (item_text === ZWJ || item_text === ZWNJ))
+      return;
+    // (the start of longer keys keeps the context in typing, like `c` of `ch`)
+    return copy(ctx, item_text, has_krama && has_next, has_krama && ctx.typing_mode);
+  }
+
+  const first = krama[0];
+  const last = krama[krama.length - 1];
+  const kind = index === -1 ? ctx.brahmic.krama_kinds[first] : map.kinds[index];
+  // (a Tamil-Extended mAtrA can start with the halant: ்ரு²)
+  const is_halant =
+    (first === KRAMA_HALANT_IDX && krama.length === 1) ||
+    (from.is_tamil_ext && item_text.startsWith(from.halant));
+  // To a brahmic script only the start of longer keys with a krama of its own keeps the context
+  if (mode === MODE_OTHER_TO_BRAHMIC) has_next &&= has_krama;
+  const { krama_units, krama_lengths } = to;
+  const ends_with_superscript =
+    to.is_tamil_ext && is_superscript(krama_units[(last << 3) + krama_lengths[last] - 1]);
+  const matra = to.krama_matra_idx[first];
+  if (!join(ctx, item_text, kind, is_halant, matra, has_next, ends_with_superscript)) {
+    const item_start = output.at;
+    for (let i = 0; i < krama.length; i++) {
+      put_krama(to, krama[i]);
+      // The rules see every piece of a match, not only the last: Romanized sh (स्ह) -> ස්‍හ with
+      // the Sinhala conjunct ZWJ, Sinhala ඟ (ङ्ग) -> nga, or -> ंग with the anusvAra option
+      if (ctx.custom_rules !== null && i < krama.length - 1)
+        apply_custom_rules(ctx, pos, krama.slice(0, i + 1), krama[i + 1]);
+    }
+    move_before_superscript(to, item_start, to.krama_kinds[last]);
+  }
+  if (ctx.custom_rules !== null) apply_custom_rules(ctx, pos, krama);
+}
+
+/** Whether the last item is a vyanjana without its vowel */
+const needs_joiner = ({ mode, prev_items }: Ctx): boolean =>
+  mode === MODE_BRAHMIC_TO_OTHER
+    ? ends_with_vyanjana(prev_items)
+    : mode === MODE_OTHER_TO_BRAHMIC && (prev_items & KIND_MASK) === LIST_KIND_VYANJANA;
+
+/**
+ * Reads all of the text, handling the ~95% usual characters in a tight inner loop and yielding to
+ * `step(ctx)` whenever an unusual character or edge case is reached.
+ *
+ * Key V8 / JIT invariants kept deliberately here:
+ * - `units` is a loop-invariant `const` TypedArray, so `make_room` is only called *outside* the
+ *   inner `while` (otherwise V8 reloads `output.units` from memory on every iteration).
+ * - `char_code_at = ''.charCodeAt` avoids megamorphic `text.charCodeAt` deopts when callers pass
+ *   more than 4 internal V8 string representations (flat, sliced, cons, 1-byte, 2-byte).
+ * - Only `after_vyanjana` is tracked inside the inner loop (richer states like `nuqta` have `SLOW`
+ *   set in `UsualChars` and always go through `step`).
+ */
+function transliterate_usual(ctx: Ctx) {
+  const { text, from, to, mode, joiner } = ctx;
+  const { items, entries, entry_items, next_0, next_1, block_id } = usual_chars_of(from);
+  const { single_units, krama_units, krama_lengths, krama_matra_idx, is_tamil_ext } = to;
+  const slow_bits = ctx.use_native_numerals ? SLOW : SLOW | IS_ASCII_DIGIT;
+  // (without a context no item is one that waits for its joiner)
+  const vyanjana_bit = mode === MODE_NONE ? 0 : IS_VYANJANA;
+  // (a halant outside the BMP is two units)
+  const joiner_0 = joiner.charCodeAt(0);
+  const joiner_1 = joiner.length > 1 ? joiner.charCodeAt(1) : 0;
+  const last = text.length - 1;
+  const char_code_at = ''.charCodeAt;
+
+  while (ctx.pos <= last) {
+    if (!is_after_superscript(to)) {
+      const { units } = output;
+      const limit = units.length - ROOM;
+      let { at } = output;
+      let { pos } = ctx;
+      let after_vyanjana = needs_joiner(ctx) ? vyanjana_bit : 0;
+      let unit = char_code_at.call(text, pos);
+      let index = index_of(unit, block_id);
+      while (pos <= last && at <= limit) {
+        let item = items[index];
+        let end = pos + 1;
+        // `0xffff` at EOF maps to `NO_INDEX` and is not a Latin combining mark (0x0300..0x036f)
+        let next = pos < last ? char_code_at.call(text, end) : 0xffff;
+        let next_index = index_of(next, block_id);
+        if (next_index === (item & 0xff) || next_index === ((item >> NEXT_1_SHIFT) & 0xff)) {
+          // follow the map to the longest text
+          let entry = entries[index];
+          do {
+            if (next === 0) break; // (`0` is "no next character" in an item)
+            entry = next_index === (item & 0xff) ? next_0[entry] : next_1[entry];
+            item = entry_items[entry];
+            next = end < last ? char_code_at.call(text, end + 1) : 0xffff;
+            end++;
+            next_index = index_of(next, block_id);
+          } while (next_index === (item & 0xff) || next_index === ((item >> NEXT_1_SHIFT) & 0xff));
+          // Bail out to `step` on NUL or a following NFD combining mark (which may split the match
+          // via `split_before_mark`, e.g. `ka` + `i` + U+0304 -> `k a ī`).
+          if (next === 0 || (next >= 0x300 && next <= 0x36f)) break;
+        }
+        // Single-mask bailout: catches `SLOW`, `IS_ASCII_DIGIT`, and `NEXT_NO_INDEX` when
+        // `next_index === NO_INDEX (256)` (`256 << 18 === NEXT_NO_INDEX`).
+        if ((item & (slow_bits | ((next_index << 18) & NEXT_NO_INDEX))) !== 0) break;
+        let krama_index = (item >> KRAMA_SHIFT) & 0xff;
+        if (after_vyanjana !== 0) {
+          if ((item & TAKES_JOINER) !== 0) {
+            units[at++] = joiner_0;
+            if (joiner_1 !== 0) units[at++] = joiner_1;
+          } else if ((item & IS_VOWEL_KEY) !== 0) {
+            krama_index = krama_matra_idx[krama_index];
+          }
+        }
+        after_vyanjana = item & vyanjana_bit;
+        pos = end;
+        if ((item & COPY) !== 0) {
+          units[at++] = unit;
+        } else {
+          const single = single_units[krama_index];
+          if (single !== 0) {
+            units[at++] = single;
+          } else {
+            const length = krama_lengths[krama_index];
+            for (let i = 0; i < length; i++) units[at + i] = krama_units[(krama_index << 3) + i];
+            at += length;
+            // A Tamil-Extended superscript was just emitted: break after advancing `pos` so the
+            // next char goes to `step` + `move_before_superscript` if it is a mAtrA/halant/svara.
+            if (is_tamil_ext && length > 1 && is_superscript(units[at - 1])) break;
+          }
+        }
+        unit = next;
+        index = next_index;
+      }
+      // Only overwrite `ctx.prev_items` if the inner loop actually consumed characters (otherwise
+      // preserve whatever richer history, like `vyanjana + nuqta`, `step` left).
+      if (pos !== ctx.pos)
+        ctx.prev_items = after_vyanjana !== 0 ? LIST_KIND_VYANJANA : LIST_KIND_NONE;
+      output.at = at;
+      ctx.pos = pos;
+      // If we exited only because the buffer filled (`at > limit`), grow it and re-enter the fast
+      // loop directly instead of falling through to `step(ctx)`.
+      if (at > limit) make_room(ROOM);
+      if (pos > last || at > limit) continue;
+    }
+    step(ctx);
+  }
+}
+
+/** The inherent vowel / halant that a last vyanjana still needs */
+function finish(ctx: Ctx) {
+  if (!needs_joiner(ctx) || (ctx.mode === MODE_OTHER_TO_BRAHMIC && ctx.include_inherent_vowel))
+    return;
+  const start = output.at;
+  put_text(ctx.joiner);
+  move_before_superscript(ctx.to, start, LIST_KIND_MATRA);
+}
+
+/** Transliterates `text` with what is set in `ctx` */
+export function transliterate_with(ctx: Ctx, text: string): string {
+  start(ctx, text);
+  if (
+    ctx.custom_rules === null &&
+    ctx.preserved_chars_map === null &&
+    ctx.typing_map === null &&
+    !ctx.from.is_tamil_ext &&
+    !(ctx.mode === MODE_OTHER_TO_BRAHMIC && ctx.include_inherent_vowel)
+  )
+    transliterate_usual(ctx);
+  else while (ctx.pos < text.length) step(ctx);
+  finish(ctx);
+  return output_text();
+}
 
 /** Transliterates `text`, getting the script data of both scripts (built on first use) */
-export const transliterate_text = (
+export function transliterate_text(
   text: string,
   from_script_name: script_list_type,
   to_script_name: script_list_type,
-  transliteration_input_options?: CustomOptionType,
-  options?: TransliterationFnOptions
-) => {
-  const from = getScriptData(from_script_name);
-  const to = getScriptData(to_script_name);
-  // Keep only the custom options active for this script pair and flatten the rules of the
-  // enabled ones into one list: the core reads these, not the input options.
-  const { trans_options, custom_rules } = resolve_transliteration_rules(
-    from,
-    to,
-    transliteration_input_options
-  );
-  return transliterate_text_core(text, from, to, trans_options, custom_rules, options);
+  transliteration_input_options?: CustomOptionType
+): string {
+  const ctx = create_ctx(getScriptData(from_script_name), getScriptData(to_script_name));
+  if (transliteration_input_options) set_options(ctx, transliteration_input_options);
+  return transliterate_with(ctx, text);
+}
+
+/** Where typing can resume: a place between two tokens of the text that was given */
+export type Checkpoint = {
+  /** position in the text */
+  in_pos: number;
+  /** length of the output for the text before it, which is settled */
+  out_pos: number;
+  /** the context there */
+  prev_items: number;
+  prev_count: number;
 };
+
+/**
+ * The two places where the next key can resume in O(1) per keystroke.
+ *
+ * Example (typing into Devanagari):
+ * - After `k` -> `क्`: `before_last` is before `k`, `end` is after `k`, `last_entry = entry("k")`.
+ * - Next key `h`: `next_text(map, last_entry, 'h')` exists (`kh`) -> resume at `before_last` so
+ *   `kh` is re-read as one token (`ख्`).
+ * - Next key `a`: no continuation from `k` -> resume at `end` so `k` stays settled and only `a`
+ *   is read with `prev = Vyanjana` (turning `क्` into `क`).
+ */
+export type Checkpoints = {
+  /** before the last token */
+  before_last: Checkpoint;
+  /** after it */
+  end: Checkpoint;
+  /** Every key can change the last token, `end` is not one to resume at */
+  is_open: boolean;
+  /** The entry of the map of the last token, `-1` for a character without one */
+  last_entry: number;
+};
+
+const new_checkpoint = (): Checkpoint => ({ in_pos: 0, out_pos: 0, prev_items: 0, prev_count: 0 });
+
+export const new_checkpoints = (): Checkpoints => ({
+  before_last: new_checkpoint(),
+  end: new_checkpoint(),
+  is_open: false,
+  last_entry: -1
+});
+
+/** The one for the key `cp`. The last token is only read again if the key continues it, or is a
+ * combining mark (which can split it, see `split_before_mark`). */
+export function checkpoint_for({ map }: Ctx, checkpoints: Checkpoints, cp: number): Checkpoint {
+  const { last_entry, is_open } = checkpoints;
+  const is_changed = is_open || is_latin_combining_mark(cp);
+  return is_changed || (last_entry !== -1 && next_text(map, last_entry, cp) !== -1)
+    ? checkpoints.before_last
+    : checkpoints.end;
+}
+
+/**
+ * Sets `checkpoint` to `ctx.pos`, if the next keys can not change what was read before. (A token is
+ * read only from the text from its start, so they change only the last one.) That is not so:
+ * - after ॐ inside a word at the end of the text: it is split after the longest match, which can
+ *   change when the next key extends it
+ * - to Tamil-Extended after a superscript: a mAtrA goes before one that is already written
+ *
+ * @returns whether it was set
+ */
+function set_checkpoint(checkpoint: Checkpoint, ctx: Ctx): boolean {
+  if (ctx.is_om_split_at_end || is_after_superscript(ctx.to)) return false;
+  checkpoint.in_pos = ctx.pos;
+  checkpoint.out_pos = output.at;
+  checkpoint.prev_items = ctx.prev_items;
+  checkpoint.prev_count = ctx.prev_count;
+  return true;
+}
+
+/**
+ * Typing (`Normal`) into a script: `text` goes on after the checkpoint `from`. The result is left in
+ * `output`, and the `checkpoints` are the ones of `text`.
+ *
+ * @returns the length of the context, `0` if it can be cleared
+ */
+export function transliterate_typing(
+  ctx: Ctx,
+  text: string,
+  from: Checkpoint,
+  checkpoints: Checkpoints
+): number {
+  const { before_last, end } = checkpoints;
+  start(ctx, text);
+  ctx.is_om_split_at_end = false;
+  ctx.prev_items = from.prev_items;
+  ctx.prev_count = from.prev_count;
+  while (ctx.pos < text.length) {
+    set_checkpoint(before_last, ctx);
+    step(ctx);
+  }
+  checkpoints.is_open = !set_checkpoint(end, ctx);
+  checkpoints.last_entry = ctx.last_entry;
+  finish(ctx);
+  return ctx.prev_count;
+}

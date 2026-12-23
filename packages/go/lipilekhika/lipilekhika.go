@@ -7,7 +7,7 @@ import (
 	"github.com/shubhattin/lipilekhika/packages/go/lipilekhika/internal/transliterate"
 )
 
-var scriptListData = scriptdata.MustGetScriptListData()
+var scriptListData = scriptdata.GetScriptListData()
 
 var (
 	// ScriptList are the names of the supported scripts (e.g. "Devanagari", "Telugu", "Normal").
@@ -56,9 +56,8 @@ func GetNormalizedScriptName(name string) (string, error) {
 	return scriptdata.GetNormalizedScriptName(name)
 }
 
-// PreloadScriptData loads the script data ahead of time, so that the first [Transliterate]
-// call (or typing context) does not take the time to load it.
-// The data of all scripts is loaded at once, name only has to be a valid script or language name.
+// PreloadScriptData loads the data of a script ahead of time, so that the first [Transliterate]
+// call from or to it (or typing context) does not take the time to load it.
 func PreloadScriptData(name string) error {
 	_, err := scriptdata.GetScriptData(name)
 	return err

@@ -8,5 +8,5 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-lipilekhika = { path = "../../rust", features = ["compact-data"] }
+lipilekhika = { path = "../../rust" }
 wasm-bindgen = { version = "0.2", default-features = false }

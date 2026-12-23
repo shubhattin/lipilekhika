@@ -1,4 +1,6 @@
-import type { ScriptData } from '../utils/get_script_data';
+import { typing_map_of, type ScriptData } from '../utils/get_script_data';
+import { read_typing_chars, type Ctx } from './context';
+import { ZWJ } from './helpers';
 import custom_options_json from '../custom_options.json';
 import type {
   CustomOptionKey,
@@ -20,7 +22,7 @@ const is_for_script = (
 ): boolean => type === 'all' || type === script_type || !!names?.includes(script_name);
 
 /**
- * Returns the active custom options to applied based on the `from` and `to` script information
+ * Returns the active custom options to be applied based on the `from` and `to` script information
  */
 export const get_active_custom_options = (
   from: ScriptData,
@@ -42,31 +44,18 @@ export const get_active_custom_options = (
   return active_custom_options;
 };
 
-const EMPTY_RESOLVED_RULES: { trans_options: CustomOptionType; custom_rules: CustomRulesType } =
-  Object.freeze({
-    trans_options: Object.freeze({}) as CustomOptionType,
-    custom_rules: Object.freeze([]) as unknown as CustomRulesType
-  });
-
-/** Resolve active options + flattened rule list once, so hot paths can reuse it. */
-export const resolve_transliteration_rules = (
-  from_script_data: ScriptData,
-  to_script_data: ScriptData,
-  transliteration_input_options?: CustomOptionType
-): { trans_options: CustomOptionType; custom_rules: CustomRulesType } => {
-  // The overwhelmingly common API call has no custom options. Avoid scanning
-  // custom-option data when every option is necessarily disabled.
-  if (!transliteration_input_options) return EMPTY_RESOLVED_RULES;
-  const trans_options = get_active_custom_options(
-    from_script_data,
-    to_script_data,
-    transliteration_input_options
+/** Sets what the enabled options which are for the script pair of `ctx` change */
+export function set_options(ctx: Ctx, input_options: CustomOptionType) {
+  const options = get_active_custom_options(ctx.from, ctx.to, input_options);
+  const enabled = (Object.keys(options) as CustomOptionList[]).filter((key) => options[key]);
+  const custom_rules: CustomRulesType = enabled.flatMap(
+    (key): CustomRulesType => (custom_options_json as TransOptionsType)[key].rules
   );
-  const custom_rules = Object.keys(trans_options).flatMap((key) =>
-    trans_options[key as CustomOptionList] === true
-      ? (custom_options_json[key as CustomOptionList]
-          .rules as TransOptionsType[keyof TransOptionsType]['rules'])
-      : []
-  );
-  return { trans_options, custom_rules };
-};
+  if (custom_rules.length > 0) ctx.custom_rules = custom_rules;
+  ctx.use_native_numerals = !options['normal_to_brahmic:keep_ascii_numerals'];
+  ctx.include_inherent_vowel = options['normal_to_brahmic:include_inherent_vowel'] === true;
+  if (options['normal_to_all:use_typing_chars']) read_typing_chars(ctx);
+  if (options['all_to_normal:preserve_specific_chars'])
+    ctx.preserved_chars_map = typing_map_of(ctx.from);
+  if (options['all_to_sinhala:use_conjunct_enabling_halant']) ctx.joiner += ZWJ;
+}

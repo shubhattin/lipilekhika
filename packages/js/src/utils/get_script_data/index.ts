@@ -26,15 +26,27 @@ export const LIST_KIND_SVARA = 4;
 const KRAMA_SCHWA_IDX = 1;
 const KRAMA_SVARA_MATRA_START = 1;
 const KRAMA_SVARA_MATRA_END = 44;
-const KRAMA_HALANT_IDX = 49;
+export const KRAMA_HALANT_IDX = 49;
 const KRAMA_NUQTA_IDX = 50;
 const KRAMA_VYANJANA_START = 52;
 const KRAMA_VYANJANA_END = 100;
 /** The vocalic r and l, up to `KRAMA_SVARA_MATRA_END` */
 const KRAMA_VOCALIC_START = 37;
 
-export const KRAMA_FLAG_HALANT = 1;
-export const KRAMA_FLAG_NUQTA = 2;
+/** The `LIST_KIND_*` of a krama in every brahmic script (a svara, then its mAtrA) */
+export const brahmic_krama_kind = (krama_index: number): number => {
+  if (krama_index >= KRAMA_SVARA_MATRA_START && krama_index <= KRAMA_SVARA_MATRA_END)
+    return krama_index % 2 === 1 ? LIST_KIND_SVARA : LIST_KIND_MATRA;
+  const is_vyanjana = krama_index >= KRAMA_VYANJANA_START && krama_index <= KRAMA_VYANJANA_END;
+  return is_vyanjana ? LIST_KIND_VYANJANA : LIST_KIND_NONE;
+};
+
+/** The kind of a text which is read as `krama` */
+function kind_of(krama: readonly number[]): number {
+  const kinds = krama.filter((krama_index) => krama_index !== -1).map(brahmic_krama_kind);
+  if (kinds.includes(LIST_KIND_MATRA) && kinds.includes(LIST_KIND_VYANJANA)) return LIST_KIND_ANYA;
+  return (kinds.includes(LIST_KIND_NONE) ? kinds.at(-1) : kinds[0]) ?? LIST_KIND_NONE;
+}
 
 /**
  * Texts and the krama they are read as: the texts of a script which are not a krama text of one
@@ -43,15 +55,12 @@ export const KRAMA_FLAG_NUQTA = 2;
  */
 export type TextMap = {
   texts: string[];
-  /** The krama of each text, `null` if it has none of its own (it is then the krama with the same
-   * text, or only the start of longer texts). `-1` in it: only the start of longer texts. */
-  kramas: (number[] | null)[];
-  /** The krama of a text which is read as exactly one, else `-1` */
-  single_krama: Int16Array;
-  /** The krama with the same text, for a text without a krama of its own, else `-1` */
-  fallback_krama_idx: Int16Array;
-  /** The kind to use instead of the one of the krama, `LIST_KIND_NONE` if it is the one to use */
-  fallback_kind: Uint8Array;
+  /** The kramas of each text, `-1` in it: only the start of longer texts. Without any of its own
+   * (`has_krama`) it is the krama with the same text, or empty if there is none. */
+  kramas: (readonly number[])[];
+  has_krama: boolean[];
+  /** The kind of each text: the one of its kramas, if the data has no other one */
+  kinds: Uint8Array;
   /** The characters that continue each text to a longer one, and the index of that text. `null` if
    * there are none. */
   next_cps: (number[] | null)[];
@@ -74,6 +83,7 @@ export type TypingMap = TextMap & {
 export type ScriptData = {
   script_name: script_list_type;
   script_type: 'brahmic' | 'other';
+  is_tamil_ext: boolean;
   /** `''` if it is not a brahmic script */
   halant: string;
   /** `null` if it has none, or is not a brahmic script */
@@ -98,10 +108,8 @@ export type ScriptData = {
   krama_lengths: Uint8Array;
   /** The unit of the krama texts of one unit, `0` for the others */
   single_units: Uint16Array;
-  /** `LIST_KIND_*` of each krama */
+  /** `LIST_KIND_*` of each krama (brahmic scripts) */
   krama_kinds: Uint8Array;
-  /** `KRAMA_FLAG_HALANT | KRAMA_FLAG_NUQTA` */
-  krama_flags: Uint8Array;
   /** The krama of the mAtrA of each svara, `-1` for the others */
   krama_matra_idx: Int16Array;
   /** The action table of the usual characters (`usual_chars_of`), built on first use */
@@ -126,9 +134,9 @@ export const decodeBrahmicText = (text: string, base: number): string => {
   return decoded;
 };
 
-type MapEntry = [text: string, krama: number[] | null, fallback_kind: number, back_ref: number];
+type MapEntry = [text: string, krama: number[] | null, kind: number, back_ref: number];
 
-/** `text:krama/krama:fallback_kind:back_ref,...`, the empty fields at the end are left out */
+/** `text:krama/krama:kind:back_ref,...`, the empty fields at the end are left out */
 const decode_entries = (data: string, base: number): MapEntry[] =>
   data === ''
     ? []
@@ -170,7 +178,10 @@ const build_text_map = (
   main_block_id: number
 ): TextMap => {
   const texts = entries.map(([text]) => text);
-  const kramas = entries.map(([, krama]) => krama);
+  const kramas = entries.map(([text, krama]) => {
+    const krama_index = krama_by_text.get(text);
+    return krama ?? (krama_index === undefined ? [] : [krama_index]);
+  });
   const by_text = index_by_text(texts);
   const next_cps: (number[] | null)[] = texts.map(() => null);
   const next_targets: (number[] | null)[] = texts.map(() => null);
@@ -190,11 +201,8 @@ const build_text_map = (
   return {
     texts,
     kramas,
-    single_krama: Int16Array.from(kramas, (krama) => (krama?.length === 1 ? krama[0] : -1)),
-    fallback_krama_idx: Int16Array.from(texts, (text, i) =>
-      kramas[i] === null ? (krama_by_text.get(text) ?? -1) : -1
-    ),
-    fallback_kind: Uint8Array.from(entries, ([, , kind]) => kind),
+    has_krama: entries.map(([, krama]) => krama !== null),
+    kinds: Uint8Array.from(entries, ([, , kind], i) => kind || kind_of(kramas[i])),
     next_cps,
     next_targets,
     by_text,
@@ -218,7 +226,6 @@ const decode_script_data = (script_name: script_list_type): ScriptData => {
   const krama_lengths = Uint8Array.from(krama_texts, (text) => text.length);
   const single_units = new Uint16Array(count);
   const krama_kinds = new Uint8Array(count);
-  const krama_flags = new Uint8Array(count);
   const krama_matra_idx = new Int16Array(count).fill(-1);
   const halant = is_brahmic ? krama_texts[KRAMA_HALANT_IDX] : '';
   const nuqta = (is_brahmic && krama_texts[KRAMA_NUQTA_IDX]) || null;
@@ -226,28 +233,30 @@ const decode_script_data = (script_name: script_list_type): ScriptData => {
     for (let j = 0; j < text.length; j++) krama_units[(i << 3) + j] = text.charCodeAt(j);
     if (text.length === 1) single_units[i] = text.charCodeAt(0);
     if (!is_brahmic) return;
-    if (i >= KRAMA_SVARA_MATRA_START && i <= KRAMA_SVARA_MATRA_END) {
-      krama_kinds[i] = i & 1 ? LIST_KIND_SVARA : LIST_KIND_MATRA;
-      // (a short and a long vowel written the same have the mAtrA of the short one)
-      if (i & 1) krama_matra_idx[i] = i >= 3 && text === krama_texts[i - 2] ? i - 1 : i + 1;
-    } else if (i >= KRAMA_VYANJANA_START && i <= KRAMA_VYANJANA_END) {
-      krama_kinds[i] = LIST_KIND_VYANJANA;
-    }
-    krama_flags[i] =
-      (text === halant ? KRAMA_FLAG_HALANT : 0) | (text === nuqta ? KRAMA_FLAG_NUQTA : 0);
+    krama_kinds[i] = brahmic_krama_kind(i);
+    // In the canonical layout (`1..=44`), every svara sits at an odd index `i` with its mAtrA at
+    // `i + 1`. When a script writes a short and long vowel identically (`text === krama_texts[i - 2]`,
+    // e.g. Devanagari short `e`/`o` reusing `E`/`O`), point to the earlier mAtrA at `i - 1`.
+    if (krama_kinds[i] === LIST_KIND_SVARA)
+      krama_matra_idx[i] = i >= 3 && text === krama_texts[i - 2] ? i - 1 : i + 1;
   });
 
   const entries = decode_entries(map_data, base);
   const texts = new Set(entries.map(([text]) => text));
-  // The krama texts of more than one character are only in the data if they are read as something
-  // else. (Tamil ரு is ர + ு, not the vocalic r.)
+  // To keep the embedded script data compact (~16 KB), the generator omits two kinds of entries
+  // that are reconstructed losslessly here:
+  // 1. Multi-character krama texts (e.g. `kh`, `ai`) that simply map to their own krama index
+  //    (except vocalic r/l on scripts with flags > 2 like Tamil, where ரு is ர + ு, not ऋ).
   krama_texts.forEach((text, i) => {
     if (prefix_of(text) === '' || texts.has(text)) return;
     if (Number(flags) > 2 && i >= KRAMA_VOCALIC_START && i <= KRAMA_SVARA_MATRA_END) return;
     texts.add(text);
     entries.push([text, [i], LIST_KIND_NONE, -1]);
   });
-  // The same for the starts of longer texts. (The loop goes on to the ones it adds.)
+  // 2. Intermediate ancestor prefixes of longer entries (e.g. `kS` before `kSh`), needed so the
+  //    character-by-character trie walk can reach them. Note: iterating `entries` while pushing
+  //    new prefixes intentionally visits newly added prefixes too, walking all the way down to
+  //    length 1.
   for (const [text] of entries) {
     const prefix = prefix_of(text);
     if (prefix === '' || texts.has(prefix)) continue;
@@ -262,6 +271,7 @@ const decode_script_data = (script_name: script_list_type): ScriptData => {
   return {
     script_name,
     script_type: is_brahmic ? 'brahmic' : 'other',
+    is_tamil_ext: script_name === 'Tamil-Extended',
     halant,
     nuqta,
     schwa_property: is_brahmic && Number(flags) % 2 === 0,
@@ -272,8 +282,9 @@ const decode_script_data = (script_name: script_list_type): ScriptData => {
     dead_consonant_sign_index: is_brahmic
       ? map.texts.findIndex(
           (text, i) =>
-            map.kramas[i]?.length === 1 &&
-            krama_kinds[map.kramas[i]![0]] !== LIST_KIND_VYANJANA &&
+            map.has_krama[i] &&
+            map.kramas[i].length === 1 &&
+            krama_kinds[map.kramas[i][0]] !== LIST_KIND_VYANJANA &&
             text.endsWith(halant) &&
             is_consonant(text.slice(0, -halant.length))
         )
@@ -284,7 +295,6 @@ const decode_script_data = (script_name: script_list_type): ScriptData => {
     krama_lengths,
     single_units,
     krama_kinds,
-    krama_flags,
     krama_matra_idx,
     usual_chars: null
   };

@@ -28,7 +28,6 @@ import { execSync } from 'child_process';
 import { BMP_CODE_LAST_INDEX, LEAD_SURROGATE_RANGE } from './utils/non_bmp';
 import { type TransOptionsType, CustomOptionsInput } from './custom_options_input';
 import { ALTERNATE_TO_SCRIPT_MAP } from './lang_list/script_normalization';
-import { CHECK_IN, SCRIPT_TYPES, encodeLipiData } from './lipi_data_bin';
 import {
   lang_list_obj,
   script_list_obj,
@@ -1081,36 +1080,23 @@ async function make_custom_option_json() {
   for (const [key, value] of Object.entries(CustomOptionsInput)) {
     const rules: TransOptionsType[keyof TransOptionsType]['rules'] = [];
     for (const rule of value.rules) {
+      const indexes = (keys: readonly KramaKeysExtendedType[]) =>
+        keys.map((key) => kramaKeyIndex(resolveKramaKeysExtendedType(key)));
       if (rule.type === 'replace_prev_krama_keys') {
         rules.push({
           type: rule.type,
-          check_in: rule.check_in ?? value.check_in,
-          use_replace: rule.use_replace ?? value.use_replace,
-          prev: rule.prev.map((prev) => kramaKeyIndex(resolveKramaKeysExtendedType(prev))),
-          following: rule.following.map((following) =>
-            kramaKeyIndex(resolveKramaKeysExtendedType(following))
-          ),
-          replace_with: rule.replace_with.map((replace_with) =>
-            kramaKeyIndex(resolveKramaKeysExtendedType(replace_with))
-          )
+          prev: indexes(rule.prev),
+          following: indexes(rule.following),
+          replace_with: indexes(rule.replace_with)
         });
-      } else if (rule.type === 'direct_replace') {
+      } else {
         rules.push({
           type: rule.type,
-          check_in: rule.check_in ?? value.check_in,
-          use_replace: rule.use_replace ?? value.use_replace,
-          to_replace: rule.to_replace.map((to_replace) =>
-            to_replace.map((to_replace_item) =>
-              kramaKeyIndex(resolveKramaKeysExtendedType(to_replace_item))
-            )
-          ),
-          replace_text: rule.replace_text ? rule.replace_text : undefined,
+          to_replace: indexes(rule.to_replace),
+          replace_text: rule.replace_text,
           replace_with: rule.replace_text
             ? []
-            : rule.replace_with.map(
-                (replace_with) =>
-                  replace_with ? kramaKeyIndex(resolveKramaKeysExtendedType(replace_with)) : -1 // blank space
-              )
+            : rule.replace_with.flatMap((key) => (key ? indexes([key]) : -1)) // -1: blank space
         });
       }
     }
@@ -1124,8 +1110,6 @@ async function make_custom_option_json() {
   fs.writeFileSync(CUSTOM_OPTIONS_OUT_FOLDER, jsonOutput);
 }
 
-/** `lipi_data.bin` (see `lipi_data_bin.ts`): written to output/ and into the packages that
- * embed it (committed there), rewritten only when its content changes */
 function load_typing_maps(): Record<string, TypingMapData> {
   const typingMaps: Record<string, TypingMapData> = {};
   for (const file of fs.readdirSync(TYPING_MAPS_OUT_FOLDER).sort()) {
@@ -1136,22 +1120,6 @@ function load_typing_maps(): Record<string, TypingMapData> {
     );
   }
   return typingMaps;
-}
-
-function write_lipi_data_bin() {
-  const scripts: OutputScriptData[] = SCRIPT_LIST.map((script) =>
-    JSON.parse(fs.readFileSync(path.resolve(OUT_FOLDER, `${script}.json`), 'utf-8'))
-  );
-  const typingMaps = load_typing_maps();
-  const customOptions = JSON.parse(fs.readFileSync(CUSTOM_OPTIONS_OUT_FOLDER, 'utf-8'));
-  const bin = encodeLipiData(scripts, typingMaps, customOptions);
-  fs.writeFileSync(path.resolve(OUTPUT_DIR, 'lipi_data.bin'), bin);
-  for (const target of [
-    path.resolve(PACKAGES_DIR, 'rust/src/generated/lipi_data.bin'),
-    path.resolve(PACKAGES_DIR, 'go/lipilekhika/data/lipi_data.bin')
-  ]) {
-    write_if_changed(target, bin);
-  }
 }
 
 /** A single quoted JS string literal of `text` (fewer escapes than `JSON.stringify` for JSON text) */
@@ -1180,22 +1148,32 @@ const JS_BRAHMIC_ALPHABET = (() => {
 const JS_BRAHMIC_ALPHABET_SET = new Set(JS_BRAHMIC_ALPHABET);
 
 /**
- * The JS package embeds the script data of all scripts in one compact module,
- * `src/script_data/index.ts` (gitignored there), so every build (ESM, CommonJS, UMD) has it
- * without a fetch or a dynamic import.
+ * Emits the compact script data shared by JS, Rust, and Go:
+ * - `packages/js/src/script_data/index.ts` (gitignored, bundled into ESM/CJS/UMD)
+ * - `packages/rust/src/generated/script_data.txt` (committed)
+ * - `packages/go/lipilekhika/data/script_data.txt` (committed)
  *
- * Layout optimizations (verified by generation-time assertions, decoded lazily per script):
- * - Positional delimited strings instead of repeated JSON object keys and array syntax
- * - `krama_kinds`, `krama_matra_idx`, `halant`, `nuqta`, `schwa_character`, and `script_id` are
- *   derived at decode time (zero bytes stored)
- * - Brahmic codepoints in each script's dominant 128-cp Unicode block are encoded as 1-byte
- *   (top 86 offsets) or 2-byte `~X` (remaining offsets) ASCII, turning 3/4-byte UTF-8 into 1 byte
- *   and aligning ISCII scripts so gzip/brotli deduplicate them across scripts
- * - `next` continuation strings are omitted (derived in O(n) from keys) and losslessly
- *   reconstructable ancestor prefixes in `text_to_krama_map` are omitted (rebuilt & re-sorted), as
- *   are the krama texts of more than one character (read as that krama, unless they are listed)
- * - `custom_script_chars_arr` is deduplicated onto its shared `typing_map_ref`, and the 7 shared
- *   typing maps are delta-encoded against their best subset parent
+ * `script_data.txt` line layout (43 lines total; decoders rely on exact line positions):
+ * - Line 0:     `JS_BRAHMIC_ALPHABET` (86 safe ASCII chars)
+ * - Line 1:     top 86 Brahmic block offsets (1-byte encoded as `alphabet[i]`)
+ * - Line 2:     remaining Brahmic block offsets (2-byte encoded as `~` + `alphabet[i]`)
+ * - Lines 3..:  one line per script in `script_list_obj` order (`flags baseHex tmIdx kramaStr mapStr`)
+ * - Next 7:     one line per shared typing map in sorted name order (`parentIdx deltaMapStr customStr`)
+ * - Remaining:  one line per custom option in `CustomOptionsInput` order (`from to rules`)
+ *
+ * Note: script/language lists, aliases, and Rust/Go enums are NOT in `script_data.txt`; they are
+ * generated as source code (`scripts.rs`, `custom_options.rs`, `script_list_gen.go`, and TS imports
+ * from `@lipilekhika/script-data/lang_list`).
+ *
+ * Compression techniques (all verified by assertions below, decoded lazily per script):
+ * - Derived metadata (`krama_kinds`, `krama_matra_idx`, `halant`, `nuqta`, `schwa_character`,
+ *   `script_id`) is omitted completely (zero bytes stored).
+ * - Brahmic chars in each script's dominant 128-cp block use 1-byte / 2-byte ASCII offsets,
+ *   turning 3/4-byte UTF-8 into 1 byte and aligning ISCII blocks for gzip/brotli.
+ * - Trie `next` edges, multi-char krama entries, and reconstructable ancestor prefixes are omitted
+ *   from `mapStr` and rebuilt on decode.
+ * - `custom_script_chars_arr` is attached to its shared typing map, and the 7 typing maps are
+ *   delta-encoded against their best subset parent.
  */
 function write_js_script_data() {
   const js_src = path.resolve(PACKAGES_DIR, 'js/src');
@@ -1338,7 +1316,9 @@ function write_js_script_data() {
     }
   }
 
-  // 2. Build the shared 1-byte (top 86) and 2-byte `~X` (remaining) Brahmic block-offset tables
+  // 2. Build the shared 1-byte (top 86) and 2-byte `~X` (remaining) Brahmic block-offset tables.
+  // Pick the 86 most frequent offsets across all scripts, then re-sort each bucket ascending for
+  // deterministic output and stable ASCII symbol assignment.
   const sortedByFreq = [...offsetFreq.entries()]
     .sort((a, b) => b[1] - a[1] || a[0] - b[0])
     .map(([off]) => off);
@@ -1350,6 +1330,8 @@ function write_js_script_data() {
   const offToAscii = new Map(topOffsets.map((off, i) => [off, JS_BRAHMIC_ALPHABET[i]]));
   const extToAscii = new Map(extOffsets.map((off, i) => [off, JS_BRAHMIC_ALPHABET[i]]));
 
+  // Encodes chars in `base..base+0x7f` via the 1-byte/2-byte offset tables; any literal char that
+  // collides with `~`, `` ` ``, or the offset alphabet is escaped with a leading `` ` ``.
   const encodeBrahmicText = (text: string, base: number): string => {
     let out = '';
     for (const ch of text) {
@@ -1400,8 +1382,8 @@ function write_js_script_data() {
   const typingMapNames = Object.keys(typingMaps).sort();
   /** a typing map in `script_data.txt`: its index in `typingMapNames`, not its name */
   const typingMapIndex = (name: string) => (name ? String(typingMapNames.indexOf(name)) : '');
-  const rustScriptLines = new Map<string, string>();
-  const rustTypingMapLines: string[] = [];
+  const textScriptLines = new Map<string, string>();
+  const textTypingMapLines: string[] = [];
   for (const s of scripts) {
     const base = scriptBase[s.script_name] ?? 0;
     const kramaTexts = s.krama_text_arr.map((e) => (typeof e === 'string' ? e : e[0]));
@@ -1455,7 +1437,7 @@ function write_js_script_data() {
     const encode = (typing_map_ref: string) =>
       `${flags} ${base ? base.toString(16) : ''} ${typing_map_ref} ${kramaStr} ${mapStr}`;
     const encoded = encode(s.typing_map_ref ?? '');
-    rustScriptLines.set(s.script_name, encode(typingMapIndex(s.typing_map_ref ?? '')));
+    textScriptLines.set(s.script_name, encode(typingMapIndex(s.typing_map_ref ?? '')));
     scriptLines.push(`  ${JSON.stringify(s.script_name)}: ${js_string_literal(encoded)}`);
   }
 
@@ -1472,7 +1454,8 @@ function write_js_script_data() {
   for (const name of tmNames) {
     const entries = typingMaps[name];
     const myKeys = tmEntryKeyMaps.get(name)!;
-    // Choose a strict-subset parent (fewer entries, or same size + lexicographically smaller) with smallest delta
+    // Choose a strict-subset parent (fewer entries, or same size + lexicographically smaller) with
+    // the smallest delta; the strict size/name tie-breaker guarantees an acyclic parent chain.
     let bestParent = '';
     let bestDelta: TypingTextToKramaMapEntry[] = entries;
     for (const cand of tmNames) {
@@ -1500,7 +1483,7 @@ function write_js_script_data() {
       .map((c) => (c[2] != null ? `${c[0]}:${c[1] ?? ''}:${c[2]}` : `${c[0]}:${c[1] ?? ''}`))
       .join(',');
     const encoded = `${bestParent} ${encodeMapEntries(bestDelta)} ${customStr}`;
-    rustTypingMapLines.push(
+    textTypingMapLines.push(
       `${typingMapIndex(bestParent)} ${encodeMapEntries(bestDelta)} ${customStr}`
     );
     tmLines.push(`  ${JSON.stringify(name)}: ${js_string_literal(encoded)}`);
@@ -1533,23 +1516,23 @@ function write_js_script_data() {
   const custom_options: TransOptionsType = JSON.parse(
     fs.readFileSync(CUSTOM_OPTIONS_OUT_FOLDER, 'utf-8')
   );
-  // The same encoded data for the `compact-data` feature of the Rust crate (the WASM build), read
-  // by `script_data/compact.rs`: a line each for the two offset lists, every script (in script
-  // list order), every typing map (in name order) and every custom option.
-  write_if_changed(
-    path.resolve(PACKAGES_DIR, 'rust/src/generated/script_data.txt'),
-    [
-      topOffsets.join(','),
-      extOffsets.join(','),
-      ...Object.keys(script_list_obj).map((script) => {
-        const line = rustScriptLines.get(script);
-        if (line === undefined) throw new Error(`No encoded script data for "${script}"`);
-        return line;
-      }),
-      ...rustTypingMapLines,
-      ...Object.values(custom_options).map(encodeCustomOption)
-    ].join('\n')
-  );
+  // The same encoded data for the Rust crate and the Go module, a line each for the alphabet and the
+  // two offset lists, every script (in script list order), every typing map (in name order, a script
+  // refers to its index) and every custom option.
+  const text = [
+    JS_BRAHMIC_ALPHABET,
+    topOffsets.join(','),
+    extOffsets.join(','),
+    ...Object.keys(script_list_obj).map((script) => {
+      const line = textScriptLines.get(script);
+      if (line === undefined) throw new Error(`No encoded script data for "${script}"`);
+      return line;
+    }),
+    ...textTypingMapLines,
+    ...Object.values(custom_options).map(encodeCustomOption)
+  ].join('\n');
+  write_if_changed(path.resolve(PACKAGES_DIR, 'rust/src/generated/script_data.txt'), text);
+  write_if_changed(path.resolve(PACKAGES_DIR, 'go/lipilekhika/data/script_data.txt'), text);
 }
 
 /** The kramas of the vocalic r and l (`R` to the mAtrA of `lRR`) */
@@ -1557,26 +1540,20 @@ const VOCALIC_KRAMAS = [37, 38, 39, 40, 41, 42, 43, 44];
 
 /**
  * A custom option as `from to rules`:
- * - `from`, `to`: `type:names` of the scripts it applies to (the type as in `lipi_data.bin`)
- * - `rules`, separated by `;`: `kind:use_replace:check_in:prev:following:replace_with:to_replace:replace_text`
- *   (the first three as in `lipi_data.bin`)
+ * - `from`, `to`: the scripts it applies to, script names and `brahmic`, `other` or `all`
+ * - `rules`, separated by `;`: `prev:<prev>:<following>:<replace_with>` or
+ *   `direct:<to_replace>:<replace_with>:<replace_text>`
  *
- * The items of a list are separated by `/`, the lists of `to_replace` by `,`.
+ * The items of a list are separated by `/`.
  */
 function encodeCustomOption(option: TransOptionsType[keyof TransOptionsType]): string {
-  const scripts = (type: keyof typeof SCRIPT_TYPES | undefined, names?: readonly string[]) =>
-    `${type ? SCRIPT_TYPES[type] : ''}:${(names ?? []).join('/')}`;
+  const scripts = (type?: string, names: readonly string[] = []) =>
+    [...(type ? [type] : []), ...names].join('/');
   const rules = option.rules.map((rule) =>
-    [
-      rule.type === 'direct_replace' ? 1 : 0,
-      rule.use_replace === undefined ? 0 : rule.use_replace ? 2 : 1,
-      rule.check_in ? CHECK_IN[rule.check_in] : 0,
-      rule.type === 'direct_replace' ? '' : rule.prev.join('/'),
-      rule.type === 'direct_replace' ? '' : rule.following.join('/'),
-      rule.replace_with.join('/'),
-      rule.type === 'direct_replace' ? rule.to_replace.map((g) => g.join('/')).join(',') : '',
-      rule.type === 'direct_replace' ? (rule.replace_text ?? '') : ''
-    ].join(':')
+    (rule.type === 'replace_prev_krama_keys'
+      ? ['prev', rule.prev.join('/'), rule.following.join('/'), rule.replace_with.join('/')]
+      : ['direct', rule.to_replace.join('/'), rule.replace_with.join('/'), rule.replace_text ?? '']
+    ).join(':')
   );
   const from = scripts(option.from_script_type, option.from_script_name);
   const to = scripts(option.to_script_type, option.to_script_name);
@@ -1584,9 +1561,9 @@ function encodeCustomOption(option: TransOptionsType[keyof TransOptionsType]): s
 }
 
 /** Writes a committed file, only when its content changes */
-function write_if_changed(target: string, content: string | Uint8Array) {
+function write_if_changed(target: string, content: string) {
   const rel = path.relative(PACKAGES_DIR, target);
-  if (fs.existsSync(target) && Buffer.from(content).equals(fs.readFileSync(target))) {
+  if (fs.existsSync(target) && fs.readFileSync(target, 'utf-8') === content) {
     console.log(`unchanged  ${rel}`);
     return;
   }
@@ -1635,7 +1612,7 @@ async function copy_script_data_json() {
       id: 'rust',
       // JSON input of `lipilekhika-datagen` (gitignored). It writes the committed
       // `src/scripts.rs` and `src/custom_options.rs`, rewriting a file only when its content
-      // changes (`src/generated/lipi_data.bin` is written here, by `write_lipi_data_bin`).
+      // changes (`src/generated/script_data.txt` is written here, by `write_js_script_data`).
       target: path.resolve(PACKAGES_DIR, 'rust/data'),
       minify: true,
       cwd: path.resolve(PACKAGES_DIR, 'rust'),
@@ -1667,7 +1644,8 @@ async function copy_script_data_json() {
     } else {
       fs.writeFileSync(target + '/script_list.json', JSON.stringify(script_list_data, null, 2));
     }
-    // Generate the committed binary artifacts from the JSON copied above.
+    // Generate the committed Rust source files (`src/scripts.rs`, `src/custom_options.rs`) from the
+    // JSON copied above.
     if (cmd) {
       try {
         execSync(cmd, { stdio: 'inherit', cwd });
@@ -1679,7 +1657,7 @@ async function copy_script_data_json() {
           console.warn(
             chalk.yellow(
               '⚠  packages/rust/src/scripts.rs and src/custom_options.rs were NOT updated with the new ' +
-                'script data (src/generated/lipi_data.bin was, so the crate is now out of sync).\n' +
+                'script data (src/generated/script_data.txt was, so the crate is now out of sync).\n' +
                 '   Install Rust/Cargo with the rustfmt component, then rerun `bun run make-script-data` ' +
                 '(or `cargo run -p lipilekhika-datagen` in packages/rust).'
             )
@@ -1742,18 +1720,15 @@ function generate_go_script_list_go() {
 
 package scriptdata
 
+// The keys of the custom options in the order of the data, their rules are applied in this order.
+var customOptionKeys = ${goStringSlice(Object.keys(CustomOptionsInput))}
+
 func generatedScriptListData() ScriptListData {
-	scripts := ${goStringSlice(scripts)}
-	scriptSet := make(map[string]struct{}, len(scripts))
-	for _, s := range scripts {
-		scriptSet[s] = struct{}{}
-	}
 	return ScriptListData{
-		Scripts:             scripts,
+		Scripts:             ${goStringSlice(scripts)},
 		Langs:               ${goStringSlice(langs)},
 		LangScriptMap:       ${goStringMap(LANG_SCRIPT_MAP)},
 		ScriptAlternatesMap: ${goStringMap(ALTERNATE_TO_SCRIPT_MAP)},
-		scriptSet:           scriptSet,
 	}
 }
 `;
@@ -1817,7 +1792,6 @@ async function main() {
   }
   // Always copy/generate downstream artifacts even if formatting fails.
   write_js_script_data();
-  write_lipi_data_bin();
   generate_go_script_list_go();
   await copy_script_data_json();
   generate_python_types_py();

@@ -1,318 +1,191 @@
 package transliterate
 
+// Step 1 of the transliteration: the entry of the text to krama map to read at a position.
+//
+// The map holds the texts of more than one character (and the ones that do not map to a single krama
+// entry). Every entry has the characters that can continue it, matchTextToKrama follows them to the
+// longest text. It does not back out of a longer text, the few cases where the longest text is not the
+// one to read are handled here by name.
+
 import (
 	"unicode/utf8"
 
 	"github.com/shubhattin/lipilekhika/packages/go/lipilekhika/internal/scriptdata"
 )
 
-// Step 1 of the transliteration: the entry of the text to krama map to read at a position.
-//
-// The map holds the texts of more than one character (and the ones that do not map to a single
-// krama entry). Every entry lists the characters that can continue it (`next`), the scan follows
-// them to the longest text. It does not back out of a longer text, the few cases where the
-// longest text is not the one to read are handled here by name.
+// entryOf is the entry of `text` in the map, nil if there is none
+func entryOf(m *scriptdata.Map, text string) *scriptdata.Entry {
+	if i := m.IndexOf(text); i >= 0 {
+		return &m.Entries[i]
+	}
+	return nil
+}
 
-// signHasBase reports whether the text before `index` is a syllable that a sign written as a dead
-// consonant (the Tamil anusvAra ம், see `DeadConsonantSignIndex`) can go with: a vyanjana (with
-// its inherent vowel), a svara or a mAtrA, looking past Vedic svaras. Else (the start of a word,
-// after a halant, a digit or a sign) it is the consonant + halant (ஸாத்ம்ய -> सात्म्य, not सात्ंय).
-func signHasBase(s *scriptdata.ScriptData, cursor *inputCursor, index int) bool {
-	end := index
-	for end > 0 {
-		if c, ok := cursor.peekAt(end - 1); !isVedicSvaraTail(c, ok) {
-			break
+// splitBeforeMark: decomposed (NFD) text, a letter is its base + combining marks (ī is i + U+0304), and
+// the base can continue the letter before it (a + i is ai, k + h is kh). When the match `text` cannot
+// take the `mark` after it but its last letter can, the match stops before that letter: kaī is k a ī
+// (कई), not kai + U+0304
+//
+// It returns the entry of the match without its last letter, nil if it is not so.
+func splitBeforeMark(m *scriptdata.Map, text string, mark rune) *scriptdata.Entry {
+	last, size := utf8.DecodeLastRuneInString(text)
+	head := entryOf(m, text[:len(text)-size])
+	if head == nil || !head.IsFullyRead() || entryOf(m, string([]rune{last, mark})) == nil {
+		return nil
+	}
+	return head
+}
+
+// splitOm: ॐ inside a word (after a letter) is read as the letters of its text, the longest part of it
+// which is read: IAST logoṃ is लोगों, SLP1 jAUM जाऊं (to a brahmic script the same is done after a
+// vyanjana)
+func splitOm(m *scriptdata.Map, om string) *scriptdata.Entry {
+	for len(om) > 0 {
+		_, size := utf8.DecodeLastRuneInString(om)
+		om = om[:len(om)-size]
+		if part := entryOf(m, om); part != nil && part.IsFullyRead() {
+			return part
 		}
-		end--
 	}
-	if end == 0 {
+	return nil
+}
+
+// signHasBase: whether the text before `start` is a syllable that a sign written as a dead consonant (the
+// Tamil anusvAra ம், see ScriptData.DeadConsonantSign) can go with: a vyanjana (with its inherent vowel),
+// a svara or a mAtrA, looking past Vedic svaras. Else (the start of a word, after a halant, a digit or a
+// sign) it is the consonant + halant (ஸாத்ம்ய -> सात्म्य, not सात्ंय).
+func (r *Run) signHasBase(start int) bool {
+	from, before := r.Config.from, r.text[:start]
+	last, size := utf8.DecodeLastRuneInString(before)
+	for isVedicSvara(last) {
+		before = before[:len(before)-size]
+		last, size = utf8.DecodeLastRuneInString(before)
+	}
+	if size == 0 {
 		return false
 	}
-	prev, ok := cursor.peekAt(end - 1)
-	if !ok {
-		return false
-	}
-	kramaIndex := kramaIndexOfChar(s, prev)
-	if kramaIndex < 0 && end >= 2 {
+	krama := from.KramaOfChar(last)
+	if krama == -1 {
 		// a vowel sign or vowel written as its parts (ௌ as ெ + ௗ): the text of the last two
-		if mapIndex := s.TextToKramaMapIndex(cursor.slice(end-2, end), false); mapIndex >= 0 {
-			if krama := s.TextToKramaMap.Krama(mapIndex); len(krama) > 0 {
-				kramaIndex = int(krama[len(krama)-1])
-			}
+		_, firstSize := utf8.DecodeLastRuneInString(before[:len(before)-size])
+		parts := entryOf(&from.Map, before[len(before)-size-firstSize:])
+		if parts != nil && len(parts.Krama) > 0 {
+			krama = parts.Krama[len(parts.Krama)-1]
 		}
 	}
-	switch kramaKind(s, kramaIndex) {
-	case scriptdata.ListKindVyanjana, scriptdata.ListKindSvara, scriptdata.ListKindMatra:
-		return true
+	kind := from.KramaKind(krama)
+	return kind != kindNone && kind != kindAnya
+}
+
+// retractToVowel: after a vyanjana, a match that starts with a vowel and then becomes something else
+// (`kAUM`: `A` `AU` `AUM` = ॐ) is read only up to that vowel. nil if it is not so.
+//
+// Only for a match without a single krama, or ॐ: no other one is past a vowel and something else
+// (TestRetractedMatchesHaveNoSingleKrama).
+func (r *Run) retractToVowel(match string) *scriptdata.Entry {
+	m := r.Config.readMap
+	var entry, vowel *scriptdata.Entry
+	for _, ch := range match {
+		if entry == nil {
+			entry = &m.Entries[m.Chars.Get(ch)]
+		} else {
+			entry = &m.Entries[entry.Next(ch)]
+		}
+		kind := scriptdata.KindOfKrama(entry.SingleKrama())
+		if entry.HasKrama && (kind == kindSvara || kind == kindMatra) {
+			vowel = entry
+		} else if entry.HasKrama && vowel != nil {
+			return vowel
+		}
+	}
+	return nil
+}
+
+// shortenMatch (from an `other` script) is the entry to read when the longest match `entry` from `start`
+// on, of several characters, is not the one. nil if it is.
+func (r *Run) shortenMatch(entry *scriptdata.Entry, start int) *scriptdata.Entry {
+	m := r.Config.readMap
+	krama := int16(-1)
+	if entry.HasKrama {
+		krama = entry.SingleKrama()
+	}
+	if krama <= 0 && r.Config.mode == modeOtherToBrahmic && r.prev.endsWithVyanjana() {
+		if vowel := r.retractToVowel(entry.Text); vowel != nil {
+			return vowel
+		}
+	}
+	next, nextSize := decodeRune(r.text, r.pos)
+	if isLatinCombiningMark(next) {
+		if head := splitBeforeMark(m, entry.Text, next); head != nil {
+			return head
+		}
+	}
+	if krama == scriptdata.KramaOm && isOmOnlyAtWordStart(r.Config.from, r.Config.to) {
+		if last, size := utf8.DecodeLastRuneInString(r.text[:start]); size > 0 && isInWord(last) {
+			// (the next key can change where it is split, see canResume)
+			r.isOmSplitAtEnd = nextSize == 0
+			return splitOm(m, entry.Text)
+		}
+	}
+	return nil
+}
+
+// matchTextToKrama is Step 1: the entry of the map to read, `pos` is moved to the end of its text.
+//
+//   - first: the entry of the first character, which starts at `start` (`pos` is after it)
+//
+// It returns nil if only the first character is read (in Step 2).
+func (r *Run) matchTextToKrama(first *scriptdata.Entry, start int) *scriptdata.Entry {
+	m, from := r.Config.readMap, r.Config.from
+	firstEnd, entry := r.pos, first
+	if from.IsTamilExt {
+		entry = r.taExtWalk(first)
+	} else {
+		for entry.HasNext() {
+			ch, size := decodeRune(r.text, r.pos)
+			next := entry.Next(ch)
+			if next < 0 {
+				break
+			}
+			entry = &m.Entries[next]
+			r.pos += size
+		}
+	}
+	if from.IsBrahmic {
+		// (a sign written as a dead consonant (Tamil anusvAra ம்) with no syllable to go with, at the start
+		// of a word or after a halant: only the consonant is read, the halant next)
+		sign := from.DeadConsonantSign
+		isSign := sign >= 0 && entry == &from.Map.Entries[sign]
+		if entry == nil || (isSign && !r.signHasBase(start)) {
+			r.pos = firstEnd
+			return nil
+		}
+	} else if r.pos != firstEnd {
+		if shorter := r.shortenMatch(entry, start); shorter != nil {
+			r.pos = start + len(shorter.Text)
+			return shorter
+		}
+	}
+	return entry
+}
+
+// isOnlyReadInLongerText: whether the character `ch`, which was just read, is not read by itself but
+// starts a longer text that is. The Sinhala ZWJ + al-lakuna `‍්` is a halant, while the ZWJ by itself is
+// a custom script character.
+func (r *Run) isOnlyReadInLongerText(ch rune) bool {
+	from := r.Config.from
+	if from.KramaOfChar(ch) != -1 {
+		return false
+	}
+	pos := r.pos
+	for i := from.Map.IndexOf(string(ch)); i >= 0; {
+		entry := &from.Map.Entries[i]
+		if entry.HasKrama && entry.HasOutput() {
+			return pos != r.pos
+		}
+		next, size := decodeRune(r.text, pos)
+		i = entry.Next(next)
+		pos += size
 	}
 	return false
-}
-
-// onlyReadInLongerText reports whether the character at `index` is not read by itself but starts a
-// longer text that is, walking text_to_krama_map like Step 1. The Sinhala ZWJ + al-lakuna `‍්` is
-// a halant, while the ZWJ by itself is a custom script character.
-func onlyReadInLongerText(s *scriptdata.ScriptData, cursor *inputCursor, index int) bool {
-	ch, ok := cursor.peekAt(index)
-	if !ok {
-		return false
-	}
-	mapIndex := s.TextToKramaMapCharIndex(ch, false)
-	if kramaIndexOfChar(s, ch) >= 0 ||
-		(mapIndex >= 0 && hasKramaOtherThanNeg1(s.TextToKramaMap.Krama(mapIndex))) {
-		return false
-	}
-	end := index + 1
-	read := false
-	for mapIndex >= 0 {
-		c, ok := cursor.peekAt(end)
-		if !ok {
-			break
-		}
-		nextIndex := s.TextToKramaMap.NextTarget(mapIndex, c)
-		if nextIndex < 0 {
-			break
-		}
-		end++
-		mapIndex = nextIndex
-		if hasKramaOtherThanNeg1(s.TextToKramaMap.Krama(mapIndex)) {
-			read = true
-		}
-	}
-	return read
-}
-
-// scanText is the text from `textIndex` to `endIndex` that is searched in the map. While a
-// Tamil-Extended superscript is being skipped (`taExtSkipIndex`) it is left out of it.
-func (ctx *transliterateCtx) scanText(textIndex, endIndex int) string {
-	skipIndex := ctx.taExtSkipIndex
-	if skipIndex == -1 {
-		return ctx.cursor.slice(textIndex, endIndex)
-	}
-	text := ctx.cursor.slice(textIndex, skipIndex)
-	if endIndex > skipIndex {
-		text += ctx.cursor.slice(skipIndex+1, endIndex)
-	}
-	return text
-}
-
-// nfdSplitBeforeMarkedLetter: Decomposed (NFD) text, a letter is its base + combining marks (ī is
-// i + U+0304), and the base can continue the letter before it (a + i is ai, k + h is kh). When
-// the match cannot take the mark after it but its last letter can, the match stops before that
-// letter: kaī is k a ī (कई), not kai + U+0304
-//
-// It returns the index in the map of the match without its last letter, `-1` if this is not the
-// case
-func (ctx *transliterateCtx) nfdSplitBeforeMarkedLetter(matchIndex, textIndex, endIndex int) int {
-	cursor := &ctx.cursor
-	mark, ok := cursor.peekAt(endIndex)
-	if !ok || !isLatinCombiningMark(mark) ||
-		ctx.textToKramaMap.NextTarget(matchIndex, mark) >= 0 {
-		return -1
-	}
-	last, ok := cursor.peekAt(endIndex - 1)
-	if !ok {
-		return -1
-	}
-	headIndex := ctx.lookupData.TextToKramaMapIndex(cursor.slice(textIndex, endIndex-1), ctx.useTypingMap)
-	if headIndex < 0 {
-		return -1
-	}
-	if !isFullyReadKrama(ctx.textToKramaMap.Krama(headIndex)) ||
-		ctx.lookupData.TextToKramaMapIndex(string(last)+string(mark), ctx.useTypingMap) < 0 {
-		return -1
-	}
-	return headIndex
-}
-
-func (ctx *transliterateCtx) scanLongestMatchWithTaExtSkip(textIndex int) (matchIndex, supIndex int, supDetached bool) {
-	cursor := &ctx.cursor
-	lookupData, useTypingMap := ctx.lookupData, ctx.useTypingMap
-	scanUnits := 0
-	lastValidVowelMatchIndex := -1
-	checkVowelRetraction := ctx.mode == modeOtherToBrahmic && ctx.prevEndsWithVyanjana()
-
-	for {
-		if isTaExtSuperscriptTail(cursor.peekAt(textIndex + scanUnits + 1)) {
-			scanUnits++
-		}
-		endIndex := textIndex + scanUnits + 1
-		charToSearch := ctx.scanText(textIndex, endIndex)
-		matchIndex = lookupData.TextToKramaMapIndex(charToSearch, useTypingMap)
-		if matchIndex < 0 {
-			return -1, -1, false
-		}
-		krama := ctx.textToKramaMap.Krama(matchIndex)
-		if checkVowelRetraction && len(krama) > 0 {
-			kramaID := krama[0]
-			if kramaID >= 0 {
-				kind := kramaKind(ctx.toData, int(kramaID))
-				isSingleVowel := len(krama) == 1 &&
-					(kind == scriptdata.ListKindSvara || kind == scriptdata.ListKindMatra)
-				if isSingleVowel {
-					lastValidVowelMatchIndex = matchIndex
-				} else if lastValidVowelMatchIndex >= 0 {
-					return lastValidVowelMatchIndex, -1, false
-				}
-			}
-		}
-		if ctx.textToKramaMap.Compact[matchIndex].HasTrans() {
-			nthCh, nthOk := cursor.peekAt(endIndex)
-			if ctx.isFromTamilExt && ctx.fromData.ScriptType == scriptdata.ScriptTypeBrahmic {
-				if index, sup, detached := ctx.taExtMatchWithSuperscript(matchIndex, charToSearch, endIndex, nthCh, nthOk); index >= 0 {
-					return index, sup, detached
-				}
-				if index := ctx.taExtSplitBeforeHalantMatra(matchIndex, charToSearch, endIndex, nthCh, nthOk); index >= 0 {
-					return index, -1, false
-				}
-			}
-			if nthOk && ctx.textToKramaMap.NextTarget(matchIndex, nthCh) >= 0 {
-				scanUnits++
-				continue
-			}
-		}
-		return matchIndex, -1, false
-	}
-}
-
-// scanLongestMatch follows the `next` characters of the entries of the map to the longest text at
-// `textIndex`, where the character is `ch`.
-//
-// It returns the index in `ctx.textToKramaMap` (`-1` if no match), and from Tamil-Extended the
-// superscript read with the match (`supIndex`, `-1` if none, and `supDetached`, see
-// `taExtMatchWithSuperscript`)
-func (ctx *transliterateCtx) scanLongestMatch(ch rune, textIndex int) (matchIndex, supIndex int, supDetached bool) {
-	if ctx.taExtSkipIndex != -1 {
-		return ctx.scanLongestMatchWithTaExtSkip(textIndex)
-	}
-	cursor := &ctx.cursor
-	lookupData, useTypingMap := ctx.lookupData, ctx.useTypingMap
-	matchIndex = lookupData.TextToKramaMapCharIndex(ch, useTypingMap)
-	if matchIndex < 0 {
-		return -1, -1, false
-	}
-	compactMap := ctx.textToKramaMap.Compact
-	overflow := ctx.textToKramaMap.Overflow
-	toMeta := ctx.toData.KramaMeta
-
-	scanUnits := 0
-	lastValidVowelMatchIndex := -1
-	checkVowelRetraction := ctx.mode == modeOtherToBrahmic && ctx.prevEndsWithVyanjana()
-
-	for {
-		endIndex := textIndex + scanUnits + 1
-		entry := compactMap[matchIndex]
-		hasTrans := entry.HasTrans()
-
-		// vowel retraction support (kAUM etc.)
-		if checkVowelRetraction && (lastValidVowelMatchIndex >= 0 || hasTrans) {
-			if entry.SingleKrama >= 0 {
-				kind := toMeta[entry.SingleKrama].Kind
-				if kind == scriptdata.ListKindSvara || kind == scriptdata.ListKindMatra {
-					lastValidVowelMatchIndex = matchIndex
-				} else if lastValidVowelMatchIndex >= 0 {
-					return lastValidVowelMatchIndex, -1, false
-				}
-			} else if lastValidVowelMatchIndex >= 0 {
-				krama := ctx.textToKramaMap.Krama(matchIndex)
-				if len(krama) > 0 && krama[0] >= 0 {
-					return lastValidVowelMatchIndex, -1, false
-				}
-			}
-		}
-
-		// extend match if transitions allow it
-		if hasTrans {
-			nthCh, nthOk := cursor.peekAt(endIndex)
-
-			// Tamil-Extended special handling (superscript numbers after matra/halant/svara)
-			if ctx.isFromTamilExt && ctx.fromData.ScriptType == scriptdata.ScriptTypeBrahmic {
-				charToSearch := ctx.textToKramaMap.Text(matchIndex)
-				if index, sup, detached := ctx.taExtMatchWithSuperscript(matchIndex, charToSearch, endIndex, nthCh, nthOk); index >= 0 {
-					return index, sup, detached
-				}
-				if index := ctx.taExtSplitBeforeHalantMatra(matchIndex, charToSearch, endIndex, nthCh, nthOk); index >= 0 {
-					return index, -1, false
-				}
-			}
-
-			// Generic: direct trie transition without map hashing
-			if nthOk {
-				if nextIdx := entry.NextTarget(nthCh, overflow); nextIdx >= 0 {
-					matchIndex = nextIdx
-					scanUnits++
-					continue
-				}
-			}
-		}
-
-		if scanUnits > 0 && ctx.fromIsOther {
-			if mark, ok := cursor.peekAt(endIndex); ok && isLatinCombiningMark(mark) {
-				if headIndex := ctx.nfdSplitBeforeMarkedLetter(matchIndex, textIndex, endIndex); headIndex >= 0 {
-					return headIndex, -1, false
-				}
-			}
-		}
-		return matchIndex, -1, false
-	}
-}
-
-// isDeadConsonantSignWithoutBase: a sign written as a dead consonant (Tamil anusvAra ம்) with no
-// syllable to go with (the start of a word, after a halant), only the consonant is read (in
-// Step 2), the halant next
-func (ctx *transliterateCtx) isDeadConsonantSignWithoutBase(matchIndex, textIndex int) bool {
-	return matchIndex == ctx.fromData.DeadConsonantSignIndex && !ctx.useTypingMap &&
-		!signHasBase(ctx.fromData, &ctx.cursor, textIndex)
-}
-
-// splitOmInsideWord: ॐ inside a word (after a letter) is read as the letters of its text, the
-// longest part of it which is read: IAST logoṃ is लोगों, SLP1 jAUM जाऊं (to a brahmic script the
-// same is done after a vyanjana, the vowel retraction)
-//
-// It returns the index in the map of that part, `matchIndex` if the match is not ॐ inside a word
-func (ctx *transliterateCtx) splitOmInsideWord(matchIndex, textIndex int) int {
-	if textIndex <= 0 {
-		return matchIndex
-	}
-	if prev, ok := ctx.cursor.peekAt(textIndex - 1); !ok || !isWordRune(prev) {
-		return matchIndex
-	}
-	if krama := ctx.textToKramaMap.Krama(matchIndex); len(krama) != 1 || krama[0] != omKramaIndex {
-		return matchIndex
-	}
-	matched := ctx.textToKramaMap.Text(matchIndex)
-	for end := len(matched) - 1; end > 0; end-- {
-		if !utf8.RuneStart(matched[end]) {
-			continue
-		}
-		index := ctx.lookupData.TextToKramaMapIndex(matched[:end], ctx.useTypingMap)
-		if index < 0 {
-			continue
-		}
-		if isFullyReadKrama(ctx.textToKramaMap.Krama(index)) {
-			return index
-		}
-	}
-	return matchIndex
-}
-
-// matchTextToKrama is Step 1: match text_to_krama_map / typing_text_to_krama_map
-//
-// It only reads the context: a Tamil-Extended superscript read with the match is returned (the
-// loop then skips it), also when the match itself is dropped here.
-//
-// (the Tamil-Extended matches index into `fromData.TextToKramaMapArr`, which is
-// `ctx.textToKramaMap` as the typing map is only used with `Normal` as the input)
-//
-// `ch` is the character at `textIndex`. The results are the ones of scanLongestMatch.
-func (ctx *transliterateCtx) matchTextToKrama(ch rune, textIndex int) (matchIndex, supIndex int, supDetached bool) {
-	matchIndex, supIndex, supDetached = ctx.scanLongestMatch(ch, textIndex)
-	if matchIndex < 0 {
-		return
-	}
-	if ctx.isDeadConsonantSignWithoutBase(matchIndex, textIndex) {
-		matchIndex = -1
-	} else if ctx.omOnlyAtWordStart {
-		matchIndex = ctx.splitOmInsideWord(matchIndex, textIndex)
-	}
-	return
 }

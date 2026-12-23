@@ -4,14 +4,14 @@
 //! - `src/scripts.rs`: `Script` / `ScriptListEnum` enums and the script/language lists
 //! - `src/custom_options.rs`: the `CustomOptions` struct
 //!
-//! The script data itself, `src/generated/lipi_data.bin`, is written by `make-script-data`
-//! (`lipi_script_data/src/lipi_data_bin.ts`), not here.
+//! The script data itself, `src/generated/script_data.txt`, is written by `make-script-data`
+//! (`lipi_script_data/src/make_output_script_data.ts`), not here.
 //!
 //! The Rust files are generated with `quote!`, pretty-printed with `prettyplease` and then
 //! formatted with `rustfmt` (so `cargo fmt` leaves them alone).
 //!
 //! Files are only rewritten when their content changes. The encoding is deterministic, so
-//! unchanged data never shows up as a (binary) diff in git.
+//! unchanged data never shows up as a diff in git.
 //!
 //! Usage: `cargo run -p lipilekhika-datagen [-- --check]`
 //! `--check` writes nothing and exits with status 1 if any file is out of date.
@@ -98,7 +98,7 @@ fn generate(root: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
     let custom_options_json: CustomOptionMapJson =
         read_json(&data_dir.join("custom_options.json"))?;
 
-    // Script data in `script_list.json` order, so the blob index equals the
+    // Script data in `script_list.json` order, so the line of a script is the
     // `ScriptListEnum` discriminant (and never depends on directory listing order).
     let script_data_dir = data_dir.join("script_data");
     for name in script_list.scripts.keys() {

@@ -25,9 +25,9 @@ lto = true
 codegen-units = 1
 opt-level = 3
 
-# WASM-only release: size-tuned LLVM (`opt-level = "z"`, paired with `wasm-opt -O3`: 10 KB smaller
-# than "s" and about 5% slower) and abort (no unwinding on wasm32).
+# WASM-only release: `opt-level = 2`, paired with `wasm-opt -O3` ("z" is 20 KB smaller and about 8%
+# slower on V8), and abort (no unwinding on wasm32).
 [profile.wasm-release]
 inherits = "release"
-opt-level = "z"
+opt-level = 2
 panic = "abort"

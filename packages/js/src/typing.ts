@@ -1,23 +1,23 @@
 import { normalizeScriptOrThrow } from './utils/errors';
 import {
+  LIST_KIND_ANYA,
   LIST_KIND_MATRA,
+  LIST_KIND_NONE,
   LIST_KIND_SVARA,
   LIST_KIND_VYANJANA,
   getScriptData,
   typing_map_of
 } from './utils/get_script_data';
 import { single_code_point } from './utils/get_script_data/char_table';
+import { create_ctx } from './transliteration/context';
 import {
-  resolve_transliteration_rules,
-  transliterate_text_core
+  checkpoint_for,
+  new_checkpoints,
+  transliterate_typing
 } from './transliteration/transliterate';
-import {
-  new_checkpoint,
-  transliterate_typing_fast,
-  typing_context_length
-} from './transliteration/fast_paths';
-import { load_out, out, out_text } from './transliteration/output_buffer';
-import { is_fully_read } from './transliteration/text_map';
+import { is_fully_read } from './transliteration/matcher';
+import { TYPING_ALIASES, is_om_only_at_word_start, is_word_cp } from './transliteration/helpers';
+import { output, output_text } from './transliteration/output_buffer';
 import type { ScriptLangType } from './types';
 import { is_surrogate_code_point } from './utils/validate_input';
 import {
@@ -66,7 +66,7 @@ const isLowSurrogate = (code: number) => code >= 0xdc00 && code <= 0xdfff;
 
 /**
  * Typing keeps the input of the current context: a key transliterates it from the last token on
- * (see `TypingCheckpoint`), an option change all of it. The context is cleared at a space or
+ * (see `Checkpoints`), an option change all of it. The context is cleared at a space or
  * punctuation, but a long run of letters would keep growing. Once the context input is `CONTEXT_TRIM_LENGTH` keys (code points) long, its start is
  * committed, keeping about the last `CONTEXT_KEEP_LENGTH` (see `commitContextStart`).
  * Counted in code points, like the Rust and Go versions, so all of them commit at the same keys.
@@ -83,7 +83,7 @@ const prevCodePointIndex = (text: string, i: number) =>
     : i - 1;
 
 /** A monotonic clock in milliseconds; the wall clock where there is no `performance` global */
-const nowMs = () => globalThis.performance?.now() ?? Date.now();
+const clock: { now(): number } = globalThis.performance ?? Date;
 
 /** `ready` of every typing context (deprecated): the script data is part of the package */
 const READY: Promise<void> = Promise.resolve();
@@ -116,16 +116,14 @@ export type TypingDiff = {
 export function createTypingContext(typing_lang: ScriptLangType, options?: TypingContextOptions) {
   const normalized_typing_lang = normalizeScriptOrThrow(typing_lang);
   const resolved_options = resolveTypingContextOptions(options);
-  let use_native_numerals = resolved_options.use_native_numerals;
-  let include_inherent_vowel = resolved_options.include_inherent_vowel;
 
-  /** The input of the context which the next key does not change (kept for a change of the options
+  /** The input of the context which the last key did not change (kept for a change of the options
    * and `commitContextStart`) */
   let settled_input = '';
-  /** The rest of it, from the checkpoint on (mostly the last token), and the output of the rest */
+  /** The rest of it, from where the last key resumed on (one or two tokens), and its output */
   let curr_input = '';
   let curr_output = '';
-  let checkpoint = new_checkpoint();
+  let checkpoints = new_checkpoints();
 
   /** length of the whole input in code points (keys) */
   let curr_input_length = 0;
@@ -134,56 +132,49 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
   let next_trim_length = CONTEXT_TRIM_LENGTH;
 
   const auto_context_clear_time_ms = resolved_options.auto_context_clear_time_ms;
-  /** `nowMs()` of the last key: a monotonic clock, like `Instant` in the Rust context */
+  /** `clock.now()` of the last key: a monotonic clock, like `Instant` in the Rust context */
   let last_time_ms: number | null = null;
 
-  // The script data, the typing map, the rules and the lookup tables are prepared here, once, so
-  // that every key is only the transliteration of the context.
-  const from_script_data = getScriptData('Normal');
-  const to_script_data = getScriptData(normalized_typing_lang);
-  typing_map_of(to_script_data);
-  const { trans_options, custom_rules } = resolve_transliteration_rules(
-    from_script_data,
-    to_script_data
-  );
-  /** (`Normal` has no typing map, it takes the generic path) */
-  const use_fast_path = custom_rules.length === 0 && normalized_typing_lang !== 'Normal';
-  const is_tamil_extended = normalized_typing_lang === 'Tamil-Extended';
+  // The script data, the typing map and the lookup tables are prepared here, once, so that every
+  // key is only the transliteration of the context.
+  const ctx = create_ctx(getScriptData('Normal'), getScriptData(normalized_typing_lang), true);
+  ctx.use_native_numerals = resolved_options.use_native_numerals;
+  ctx.include_inherent_vowel = resolved_options.include_inherent_vowel;
+  const aliases = TYPING_ALIASES[normalized_typing_lang];
 
-  /** Cleares all internal states and contexts */
   function clearContext() {
     last_time_ms = null;
     settled_input = '';
     curr_input = '';
     curr_output = '';
-    checkpoint = new_checkpoint();
+    resetCheckpoints();
     curr_input_length = 0;
     curr_context_length = 0;
     next_trim_length = CONTEXT_TRIM_LENGTH;
   }
 
-  /**
-   * @param at_text_end the input is at the end of the typed text. Else (the head of a long
-   * context, see `commitContextStart`) the inherent vowel option does not apply, it is only for
-   * the last vyanjana of the text (`kkk` is क्क्क, its head `kk` on its own would be क्क)
-   */
-  const transliterateInput = (input: string, at_text_end = true) =>
-    transliterate_text_core(input, from_script_data, to_script_data, trans_options, custom_rules, {
-      typing_mode: true,
-      useNativeNumerals: use_native_numerals,
-      includeInherentVowel: include_inherent_vowel && at_text_end
-    });
+  function resetCheckpoints() {
+    checkpoints = new_checkpoints();
+    ctx.starts_in_word = false;
+  }
+
+  /** Transliterates `input` from its start. The result is left in `output`. */
+  function transliterateInput(input: string) {
+    resetCheckpoints();
+    return transliterate_typing(ctx, input, checkpoints.end, new_checkpoints());
+  }
 
   /** Goes back to the start of the context: the next key transliterates all of the input again.
    * (Called before an option is changed.) */
-  function resetCheckpoint() {
+  function restartContext() {
     if (settled_input !== '') {
       curr_input = settled_input + curr_input;
       settled_input = '';
       // the output of the settled input was not kept, this is what was typed so far
-      curr_output = transliterateInput(curr_input).output;
+      transliterateInput(curr_input);
+      curr_output = output_text();
     }
-    checkpoint = new_checkpoint();
+    resetCheckpoints();
   }
 
   /**
@@ -194,7 +185,7 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
    * The head's output is then final, the context continues with the tail.
    */
   function commitContextStart() {
-    resetCheckpoint();
+    restartContext();
     // start of the last `CONTEXT_KEEP_LENGTH` code points, each try moves one code point back
     let split = curr_input.length;
     for (let i = 0; i < CONTEXT_KEEP_LENGTH; i++) split = prevCodePointIndex(curr_input, split);
@@ -204,19 +195,24 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
       tries++, split = prevCodePointIndex(curr_input, split)
     ) {
       const tail_input = curr_input.substring(split);
-      const tail = transliterateInput(tail_input);
+      const tail_context_length = transliterateInput(tail_input);
+      const tail_output = output_text();
       if (
-        tail.output === '' ||
-        tail.context_length !== curr_context_length ||
-        !curr_output.endsWith(tail.output)
+        tail_output === '' ||
+        tail_context_length !== curr_context_length ||
+        !curr_output.endsWith(tail_output)
       )
         continue;
-      const head = transliterateInput(curr_input.substring(0, split), false);
-      if (head.output.length + tail.output.length !== curr_output.length) continue;
-      if (!curr_output.startsWith(head.output)) continue;
+      // The inherent vowel option is only for the last vyanjana of the text, not for the one of the
+      // head (`kkk` is क्क्क, its head `kk` on its own would be क्क)
+      const { include_inherent_vowel } = ctx;
+      ctx.include_inherent_vowel = false;
+      transliterateInput(curr_input.substring(0, split));
+      ctx.include_inherent_vowel = include_inherent_vowel;
+      if (output_text() + tail_output !== curr_output) continue;
       curr_input = tail_input;
       curr_input_length = CONTEXT_KEEP_LENGTH + tries;
-      curr_output = tail.output;
+      curr_output = tail_output;
       next_trim_length = CONTEXT_TRIM_LENGTH;
       return;
     }
@@ -237,7 +233,7 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
     }
     // a lone surrogate is U+FFFD, as in the Rust based contexts (a Rust string can not hold one)
     if (is_surrogate_code_point(first_code_point)) first_code_point = 0xfffd;
-    const curr_time_ms = nowMs();
+    const curr_time_ms = clock.now();
     // in whole milliseconds, like the Rust context (`Duration::as_millis`)
     if (
       last_time_ms !== null &&
@@ -245,52 +241,44 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
     ) {
       clearContext();
     }
-    if (is_tamil_extended) {
-      // the typing aliases of the Vedic svaras (`applyTypingInputAliases`), a key at a time
-      if (first_code_point === 0x27)
-        first_code_point = 0x2191; // ' -> ↑
-      else if (first_code_point === 0x5f) first_code_point = 0x2193; // _ -> ↓
-    }
-    curr_input += String.fromCodePoint(first_code_point);
+    const char = String.fromCodePoint(first_code_point);
+    const typed = aliases?.[char] ?? char;
     curr_input_length++;
-    const prev_output = curr_output;
 
-    /** the output is in `out[0..length]` */
-    let length: number;
-    let context_length: number;
-    if (use_fast_path) {
-      length = transliterate_typing_fast(
-        curr_input,
-        checkpoint,
-        from_script_data,
-        to_script_data,
-        use_native_numerals,
-        include_inherent_vowel
-      );
-      context_length = typing_context_length();
-    } else {
-      const result = transliterateInput(curr_input);
-      length = load_out(result.output);
-      context_length = result.context_length;
+    const from = checkpoint_for(ctx, checkpoints, typed.codePointAt(0)!);
+    const { in_pos, out_pos } = from;
+    // Unlike Rust (which keeps one full `curr_input` string and indexes at `start.in_pos`), JS
+    // slices off the settled prefix into `settled_input` so `transliterate_typing` always runs on
+    // a tiny 1-2 token `curr_input`. Because `start === 0` in `curr_input` may now actually be
+    // mid-word, we remember whether the char right before `in_pos` was a word char (`starts_in_word`)
+    // so `is_om_only_at_word_start` still behaves identically.
+    if (in_pos > 0) {
+      if (is_om_only_at_word_start(ctx.from, ctx.to))
+        ctx.starts_in_word = is_word_cp(
+          curr_input.codePointAt(prevCodePointIndex(curr_input, in_pos))!
+        );
+      settled_input += curr_input.substring(0, in_pos);
     }
+    curr_input = curr_input.substring(in_pos) + typed;
+    const context_length = transliterate_typing(ctx, curr_input, from, checkpoints);
+    const { units, at: length } = output;
 
-    // calculate the diff (the settled output before it is the same)
-    const min_length = length < prev_output.length ? length : prev_output.length;
+    // calculate the diff (the output before `out_pos` is settled)
+    const prev_length = curr_output.length - out_pos;
+    const min_length = length < prev_length ? length : prev_length;
     let common_index = 0;
-    while (common_index < min_length && out[common_index] === prev_output.charCodeAt(common_index))
+    while (
+      common_index < min_length &&
+      units[common_index] === curr_output.charCodeAt(out_pos + common_index)
+    )
       common_index++;
     // do not split a surrogate pair: if only its high surrogate is common, it is replaced as well
-    if (common_index > 0 && isHighSurrogate(out[common_index - 1])) common_index--;
-    const diff_add_text = out_text(common_index, length);
-    const to_delete_chars_count = prev_output.length - common_index;
+    if (common_index > 0 && isHighSurrogate(units[common_index - 1])) common_index--;
+    const diff_add_text = output_text(common_index);
+    const to_delete_chars_count = prev_length - common_index;
 
     if (context_length > 0) {
-      const { in_pos, out_pos } = checkpoint;
-      if (in_pos > 0) {
-        settled_input += curr_input.substring(0, in_pos);
-        curr_input = curr_input.substring(in_pos);
-      }
-      curr_output = out_pos === common_index ? diff_add_text : out_text(out_pos, length);
+      curr_output = common_index === 0 ? diff_add_text : output_text();
       curr_context_length = context_length;
       if (curr_input_length >= next_trim_length) commitContextStart();
     } else {
@@ -299,11 +287,8 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
 
     last_time_ms = curr_time_ms;
     return {
-      /** These number of characters need to be deleted from the current "app" input state */
       to_delete_chars_count,
-      /** These characters need to be added to the current "app" input state */
       diff_add_text,
-      /** Remaining internal context length (0 means context was cleared) */
       context_length
     };
   }
@@ -321,17 +306,17 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
     /** @throws TypeError if the value is not a boolean */
     updateUseNativeNumerals: (useNativeNumerals: boolean) => {
       checkBooleanOption('useNativeNumerals', useNativeNumerals, false);
-      if (use_native_numerals !== useNativeNumerals) resetCheckpoint();
-      use_native_numerals = useNativeNumerals;
+      if (ctx.use_native_numerals !== useNativeNumerals) restartContext();
+      ctx.use_native_numerals = useNativeNumerals;
     },
     /** @throws TypeError if the value is not a boolean */
     updateIncludeInherentVowel: (includeInherentVowel: boolean) => {
       checkBooleanOption('includeInherentVowel', includeInherentVowel, false);
-      if (include_inherent_vowel !== includeInherentVowel) resetCheckpoint();
-      include_inherent_vowel = includeInherentVowel;
+      if (ctx.include_inherent_vowel !== includeInherentVowel) restartContext();
+      ctx.include_inherent_vowel = includeInherentVowel;
     },
-    getUseNativeNumerals: () => use_native_numerals,
-    getIncludeInherentVowel: () => include_inherent_vowel,
+    getUseNativeNumerals: () => ctx.use_native_numerals,
+    getIncludeInherentVowel: () => ctx.include_inherent_vowel,
     getNormalizedScript: () => normalized_typing_lang
   };
 }
@@ -643,17 +628,12 @@ export function clearTypingContextOnKeyDown(event: unknown, ctx: TypingContext) 
 
 type ListType = 'svara' | 'vyanjana' | 'anya' | 'mAtrA';
 
-const listTypeFromKind = (kind: number | undefined): ListType => {
-  switch (kind) {
-    case LIST_KIND_VYANJANA:
-      return 'vyanjana';
-    case LIST_KIND_MATRA:
-      return 'mAtrA';
-    case LIST_KIND_SVARA:
-      return 'svara';
-    default:
-      return 'anya';
-  }
+const LIST_TYPES: Record<number, ListType> = {
+  [LIST_KIND_NONE]: 'anya',
+  [LIST_KIND_ANYA]: 'anya',
+  [LIST_KIND_VYANJANA]: 'vyanjana',
+  [LIST_KIND_MATRA]: 'mAtrA',
+  [LIST_KIND_SVARA]: 'svara'
 };
 
 /**
@@ -664,14 +644,9 @@ const listTypeFromKind = (kind: number | undefined): ListType => {
  *
  * @returns The krama array with corresponding type for the script
  */
-export function getScriptKramaData(script: ScriptLangType) {
-  const normalized_typing_lang = normalizeScriptOrThrow(script);
-  const script_data = getScriptData(normalized_typing_lang);
-  const data: [text: string, type: ListType][] = script_data.krama_texts.map((text, i) => [
-    text,
-    listTypeFromKind(script_data.krama_kinds[i])
-  ]);
-  return data;
+export function getScriptKramaData(script: ScriptLangType): [text: string, type: ListType][] {
+  const { krama_texts, krama_kinds } = getScriptData(normalizeScriptOrThrow(script));
+  return krama_texts.map((text, i) => [text, LIST_TYPES[krama_kinds[i]]]);
 }
 
 /**
@@ -684,10 +659,8 @@ export function getScriptKramaData(script: ScriptLangType) {
  * @returns The texts the script reads
  */
 export function getScriptInputTexts(script: ScriptLangType): string[] {
-  const normalized_typing_lang = normalizeScriptOrThrow(script);
-  const script_data = getScriptData(normalized_typing_lang);
-  const { texts, kramas } = script_data.map;
-  return texts.filter((text, i) => text !== '' && is_fully_read(kramas[i]));
+  const { map } = getScriptData(normalizeScriptOrThrow(script));
+  return map.texts.filter((text, i) => text !== '' && is_fully_read(map, i));
 }
 
 /**
@@ -696,12 +669,47 @@ export function getScriptInputTexts(script: ScriptLangType): string[] {
  * @returns The typing data map for the script
  */
 export function getScriptTypingDataMap(script: ScriptLangType) {
-  const normalized_typing_lang = normalizeScriptOrThrow(script);
-  const script_data = getScriptData(normalized_typing_lang);
+  const script_data = getScriptData(normalizeScriptOrThrow(script));
   const typing_map = typing_map_of(script_data);
   type Item = [text: string, type: ListType, mappings: string[]];
-  /** The items with the same text (and type) as one, without the ones that have no key, or no text
-   * to show. We do this at the end so we don't disturb index-based mapping during population. */
+  const common: Item[] = script_data.krama_texts.map((text, i) => [
+    text,
+    LIST_TYPES[script_data.krama_kinds[i]],
+    []
+  ]);
+  const script_specific: Item[] = typing_map.custom_chars.map(([text, , kind]) => [
+    text,
+    LIST_TYPES[kind],
+    []
+  ]);
+  const multi_krama_keys: Item[] = [];
+
+  typing_map.texts.forEach((key, i) => {
+    const krama = typing_map.kramas[i];
+    const custom_back_ref = typing_map.custom_back_ref[i];
+    if (key === '') return;
+    if (custom_back_ref >= 0) {
+      script_specific[custom_back_ref][2].push(key);
+    } else if (krama.length === 1) {
+      // (one without a krama of its own is a prefix of longer keys which is a character too: `sh` ->
+      // श, the start of `shh`)
+      common[krama[0]]?.[2].push(key);
+    } else if (typing_map.next_cps[i] === null && is_fully_read(typing_map, i)) {
+      // A key of several krama (`x` -> क्ष). An intermediate typing state (`AU` of `AUM`) is
+      // not a key of its own
+      const text = krama.map((k) => script_data.krama_texts[k]).join('');
+      const last_kind = script_data.krama_kinds[krama[krama.length - 1]];
+      multi_krama_keys.push([text, LIST_TYPES[last_kind], [key]]);
+    }
+  });
+  // the keys which are not in the typing map at all (`m` -> म), read by their code point
+  for (const [text, krama_index] of getScriptData('Normal').krama_by_text)
+    if (!typing_map.by_text.has(text) && single_code_point(text) !== -1)
+      common[krama_index][2].push(text);
+
+  /** The items with the same text (and type) as one. A key whose character this script lacks falls
+   * back to an empty text (`.a1` to the a1 mAtrA, which is the empty a mAtrA in Devanagari),
+   * nothing to show for it. The context clearing `q` has no text either. */
   const mergeItems = (items: Item[]) => {
     const merged = new Map<string, Item>();
     for (const [text, type, mappings] of items) {
@@ -711,136 +719,11 @@ export function getScriptTypingDataMap(script: ScriptLangType) {
     }
     return [...merged.values()].filter(([text, , mappings]) => text !== '' && mappings.length > 0);
   };
-  const res: {
-    common_krama_map: Item[];
+  return {
+    common_krama_map: mergeItems([...common, ...multi_krama_keys]),
     /** Contains mappings for script specific characters.
-     * uplicate key mappings are handled in the common_krama_map.
+     * Duplicate key mappings are handled in the common_krama_map.
      */
-    script_specific_krama_map: Item[];
-  } = {
-    common_krama_map: script_data.krama_texts.map((text, i) => [
-      text,
-      listTypeFromKind(script_data.krama_kinds[i]),
-      []
-    ]),
-    script_specific_krama_map: typing_map.custom_chars.map((val) => [
-      val[0],
-      listTypeFromKind(val[2]),
-      []
-    ])
+    script_specific_krama_map: mergeItems(script_specific)
   };
-
-  const multi_krama_keys: Item[] = [];
-  for (let i = 0; i < typing_map.texts.length; i++) {
-    const normal_text_map = typing_map.texts[i];
-    if (normal_text_map === '') continue;
-
-    const custom_back_ref = typing_map.custom_back_ref[i];
-    const krama = typing_map.kramas[i];
-    const has_next = typing_map.next_cps[i] !== null;
-
-    if (custom_back_ref >= 0) {
-      res.script_specific_krama_map[custom_back_ref][2].push(normal_text_map);
-    } else if (krama && krama.length === 1) {
-      const krama_index = krama[0] ?? -1;
-      if (krama_index !== -1) {
-        res.common_krama_map[krama_index][2].push(normal_text_map);
-      }
-    } else if (krama && krama.length > 1) {
-      // A key of several krama (`x` -> क्ष). An intermediate typing state (`AU` of `AUM`) is
-      // not a key of its own
-      if (has_next || krama.some((k) => k === -1)) continue;
-      const text = krama.map((k) => script_data.krama_texts[k] ?? '').join('');
-      const last_krama = krama[krama.length - 1];
-      const type = listTypeFromKind(script_data.krama_kinds[last_krama]);
-      multi_krama_keys.push([text, type, [normal_text_map]]);
-    } else if (!krama?.length) {
-      // a prefix of longer keys which is a character too (`sh` -> श, the start of `shh`)
-      // it is read from the Normal krama (Step 2 of the transliteration)
-      const krama_index = typing_map.fallback_krama_idx[i];
-      if (krama_index !== -1) res.common_krama_map[krama_index][2].push(normal_text_map);
-    }
-  }
-  // the keys which are not in the typing map at all (`m` -> म), read by their code point
-  for (const [text, krama_index] of getScriptData('Normal').krama_by_text) {
-    if (typing_map.by_text.has(text) || single_code_point(text) === -1) continue;
-    res.common_krama_map[krama_index][2].push(text);
-  }
-
-  // A key whose character this script lacks falls back to an empty text (`.a1` to the
-  // a1 mAtrA, which is the empty a mAtrA in Devanagari), nothing to show for it. The context
-  // clearing `q` has no text either.
-  res.common_krama_map = mergeItems([...res.common_krama_map, ...multi_krama_keys]);
-  res.script_specific_krama_map = mergeItems(res.script_specific_krama_map);
-
-  return res;
 }
-
-/*
-
-Old Approach without `setRangeText`
-
-async function handleTypingInputEvent(
-  typingContext: TypingContext,
-  event: any,
-  onValueChange?: (updatedValue: string) => void,
-  enabled_?: boolean
-) {
-  const enabled = enabled_ ?? true;
-  if (!enabled) {
-    onValueChange?.(event.currentTarget.value);
-    return;
-  }
-  // react synthetic event handling
-  const isReactSyntheticEvent = 'nativeEvent' in event;
-  const isInputEvent = isReactSyntheticEvent
-    ? typeof InputEvent !== 'undefined' &&
-      event?.nativeEvent instanceof InputEvent &&
-      event.nativeEvent.data !== null
-    : typeof InputEvent !== 'undefined' && event instanceof InputEvent && event.data !== null;
-  const inputElement = isReactSyntheticEvent ? event.nativeEvent.target : event.currentTarget;
-  if (isInputEvent) {
-    if (isReactSyntheticEvent && onValueChange) {
-      // extra step required in react
-      onValueChange(event.currentTarget.value);
-    }
-    await typingContext.ready;
-
-    const inputData = isReactSyntheticEvent ? event.nativeEvent.data : event.data;
-    const { diff_add_text, to_delete_chars_count } = typingContext.takeKeyInput(inputData);
-    const currentValue = inputElement.value;
-    const cursorPosition = (inputElement.selectionStart ?? 0) + 1;
-
-    // Split the text into three parts: before cursor, changed part, and after cursor
-    const deleteStartPosition = cursorPosition - to_delete_chars_count - 2;
-    const textBeforeCursor = currentValue.substring(0, deleteStartPosition);
-    const transliteratedText = diff_add_text;
-
-    let textAfterCursor = '';
-    const isAtEnd = currentValue.length + 1 === cursorPosition;
-    const isNotAtEnd = currentValue.length + 1 !== cursorPosition;
-
-    if (isAtEnd) {
-      textAfterCursor = currentValue.substring(cursorPosition + 1);
-    } else if (isNotAtEnd) {
-      textAfterCursor = currentValue.substring(cursorPosition - 1);
-    }
-
-    const newCursorPosition = textBeforeCursor.length + transliteratedText.length;
-    const updatedValue = textBeforeCursor + transliteratedText + textAfterCursor;
-
-    // Update the input element
-    inputElement.value = updatedValue;
-    inputElement.focus();
-    inputElement.selectionStart = newCursorPosition;
-    inputElement.selectionEnd = newCursorPosition;
-
-    onValueChange?.(updatedValue);
-  } else {
-    // Handle non-character events (delete, backspace, paste, etc.)
-    onValueChange?.(inputElement.value);
-    typingContext.clearContext();
-  }
-}
-
-*/

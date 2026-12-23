@@ -2,7 +2,8 @@ import {
   LIST_KIND_MATRA,
   LIST_KIND_NONE,
   LIST_KIND_VYANJANA,
-  type ScriptData
+  type ScriptData,
+  type TextMap
 } from '../utils/get_script_data';
 import type { script_list_type } from '../utils/lang_list';
 
@@ -22,6 +23,12 @@ export const krama_kind = (script_data: ScriptData, krama_index: number): number
 export const krama_matra = (script_data: ScriptData, krama_index: number): number =>
   script_data.krama_matra_idx[krama_index] ?? -1;
 
+/** The text that `cp` continues the text `index` of the map to, `-1` if none */
+export function next_text(map: TextMap, index: number, cp: number): number {
+  const next = map.next_cps[index]?.indexOf(cp) ?? -1;
+  return next === -1 ? -1 : map.next_targets[index]![next];
+}
+
 /** Whether the character is a mAtrA (vowel sign) of the script */
 export const is_matra_cp = (script_data: ScriptData, cp: number): boolean =>
   cp !== -1 &&
@@ -33,17 +40,25 @@ export const cp_at = (text: string, index: number): number => text.codePointAt(i
 /** UTF-16 code units taken by the code point */
 export const cp_width = (cp: number): number => (cp > 0xffff ? 2 : 1);
 
-// The last (at most 3) items read, a byte each, the last one the lowest: its kind and whether it is
-// a nuqta. What is written for an item between a brahmic and an `other` script depends on them.
+// Packed 24-bit history of the last (at most 3) items read, one byte per item (newest in bits 0..7):
+//   byte 2 (bits 16..23): 3rd-most-recent item
+//   byte 1 (bits  8..15): 2nd-most-recent item
+//   byte 0 (bits  0.. 7): most-recent item
+// Each item byte encodes `LIST_KIND_*` in bits 0..3 (`KIND_MASK`) and `NUQTA_BIT` in bit 4.
+// (Count is stored separately in `ctx.prev_count`, unlike Rust where it sits in byte 3 of a u32.)
 export const KIND_MASK = 0x0f;
 const NUQTA_BIT = 0x10;
 export const MAX_PREV_ITEMS = 3;
 
-/** The last items with one more */
 export const push_item = (items: number, kind: number, is_nuqta: boolean): number =>
   ((items << 8) & 0x00ffffff) | kind | (is_nuqta ? NUQTA_BIT : 0);
 
-/** The last item is a vyanjana, or the nuqta of one */
+/**
+ * The last item is a vyanjana, or a vyanjana followed by a nuqta (e.g. क़ = क + ़).
+ * Contrast with `(items & KIND_MASK) === LIST_KIND_VYANJANA`: a mAtrA attaches immediately after a
+ * bare vyanjana, whereas an inherent vowel (`Brahmic -> Other`) or delayed halant
+ * (`include_inherent_vowel`) still applies after `vyanjana + nuqta`.
+ */
 export const ends_with_vyanjana = (items: number): boolean =>
   (items & KIND_MASK) === LIST_KIND_VYANJANA ||
   (items & ((KIND_MASK << 8) | NUQTA_BIT)) === ((LIST_KIND_VYANJANA << 8) | NUQTA_BIT);
@@ -59,24 +74,16 @@ export const is_superscript = (cp: number): boolean => cp === 0xb2 || cp === 0xb
 export const is_vedic_svara = (cp: number): boolean =>
   cp === 0x952 || cp === 0x951 || cp === 0x1cda || cp === 0x1cdb;
 
-/** The keys of the Vedic svaras in Tamil-Extended typing, as the texts of Normal */
-const VEDIC_SVARA_KEYS = [
-  ['_', '↓'],
-  ["'", '↑']
-] as const;
 /**
- * Applying custom typing alias rules
+ * What a key is typed as, by the script typed in:
  *
- * Handling Vedic Svara input in tamil Extended
- *
- * `x` -> `kSh` (क्ष) is a key in the typing data of each script, so that its `k` does not join
- * the key before it. Normal has no typing data, there it is replaced in the input.
+ * - The keys of the Vedic svaras in Tamil-Extended, as the texts of Normal
+ * - `x` -> `kSh` (क्ष) is a key in the typing data of each script, so that its `k` does not join
+ *   the key before it. Normal has no typing data.
  */
-export const applyTypingInputAliases = (text: string, to_script_name: script_list_type): string => {
-  if (to_script_name === 'Normal') return text.replaceAll('x', 'kSh');
-  if (to_script_name === 'Tamil-Extended')
-    for (const [key, svara] of VEDIC_SVARA_KEYS) text = text.replaceAll(key, svara);
-  return text;
+export const TYPING_ALIASES: { [script in script_list_type]?: Record<string, string> } = {
+  Normal: { x: 'kSh' },
+  'Tamil-Extended': { _: '↓', "'": '↑' }
 };
 
 /** ZERO WIDTH JOINER: asks for a conjunct / half form, eg. क्‍ष (shown as the half क्) */

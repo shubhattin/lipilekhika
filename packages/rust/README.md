@@ -301,7 +301,7 @@ See the full list of custom transliteration options:
 
 ## 🛠 Building from Source
 
-The generated script data (`src/generated/lipi_data.bin`, `src/scripts.rs`, `src/custom_options.rs`) is committed to the repository, so a plain checkout builds with just Cargo — no build script or code generation step:
+The generated script data (`src/generated/script_data.txt`, `src/scripts.rs`, `src/custom_options.rs`) is committed to the repository, so a plain checkout builds with just Cargo — no build script or code generation step:
 
 ```bash
 git clone https://github.com/shubhattin/lipilekhika

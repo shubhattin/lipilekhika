@@ -8,51 +8,35 @@ import {
   type TextMap
 } from '../../utils/get_script_data';
 import { SCRIPT_LIST, type script_list_type } from '../../utils/lang_list';
-import { transliterate_text_core, transliterate_text_core_generic } from '../transliterate';
-import { applyTypingInputAliases } from '../helpers';
+import { type_at_once } from '../test_commons';
+import { create_ctx } from '../context';
+import { transliterate_with } from '../transliterate';
+import type { CustomRulesType } from '../options';
 
 type Options = { useNativeNumerals: boolean; includeInherentVowel: boolean };
 
-/** The generic path, the reference of the behaviour */
-const generic = (
-  input: string,
-  from: script_list_type,
-  to: script_list_type,
-  typing_mode: boolean,
-  options: Options
-) => {
-  return transliterate_text_core_generic(
-    typing_mode ? applyTypingInputAliases(input, to) : input,
-    getScriptData(from),
-    getScriptData(to),
-    {},
-    [],
-    typing_mode,
-    options.useNativeNumerals,
-    options.includeInherentVowel
-  );
-};
+/** A rule that never applies: with custom rules every character is read by the general step */
+const NO_OP_RULES: CustomRulesType = [{ type: 'direct_replace', to_replace: [], replace_with: [] }];
 
+/** The loop of the usual characters gives what the general step does alone */
 const expect_same = (
   input: string,
   from: script_list_type,
   to: script_list_type,
-  typing_mode: boolean,
   options: Options
 ) => {
-  const fast = transliterate_text_core(input, getScriptData(from), getScriptData(to), {}, [], {
-    typing_mode,
-    ...options
+  const [with_loop, only_steps] = [null, NO_OP_RULES].map((custom_rules) => {
+    const ctx = create_ctx(getScriptData(from), getScriptData(to));
+    ctx.use_native_numerals = options.useNativeNumerals;
+    ctx.include_inherent_vowel = options.includeInherentVowel;
+    ctx.custom_rules = custom_rules;
+    return transliterate_with(ctx, input);
   });
-  const expected = generic(input, from, to, typing_mode, options);
-  // (the context length is only for typing)
-  const context_length = typing_mode ? expected.context_length : 0;
-  if (fast.output === expected.output && (!typing_mode || fast.context_length === context_length))
-    return;
+  if (with_loop === only_steps) return;
   expect(
-    typing_mode ? fast : { ...fast, context_length },
-    `mismatch ${from}->${to} typing=${typing_mode} ${JSON.stringify(options)} input=${JSON.stringify(input)}`
-  ).toEqual({ output: expected.output, context_length });
+    with_loop,
+    `mismatch ${from}->${to} ${JSON.stringify(options)} input=${JSON.stringify(input)}`
+  ).toEqual(only_steps);
 };
 
 const PAIRS: readonly [script_list_type, script_list_type, readonly string[]][] = [
@@ -113,17 +97,13 @@ const parts_of = (script: script_list_type): string[] => {
   ];
 };
 
-describe('Streaming fast paths match generic path', () => {
+describe('The fast ways give what the general step gives', () => {
   it('on texts of every kind, with every option', () => {
     for (const [from, to, inputs] of PAIRS)
       for (const input of inputs)
         for (const useNativeNumerals of [true, false])
           for (const includeInherentVowel of [false, true])
-            for (const typing_mode of from === 'Normal' ? [false, true] : [false])
-              expect_same(input, from, to, typing_mode, {
-                useNativeNumerals,
-                includeInherentVowel
-              });
+            expect_same(input, from, to, { useNativeNumerals, includeInherentVowel });
   });
 
   it('on random texts, for every script pair', () => {
@@ -135,7 +115,7 @@ describe('Streaming fast paths match generic path', () => {
         for (let i = 0; i < 12; i++) {
           let input = '';
           for (let n = next(12); n >= 0; n--) input += parts[next(parts.length)];
-          expect_same(input, from, to, false, {
+          expect_same(input, from, to, {
             useNativeNumerals: next(3) > 0,
             includeInherentVowel: next(3) === 0
           });
@@ -147,7 +127,6 @@ describe('Streaming fast paths match generic path', () => {
   it('key by key in a typing context, with the options changed inside a word', () => {
     const next = random(0x1b873593);
     for (const to of SCRIPT_LIST) {
-      if (to === 'Normal') continue;
       const parts = [...typing_map_of(getScriptData(to)).texts, ...'aiuAIURkgtdnmyrlvsh', ...EXTRA];
       for (let i = 0; i < 40; i++) {
         const options = { useNativeNumerals: next(3) > 0, includeInherentVowel: next(3) === 0 };
@@ -168,7 +147,7 @@ describe('Streaming fast paths match generic path', () => {
             const diff = ctx.takeKeyInput(key);
             output =
               output.slice(0, output.length - diff.to_delete_chars_count) + diff.diff_add_text;
-            const expected = generic(input, 'Normal', to, true, options);
+            const expected = type_at_once(input, to, options);
             expect(
               { output, context_length: diff.context_length },
               `mismatch typing ${to} ${JSON.stringify(options)} input=${JSON.stringify(input)}`
@@ -181,7 +160,7 @@ describe('Streaming fast paths match generic path', () => {
   });
 });
 
-describe('What the fast paths take from the script data', () => {
+describe('What the engine takes from the script data', () => {
   it('a krama text has at most 8 UTF-16 units', () => {
     for (const script of SCRIPT_LIST)
       expect(Math.max(...getScriptData(script).krama_lengths), script).toBeLessThanOrEqual(8);
@@ -195,16 +174,20 @@ describe('What the fast paths take from the script data', () => {
       const data = getScriptData(script);
       const maps: TextMap[] = [typing_map_of(data)];
       if (data.script_type === 'other') maps.push(data.map);
-      for (const { texts, kramas, single_krama } of maps) {
+      for (const { texts, kramas, has_krama } of maps) {
         texts.forEach((text, i) => {
           let vowel = false;
           let part = '';
           for (const char of text) {
             part += char;
-            const krama = kramas[texts.indexOf(part)];
-            if (!krama) continue;
+            const part_index = texts.indexOf(part);
+            if (!has_krama[part_index]) continue;
+            const krama = kramas[part_index];
             if (krama.length === 1 && is_vowel(krama[0])) vowel = true;
-            else if (vowel) expect(single_krama[i], `${script} ${text}`).toBeLessThanOrEqual(0);
+            else if (vowel) {
+              const is_single = has_krama[i] && kramas[i].length === 1;
+              if (is_single) expect(kramas[i][0], `${script} ${text}`).toBeLessThanOrEqual(0);
+            }
           }
         });
       }

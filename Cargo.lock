@@ -4472,7 +4472,6 @@ dependencies = [
 name = "lipilekhika"
 version = "2.0.0"
 dependencies = [
- "bytemuck",
  "clap",
  "criterion",
  "derive_builder",
