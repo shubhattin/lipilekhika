@@ -106,10 +106,17 @@ impl<'a, E: Encoding> Config<'a, E> {
             custom_rules: &[],
             preserved_chars: None,
         };
+        config.check_joiner();
         if typing_mode {
             config.read_typing_chars();
         }
         config
+    }
+
+    /// The joiner is written like a krama of at most `TEXT_UNITS`, without a check for it
+    fn check_joiner(&self) {
+        let len = usize::from(self.joiner.len);
+        assert!(len <= TEXT_UNITS, "the joiner has {len} units");
     }
 
     /// The keys of the target script are read
@@ -122,6 +129,7 @@ impl<'a, E: Encoding> Config<'a, E> {
     /// The `all_to_sinhala:use_conjunct_enabling_halant` option
     pub fn join_with_zwj(&mut self) {
         self.joiner = E::krama_of(&String::from_iter([self.to.halant, "\u{200D}"]));
+        self.check_joiner();
     }
 
     /// Whether [`Run::read_usual`] can read the text
@@ -212,6 +220,8 @@ pub(crate) struct Run<'a, E: Encoding> {
     pub(super) prev: PrevItems,
     /// The entry of the map that was read last, `None` for a character without one
     last_entry: Option<usize>,
+    /// Typing: the text starts inside a word, whose start is not in the context any more
+    pub(super) starts_in_word: bool,
     /// Typing: ॐ at the end of the text was split (`split_om`)
     pub(super) is_om_split_at_end: bool,
     /// From Tamil-Extended: the superscript that was read with the match before it (the halant,
@@ -229,6 +239,7 @@ impl<'a, E: Encoding> Run<'a, E> {
             pieces: Vec::new(),
             prev: PrevItems::default(),
             last_entry: None,
+            starts_in_word: false,
             is_om_split_at_end: false,
             skipped_superscript: None,
         }
@@ -257,17 +268,21 @@ impl<'a, E: Encoding> Run<'a, E> {
     /// `checkpoints`. They are set to where the next key can resume. Only what is new is written (in
     /// the allocation of `out`).
     ///
+    /// `starts_in_word`: the character typed before `text` belongs to the same word.
+    ///
     /// Gives the length of the output before that, which did not change, the new output, and the
     /// length of the context (`0` if it can be cleared).
     pub fn type_text(
         config: &'a Config<'a, E>,
         text: &'a E::Text,
+        starts_in_word: bool,
         checkpoints: &mut Checkpoints,
         mut out: Vec<E::Unit>,
     ) -> (usize, Vec<E::Unit>, usize) {
         let start = checkpoints.resume(config, text);
         out.clear();
         let mut run = Run::new(config, text, out);
+        run.starts_in_word = starts_in_word;
         run.pos = start.in_pos;
         run.prev = start.prev;
         checkpoints.before_last = start;
@@ -656,8 +671,10 @@ impl<'a, E: Encoding> Run<'a, E> {
         let mut buffer = core::mem::take(&mut self.out);
         let (mut at, mut limit) = make_room(&mut buffer);
         // SAFETY: at the start of a step `ROOM` units are free, it stores at most two texts of
-        // `TEXT_UNITS`. The indexes in the tables come from the tables themselves, and the kramas
-        // of every script are the same.
+        // `TEXT_UNITS`: the joiner (`check_joiner`), and a krama that is not longer (it is left to
+        // `step`, or `make_kramas` checked that there is none). The indexes in the tables come from
+        // the tables themselves, and every script has `KRAMAS` kramas, which `read_script` checks
+        // along with the krama indexes of its map.
         unsafe {
             let mut c = E::usual_char(units, pos, block);
             loop {

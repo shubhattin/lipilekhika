@@ -121,7 +121,7 @@ func (r *Run) shortenMatch(entry *scriptdata.Entry, start int) *scriptdata.Entry
 		}
 	}
 	if krama == scriptdata.KramaOm && isOmOnlyAtWordStart(r.Config.from, r.Config.to) {
-		if last, size := utf8.DecodeLastRuneInString(r.text[:start]); size > 0 && isInWord(last) {
+		if (start == 0 && r.startsInWord) || endsInWord(r.text[:start]) {
 			// (the next key can change where it is split, see canResume)
 			r.isOmSplitAtEnd = nextSize == 0
 			return splitOm(m, entry.Text)

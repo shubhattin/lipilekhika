@@ -172,6 +172,8 @@ type Run struct {
 	prev prevItems
 	// the entry of the map that was read last, nil for a character without one
 	lastEntry *scriptdata.Entry
+	// typing: the text starts inside a word, whose start is not in the context any more
+	startsInWord bool
 	// typing: ॐ at the end of the text was split (splitOm)
 	isOmSplitAtEnd bool
 	// what readUsual uses: the action table of the source script (nil if it can not read the text), and
@@ -220,17 +222,24 @@ func (r *Run) transliterate(text string) string {
 // start sets the state at the start of an input
 func (r *Run) start(text string, pos int, prev prevItems, out []byte) {
 	r.text, r.pos, r.prev, r.out = text, pos, prev, out
-	r.lastEntry, r.isOmSplitAtEnd, r.skippedSuperscript = nil, false, -1
+	r.lastEntry, r.startsInWord, r.isOmSplitAtEnd, r.skippedSuperscript = nil, false, false, -1
+}
+
+// EndsInWord reports whether what is typed after `text` goes on in a word (false if ॐ is read anywhere)
+func (r *Run) EndsInWord(text string) bool {
+	return isOmOnlyAtWordStart(r.Config.from, r.Config.to) && endsInWord(text)
 }
 
 // TypeText is the typing transliteration of all of `text` (Normal), which goes on after the text of
 // `checkpoints`. They are set to where the next key can resume. Only what is new is written.
+// startsInWord: the character typed before `text` belongs to the same word.
 //
 // It returns the length of the output before that, which did not change, the new output (until the next
 // call), and the length of the context (0 if it can be cleared).
-func (r *Run) TypeText(text string, checkpoints *Checkpoints) (int, []byte, int) {
+func (r *Run) TypeText(text string, startsInWord bool, checkpoints *Checkpoints) (int, []byte, int) {
 	start := checkpoints.forText(text)
 	r.start(text, start.inPos, start.prev, r.out[:0])
+	r.startsInWord = startsInWord
 	checkpoints.beforeLast = start
 	for r.pos < len(text) {
 		if r.canResume() {

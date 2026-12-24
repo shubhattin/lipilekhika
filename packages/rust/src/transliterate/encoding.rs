@@ -27,7 +27,7 @@ pub(crate) trait Encoding: Copy + 'static {
     type Unit: Copy + Default + PartialEq + 'static;
     /// A text, always read as a valid one
     type Text: ?Sized;
-    /// A krama can have more than `TEXT_UNITS` units
+    /// A krama can have more than `TEXT_UNITS` units (`ScriptData::make_kramas` checks it if not)
     const HAS_LONG_KRAMAS: bool;
 
     fn units(text: &Self::Text) -> &[Self::Unit];
@@ -51,12 +51,12 @@ pub(crate) trait Encoding: Copy + 'static {
     /// `text` as a krama, which is not a svara
     fn krama_of(text: &str) -> Krama<Self::Unit> {
         let mut units = [Self::Unit::default(); TEXT_UNITS];
-        let mut len = 0;
+        let mut len = 0u8;
         for unit in Self::encode(text) {
             if let Some(slot) = units.get_mut(usize::from(len)) {
                 *slot = unit;
             }
-            len += 1;
+            len = len.saturating_add(1);
         }
         Krama {
             units,

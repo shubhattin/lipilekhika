@@ -55,6 +55,9 @@ type TypingContext struct {
 	// the input of the context and its output (the arrays are used again)
 	currInput  []byte
 	currOutput []byte
+	// The key before currInput is a letter of the same word: its context was cleared as no key changes it
+	// any more, or committed. (Between two romanizations ॐ is read only at the start of a word.)
+	startsInWord bool
 	// context length returned for the last key (0 after a clear)
 	currContextLength int
 	// currInput length in runes (keys)
@@ -118,6 +121,7 @@ func (c *TypingContext) ClearContext() {
 	c.lastTime = 0
 	c.currInput = c.currInput[:0]
 	c.currOutput = c.currOutput[:0]
+	c.startsInWord = false
 	c.checkpoints = transliterate.Checkpoints{}
 	c.currContextLength = 0
 	c.currInputLength = 0
@@ -154,7 +158,9 @@ func (c *TypingContext) commitContextStart() {
 		if keys < contextKeepLength {
 			continue
 		}
-		_, output, contextLength := c.run.TypeText(string(c.currInput[split:]), &transliterate.Checkpoints{})
+		tailStartsInWord := c.run.EndsInWord(string(c.currInput[:split]))
+		_, output, contextLength := c.run.TypeText(
+			string(c.currInput[split:]), tailStartsInWord, &transliterate.Checkpoints{})
 		tail := bytes.Clone(output)
 		settled, isTail := bytes.CutSuffix(c.currOutput, tail)
 		if !isTail || len(tail) == 0 || contextLength != c.currContextLength {
@@ -164,13 +170,14 @@ func (c *TypingContext) commitContextStart() {
 		// head (`kkk` is क्क्क, its head `kk` on its own would be क्क)
 		includeInherentVowel := c.run.Config.IncludeInherentVowel
 		c.run.Config.IncludeInherentVowel = false
-		_, head, _ := c.run.TypeText(string(c.currInput[:split]), &transliterate.Checkpoints{})
+		_, head, _ := c.run.TypeText(string(c.currInput[:split]), c.startsInWord, &transliterate.Checkpoints{})
 		c.run.Config.IncludeInherentVowel = includeInherentVowel
 		if !bytes.Equal(head, settled) {
 			continue
 		}
 		c.currInput = append(c.currInput[:0], c.currInput[split:]...)
 		c.currInputLength = keys
+		c.startsInWord = tailStartsInWord
 		c.currOutput = append(c.currOutput[:0], tail...)
 		c.nextTrimLength = contextTrimLength
 		// the input and output were cut: start over (once) from the tail
@@ -201,10 +208,10 @@ func (c *TypingContext) TakeKeyInput(key string) (TypingDiff, error) {
 	c.currInput = append(c.currInput, transliterate.TypingAlias(ch, c.script)...)
 	c.currInputLength++
 
+	// (the bytes do not change while it is used)
+	input := unsafe.String(unsafe.SliceData(c.currInput), len(c.currInput))
 	// the output from `settled` on is new, the one before it did not change
-	settled, output, contextLength := c.run.TypeText(
-		// (the bytes do not change during the call)
-		unsafe.String(unsafe.SliceData(c.currInput), len(c.currInput)), &c.checkpoints)
+	settled, output, contextLength := c.run.TypeText(input, c.startsInWord, &c.checkpoints)
 	common, toDeleteCharsCount := computeDiff(c.currOutput[settled:], output)
 	diff := TypingDiff{
 		ToDeleteCharsCount: toDeleteCharsCount,
@@ -218,7 +225,9 @@ func (c *TypingContext) TakeKeyInput(key string) (TypingDiff, error) {
 			c.commitContextStart()
 		}
 	} else {
+		startsInWord := c.run.EndsInWord(input)
 		c.ClearContext()
+		c.startsInWord = startsInWord
 	}
 
 	c.lastTime = now

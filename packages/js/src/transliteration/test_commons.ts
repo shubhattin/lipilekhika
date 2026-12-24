@@ -49,15 +49,18 @@ export function emulateTyping(
   return result;
 }
 
-/** All of the keys typed so far, transliterated at once */
+/** All of the keys typed so far, transliterated at once
+ * @param starts_in_word the key typed before them is a letter of the same word */
 export const type_at_once = (
   input: string,
   to: script_list_type,
-  options = { useNativeNumerals: true, includeInherentVowel: false }
+  options = { useNativeNumerals: true, includeInherentVowel: false },
+  starts_in_word = false
 ) => {
   const ctx = create_ctx(getScriptData('Normal'), getScriptData(to), true);
   ctx.use_native_numerals = options.useNativeNumerals;
   ctx.include_inherent_vowel = options.includeInherentVowel;
+  ctx.starts_in_word = starts_in_word;
   const aliases = TYPING_ALIASES[to] ?? {};
   const text = Array.from(input, (key) => aliases[key] ?? key).join('');
   const context_length = transliterate_typing(ctx, text, new_checkpoints().end, new_checkpoints());

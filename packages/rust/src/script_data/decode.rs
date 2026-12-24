@@ -13,7 +13,8 @@ use once_cell::race::OnceBox;
 
 use super::char_table::{CharIndexTable, DIRECT_KRAMA_FLAG, SKIP_CHAR_TAG};
 use super::script_data::{
-    CustomChar, Entry, KRAMA_HALANT, KRAMA_NUQTA, KRAMA_SCHWA, ListKind, Map, ScriptData, TypingMap,
+    CustomChar, Entry, KRAMA_HALANT, KRAMA_NUQTA, KRAMA_SCHWA, KRAMAS, ListKind, Map, ScriptData,
+    TypingMap,
 };
 use crate::custom_options::CustomOptions;
 use crate::scripts::{SCRIPTS, ScriptListEnum};
@@ -301,6 +302,13 @@ fn read_script(index: usize) -> ScriptData {
 
     let block = if block == 0 { DEFAULT_BLOCK } else { block };
     let map = build_map(entries, &krama_texts, block);
+    // (`read_usual` does not check the krama indexes)
+    let is_krama = |&krama: &i16| krama == -1 || (0..KRAMAS as i16).contains(&krama);
+    assert!(
+        krama_texts.len() == KRAMAS && map.entries.iter().all(|e| e.krama.iter().all(is_krama)),
+        "{}: a krama index is out of range",
+        SCRIPTS[index].0
+    );
     let mut krama_chars = CharIndexTable::new(block);
     for (i, text) in krama_texts.iter().enumerate() {
         if let Some(c) = single_char(text) {

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { SCRIPT_LIST, transliterate } from './index_main';
 import { createTypingContext, getScriptInputTexts, type TypingDiff } from './typing';
 
 /** A high surrogate not followed by a low one, or a low surrogate not preceded by a high one */
@@ -167,5 +168,56 @@ describe('getScriptInputTexts', () => {
     for (const text of ['RRi', 'R^i', 'Ch', 'chh', 'x', 'GY']) expect(itrans).toContain(text);
     expect(itrans).not.toContain('');
     expect(getScriptInputTexts('Normal')).toContain('chh');
+  });
+});
+
+describe('Typing inside a word (#267)', () => {
+  // the keys of Normal. (Without two vowels in a row: `aa` is a key for आ when typing.)
+  const CONSONANTS =
+    'k kz kh khz g gz gh G ch Ch j jz jh J t th d dh n nz T Th D Dz Dh Dhz N p ph phz b bh m y yz v r rz l L Lz h s sh Sh'.split(
+      ' '
+    );
+  const VOWELS = [...'a A i I u U R RR LR E ai O au aM aH AU AUM AUMM'.split(' '), '', ''];
+
+  /** The same numbers on every run, each below the one it is called with */
+  const randomNumbers = () => {
+    let seed = 0x9e3779b9;
+    return (below: number) => {
+      seed ^= seed << 13;
+      seed ^= seed >>> 17;
+      seed ^= seed << 5;
+      return (seed >>> 0) % below;
+    };
+  };
+
+  // into the romanization schemes `lAUM` was typed as l + ॐ: the context is cleared after `l`, as no
+  // longer key starts with it
+  it('gives what transliterating the text gives', async () => {
+    const random = randomNumbers();
+    const pick = (list: readonly string[]) => list[random(list.length)];
+    const word = () =>
+      pick(['', 'a', 'AUM', 'E']) +
+      Array.from({ length: 1 + random(4) }, () => pick(CONSONANTS) + pick(VOWELS)).join('');
+    for (const script of SCRIPT_LIST) {
+      const texts = CONSONANTS.flatMap((c) =>
+        ['AUM', 'AUMM', 'AU', 'aM'].map((vowel) => c + vowel)
+      );
+      for (let i = 0; i < 500; i++) texts.push(`${word()} ${word()}`);
+      for (const text of texts) {
+        const { result } = await typeKeys([...text], script);
+        expect(result, `${script} ${text}`).toBe(transliterate(text, 'Normal', script));
+      }
+    }
+  });
+
+  it('reads ॐ after the context is cleared, the caret may be somewhere else', () => {
+    const ctx = createTypingContext('Harvard-Kyoto');
+    const typeOm = () => [...'AUM'].map((key) => ctx.takeKeyInput(key)).at(-1)!.diff_add_text;
+    ctx.takeKeyInput('l');
+    expect(typeOm()).toBe('M');
+    ctx.clearContext();
+    ctx.takeKeyInput('l');
+    ctx.clearContext();
+    expect(typeOm()).toBe('OM');
   });
 });

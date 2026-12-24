@@ -133,9 +133,9 @@ func TestTypingFromTheCheckpointsGivesWhatTheWholeTextGives(t *testing.T) {
 			keys, output := "", ""
 			for _, key := range randomText(rng, parts, 10) {
 				keys += TypingAlias(key, to)
-				settled, tail, contextLength := typed.TypeText(keys, &checkpoints)
+				settled, tail, contextLength := typed.TypeText(keys, false, &checkpoints)
 				output = output[:settled] + string(tail)
-				_, want, wantLength := whole.TypeText(keys, &Checkpoints{})
+				_, want, wantLength := whole.TypeText(keys, false, &Checkpoints{})
 				if output != string(want) || contextLength != wantLength {
 					t.Fatalf("%s %q: typed %q (%d), whole %q (%d)", to.ScriptName, keys, output, contextLength, want, wantLength)
 				}

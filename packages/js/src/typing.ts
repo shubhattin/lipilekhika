@@ -123,6 +123,10 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
   /** The rest of it, from where the last key resumed on (one or two tokens), and its output */
   let curr_input = '';
   let curr_output = '';
+  /** The key before the whole input is a letter of the same word: its context was cleared as no key
+   * changes it any more, or committed. (Between two romanizations ॐ is read only at the start of a
+   * word, `ctx.starts_in_word` tells it for the start of `curr_input`.) */
+  let context_starts_in_word = false;
   let checkpoints = new_checkpoints();
 
   /** length of the whole input in code points (keys) */
@@ -141,12 +145,18 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
   ctx.use_native_numerals = resolved_options.use_native_numerals;
   ctx.include_inherent_vowel = resolved_options.include_inherent_vowel;
   const aliases = TYPING_ALIASES[normalized_typing_lang];
+  const reads_om_at_word_start = is_om_only_at_word_start(ctx.from, ctx.to);
+
+  /** Whether what is typed after the first `end` units of `input` goes on in a word */
+  const endsInWord = (input: string, end: number) =>
+    reads_om_at_word_start && is_word_cp(input.codePointAt(prevCodePointIndex(input, end))!);
 
   function clearContext() {
     last_time_ms = null;
     settled_input = '';
     curr_input = '';
     curr_output = '';
+    context_starts_in_word = false;
     resetCheckpoints();
     curr_input_length = 0;
     curr_context_length = 0;
@@ -155,12 +165,13 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
 
   function resetCheckpoints() {
     checkpoints = new_checkpoints();
-    ctx.starts_in_word = false;
+    ctx.starts_in_word = context_starts_in_word;
   }
 
   /** Transliterates `input` from its start. The result is left in `output`. */
-  function transliterateInput(input: string) {
+  function transliterateInput(input: string, starts_in_word = context_starts_in_word) {
     resetCheckpoints();
+    ctx.starts_in_word = starts_in_word;
     return transliterate_typing(ctx, input, checkpoints.end, new_checkpoints());
   }
 
@@ -195,7 +206,8 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
       tries++, split = prevCodePointIndex(curr_input, split)
     ) {
       const tail_input = curr_input.substring(split);
-      const tail_context_length = transliterateInput(tail_input);
+      const tail_starts_in_word = endsInWord(curr_input, split);
+      const tail_context_length = transliterateInput(tail_input, tail_starts_in_word);
       const tail_output = output_text();
       if (
         tail_output === '' ||
@@ -214,6 +226,8 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
       curr_input_length = CONTEXT_KEEP_LENGTH + tries;
       curr_output = tail_output;
       next_trim_length = CONTEXT_TRIM_LENGTH;
+      context_starts_in_word = tail_starts_in_word;
+      resetCheckpoints();
       return;
     }
     // no split point found, try again after some more keys
@@ -253,10 +267,7 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
     // mid-word, we remember whether the char right before `in_pos` was a word char (`starts_in_word`)
     // so `is_om_only_at_word_start` still behaves identically.
     if (in_pos > 0) {
-      if (is_om_only_at_word_start(ctx.from, ctx.to))
-        ctx.starts_in_word = is_word_cp(
-          curr_input.codePointAt(prevCodePointIndex(curr_input, in_pos))!
-        );
+      ctx.starts_in_word = endsInWord(curr_input, in_pos);
       settled_input += curr_input.substring(0, in_pos);
     }
     curr_input = curr_input.substring(in_pos) + typed;
@@ -282,7 +293,9 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
       curr_context_length = context_length;
       if (curr_input_length >= next_trim_length) commitContextStart();
     } else {
+      const starts_in_word = endsInWord(curr_input, curr_input.length);
       clearContext();
+      context_starts_in_word = ctx.starts_in_word = starts_in_word;
     }
 
     last_time_ms = curr_time_ms;

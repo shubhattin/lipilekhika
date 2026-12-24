@@ -105,6 +105,11 @@ pub fn is_latin_combining_mark(c: char) -> bool {
     ('\u{0300}'..='\u{036F}').contains(&c)
 }
 
+/// A character of a word: a letter (Unicode `Alphabetic`) or a Latin combining mark
+pub fn is_in_word(c: char) -> bool {
+    c.is_alphabetic() || is_latin_combining_mark(c)
+}
+
 /// The krama index of ॐ (`AUM`, the first krama key)
 pub const OM_KRAMA_INDEX: i16 = 0;
 
