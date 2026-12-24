@@ -14,7 +14,9 @@ use std::time::Instant;
 use crate::script_data::{ListKind, get_script_data, get_typing_map};
 use crate::transliterate::encoding::Utf8;
 use crate::transliterate::engine::{Checkpoints, Config, Run};
-use crate::transliterate::helpers::{common_prefix_len, typing_alias};
+use crate::transliterate::helpers::{
+    common_prefix_len, is_in_word, is_om_only_at_word_start, typing_alias,
+};
 
 /// Default time in milliseconds after which the context will be cleared automatically.
 pub const DEFAULT_AUTO_CONTEXT_CLEAR_TIME_MS: u64 = 4500;
@@ -90,6 +92,10 @@ pub struct TypingContext {
 
     curr_input: String,
     curr_output: String,
+    /// The key before `curr_input` is a letter of the same word: its context was cleared as no key
+    /// changes it any more, or committed. (Between two romanizations ॐ is read only at the start of
+    /// a word.)
+    starts_in_word: bool,
     /// context length returned for the last key (0 after a clear)
     curr_context_length: usize,
     /// `curr_input` length at which [`Self::commit_context_start`] is tried next
@@ -124,6 +130,7 @@ impl TypingContext {
             config,
             curr_input: String::new(),
             curr_output: String::new(),
+            starts_in_word: false,
             curr_context_length: 0,
             next_trim_length: CONTEXT_TRIM_LENGTH,
             curr_input_length: 0,
@@ -145,6 +152,7 @@ impl TypingContext {
         }
         self.curr_input.clear();
         self.curr_output.clear();
+        self.starts_in_word = false;
         self.curr_context_length = 0;
         self.next_trim_length = CONTEXT_TRIM_LENGTH;
         self.curr_input_length = 0;
@@ -169,8 +177,9 @@ impl TypingContext {
         for (tries, split) in splits.into_iter().enumerate() {
             let start = Checkpoints::default;
             let (head, tail) = self.curr_input.split_at(split);
+            let tail_in_word = self.ends_in_word(head);
             let (_, tail_output, context_length) =
-                Run::type_text(&self.config, tail, &mut start(), Vec::new());
+                Run::type_text(&self.config, tail, tail_in_word, &mut start(), Vec::new());
             let curr_output = self.curr_output.as_bytes();
             let Some(settled) = curr_output.strip_suffix(tail_output.as_slice()) else {
                 continue;
@@ -182,13 +191,20 @@ impl TypingContext {
             // of the head (`kkk` is क्क्क, its head `kk` on its own would be क्क)
             let mut head_config = self.config;
             head_config.include_inherent_vowel = false;
-            let (_, head_output, _) = Run::type_text(&head_config, head, &mut start(), Vec::new());
+            let (_, head_output, _) = Run::type_text(
+                &head_config,
+                head,
+                self.starts_in_word,
+                &mut start(),
+                Vec::new(),
+            );
             if head_output != settled {
                 continue;
             }
             self.curr_input.drain(..split);
             self.curr_input_length = CONTEXT_KEEP_LENGTH + tries;
             self.curr_output = string_of(tail_output);
+            self.starts_in_word = tail_in_word;
             self.next_trim_length = CONTEXT_TRIM_LENGTH;
             // the input and output were cut: start over (once) from the tail
             self.checkpoints = Checkpoints::default();
@@ -273,8 +289,13 @@ impl TypingContext {
 
         let out = core::mem::take(&mut self.last_output).into_bytes();
         let checkpoints = &mut self.checkpoints;
-        let (settled, output, context_length) =
-            Run::type_text(&self.config, &self.curr_input, checkpoints, out);
+        let (settled, output, context_length) = Run::type_text(
+            &self.config,
+            &self.curr_input,
+            self.starts_in_word,
+            checkpoints,
+            out,
+        );
         let output = string_of(output);
 
         // the output before `settled` is the same, diff the rest (up to a char boundary, two
@@ -299,7 +320,9 @@ impl TypingContext {
                 self.commit_context_start();
             }
         } else {
+            let starts_in_word = self.ends_in_word(&self.curr_input);
             self.clear_context();
+            self.starts_in_word = starts_in_word;
         }
         (self.last_output, self.diff_start) = (output, common);
 
@@ -308,6 +331,12 @@ impl TypingContext {
             self.last_time = Some(now);
         }
         (deleted, context_length)
+    }
+
+    /// Whether what is typed after `input` goes on in a word (`false` if ॐ is read anywhere)
+    fn ends_in_word(&self, input: &str) -> bool {
+        is_om_only_at_word_start(self.config.from, self.config.to)
+            && input.chars().next_back().is_some_and(is_in_word)
     }
 
     /// Updates whether native numerals should be used for subsequent typing.
@@ -978,6 +1007,69 @@ mod tests {
         assert!(
             elapsed.as_secs_f64() < 2.0,
             "typing 20000 keys took {elapsed:?}"
+        );
+    }
+
+    /// Words of consonants and vowels, in the keys of Normal. (Without two vowels in a row: `aa` is a
+    /// key for आ when typing.)
+    fn random_word(random: &mut impl FnMut(usize) -> usize, consonants: &[&str]) -> String {
+        const VOWELS: [&str; 20] = [
+            "", "", "a", "A", "i", "I", "u", "U", "R", "RR", "LR", "E", "ai", "O", "au", "aM",
+            "aH", "AU", "AUM", "AUMM",
+        ];
+        let mut word = String::from(["", "a", "AUM", "E"][random(4)]);
+        for _ in 0..1 + random(4) {
+            word += consonants[random(consonants.len())];
+            word += VOWELS[random(VOWELS.len())];
+        }
+        word
+    }
+
+    /// Typing a text gives what transliterating it gives. (Into the romanization schemes `lAUM` was
+    /// typed as l + ॐ: the context is cleared after `l`, as no longer key starts with it (#267).)
+    #[test]
+    fn typed_words_match_their_transliteration() {
+        let normal = get_script_data(ScriptListEnum::Normal);
+        let consonants = &normal.krama_texts[52..=100];
+        let mut random = crate::transliterate::transliterate::tests::random_numbers();
+        for script in all_scripts() {
+            let check = |text: &str| {
+                let expected = crate::transliterate(text, Script::Normal, script, None);
+                assert_eq!(
+                    emulate_typing(text, script, None),
+                    expected,
+                    "{script} {text}"
+                );
+            };
+            for consonant in consonants {
+                for vowel in ["AUM", "AUMM", "AU", "aM"] {
+                    check(&format!("{consonant}{vowel}"));
+                }
+            }
+            for _ in 0..500 {
+                let words = [(); 2].map(|_| random_word(&mut random, consonants));
+                check(&words.join(" "));
+            }
+        }
+    }
+
+    /// A cleared context is not inside a word: the caret may be somewhere else
+    #[test]
+    fn om_is_read_after_the_context_is_cleared() {
+        let mut ctx = TypingContext::new(Script::HarvardKyoto, None);
+        let mut type_om = |clears: bool| -> String {
+            ctx.clear_context();
+            ctx.take_key_input_char('l');
+            if clears {
+                ctx.clear_context();
+            }
+            ctx.take_key_input_char('A');
+            ctx.take_key_input_char('U');
+            ctx.take_key_input_char('M').diff_add_text
+        };
+        assert_eq!(
+            (type_om(false).as_str(), type_om(true).as_str()),
+            ("M", "OM")
         );
     }
 

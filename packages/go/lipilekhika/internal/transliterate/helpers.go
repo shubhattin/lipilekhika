@@ -78,6 +78,12 @@ func isInWord(r rune) bool {
 		isLatinCombiningMark(r)
 }
 
+// endsInWord reports whether what comes after `text` goes on in a word
+func endsInWord(text string) bool {
+	last, size := utf8.DecodeLastRuneInString(text)
+	return size > 0 && isInWord(last)
+}
+
 // TypingAlias is what a key is typed as: the keys of the Vedic svaras in Tamil-Extended.
 //
 // `x` -> `kSh` (क्ष) is a key in the typing data of each script, so that its `k` does not join the key

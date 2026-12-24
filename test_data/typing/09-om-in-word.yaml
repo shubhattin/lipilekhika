@@ -1,0 +1,31 @@
+# ॐ (`AUM`) inside a word, typed into the romanization schemes (#267)
+#
+# Between two romanizations ॐ is read only at the start of a word. The typing context is cleared
+# after a key that no longer key continues (`l`, `Th`, `bh`, not `k` as there is `kh`), and the `AUM`
+# after it was read as ॐ, as if the word started there: lOM instead of lAUM (लाऊं).
+- index: 0
+  text: lAUM kAUM ThAUM bhAUM
+  output: lAUM kAUM ThAUM bhAUM
+  script: Harvard-Kyoto
+- index: 1
+  text: lAUM kAUM ThAUM ChAUM
+  output: lAUM kAUM ThAUM ChAUM
+  script: ITRANS
+- index: 2
+  text: lAUM kAUM dhAUM
+  output: lāūṃ kāūṃ dhāūṃ
+  script: IAST
+# (ॐ and आऊं are both AUM in SLP1, आऊँ is not)
+- index: 3
+  text: lAUMM kAUMM ThAUMM
+  output: lAU~ kAU~ WAU~
+  script: SLP1
+# at the start of a word it is ॐ, also after a word or punctuation
+- index: 4
+  text: AUM lAUM AUM l,AUM
+  output: OM lAUM OM l,OM
+  script: Harvard-Kyoto
+- index: 5
+  text: AUM namaH
+  output: oṃ namaḥ
+  script: IAST

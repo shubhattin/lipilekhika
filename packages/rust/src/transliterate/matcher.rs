@@ -8,7 +8,7 @@
 use super::encoding::Encoding;
 use super::engine::{Mode, Run};
 use super::helpers::{
-    OM_KRAMA_INDEX, is_latin_combining_mark, is_om_only_at_word_start, is_vedic_svara,
+    OM_KRAMA_INDEX, is_in_word, is_latin_combining_mark, is_om_only_at_word_start, is_vedic_svara,
 };
 use crate::ScriptListEnum;
 use crate::script_data::{ListKind, Map};
@@ -117,11 +117,9 @@ impl<E: Encoding> Run<'_, E> {
         {
             return Some(head);
         }
-        // (a character of a word is a letter, Unicode `Alphabetic`, or a Latin combining mark)
-        let is_in_word = |c: char| c.is_alphabetic() || is_latin_combining_mark(c);
         if is_om
             && is_om_only_at_word_start(from, to)
-            && self.chars_before(start).next().is_some_and(is_in_word)
+            && (self.chars_before(start).next()).map_or(self.starts_in_word, is_in_word)
         {
             // (the next key can change where it is split, see `type_text`)
             self.is_om_split_at_end = next.is_none();

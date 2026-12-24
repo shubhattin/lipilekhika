@@ -10,6 +10,7 @@ import {
 import { SCRIPT_LIST, type script_list_type } from '../../utils/lang_list';
 import { type_at_once } from '../test_commons';
 import { create_ctx } from '../context';
+import { is_word_cp } from '../helpers';
 import { transliterate_with } from '../transliterate';
 import type { CustomRulesType } from '../options';
 
@@ -133,6 +134,7 @@ describe('The fast ways give what the general step gives', () => {
         const ctx = createTypingContext(to, { ...options, autoContextClearTimeMs: Infinity });
         let input = '';
         let output = '';
+        let starts_in_word = false;
         for (let n = 1 + next(8); n > 0; n--) {
           for (const key of parts[next(parts.length)]) {
             if (next(12) === 0) {
@@ -147,12 +149,15 @@ describe('The fast ways give what the general step gives', () => {
             const diff = ctx.takeKeyInput(key);
             output =
               output.slice(0, output.length - diff.to_delete_chars_count) + diff.diff_add_text;
-            const expected = type_at_once(input, to, options);
+            const expected = type_at_once(input, to, options, starts_in_word);
             expect(
               { output, context_length: diff.context_length },
               `mismatch typing ${to} ${JSON.stringify(options)} input=${JSON.stringify(input)}`
             ).toEqual(expected);
-            if (diff.context_length === 0) input = output = '';
+            if (diff.context_length === 0) {
+              input = output = '';
+              starts_in_word = is_word_cp(key.codePointAt(0)!);
+            }
           }
         }
       }

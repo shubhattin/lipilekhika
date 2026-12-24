@@ -23,6 +23,8 @@ pub enum ListKind {
 pub const KRAMA_SCHWA: i16 = 1;
 pub const KRAMA_HALANT: i16 = 49;
 pub(super) const KRAMA_NUQTA: i16 = 50;
+/// The number of kramas of every script
+pub(super) const KRAMAS: usize = 117;
 
 impl ListKind {
     /// The kind of a krama in every brahmic script, `None` if there is none (`-1`)
@@ -199,10 +201,17 @@ impl ScriptData {
             let is_svara = self.krama_kind(i as i16) == ListKind::Svara;
             // (a short and a long vowel written the same have the mAtrA of the short one)
             let is_same = i >= 3 && text == self.krama_texts[i - 2];
+            let krama = E::krama_of(text);
+            // (`read_usual` does not check it)
+            assert!(
+                E::HAS_LONG_KRAMAS || usize::from(krama.len) <= TEXT_UNITS,
+                "{}: krama {i} is longer than {TEXT_UNITS} units",
+                self.script_name
+            );
             Krama {
                 after_vyanjana: (i + usize::from(is_svara)) as u8
                     - 2 * u8::from(is_svara && is_same),
-                ..E::krama_of(text)
+                ..krama
             }
         });
         kramas.collect()
@@ -227,7 +236,7 @@ mod tests {
         for (data, (name, id)) in all_scripts().zip(SCRIPTS) {
             assert_eq!(ScriptListEnum::from_id(*id), Some(data.script));
             assert_eq!(data.script_name, *name);
-            assert_eq!(data.krama_texts.len(), 117, "{name}");
+            assert_eq!(data.krama_texts.len(), KRAMAS, "{name}");
         }
     }
 

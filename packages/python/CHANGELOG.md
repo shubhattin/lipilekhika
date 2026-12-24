@@ -10,6 +10,7 @@
 - Free-threaded Python (no-GIL) support: ships a `cp314t` wheel for CPython 3.14t and an `abi3t` wheel (PEP 803) for 3.15t+; importing `lipilekhika` keeps the GIL disabled so threads transliterate in parallel
 - Added `musllinux` wheels (Alpine Linux, x86_64 and aarch64), eliminating the need for a Rust toolchain at install time
 - Added a `py.typed` marker (PEP 561) so type checkers (mypy, pyright, ty) pick up the package's type hints, along with PyPI Python version classifiers
+- Fix: typing `AUM` inside a word into Harvard-Kyoto, ITRANS, IAST or SLP1 after a key like `l`, `Th` or `bh` no longer gives ॐ: `lAUM` -> `lAUM` / `lāūṃ` (was `lOM` / `loṃ`), as when transliterating ([#267](https://github.com/shubhattin/lipilekhika/issues/267))
 
 ## python-lib@1.1.0
 
