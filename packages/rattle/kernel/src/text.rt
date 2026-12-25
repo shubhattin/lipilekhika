@@ -1,0 +1,204 @@
+//! Text in UTF-8 that is being written, a few characters at a time.
+//!
+//! A [`Piece`] is written with one store of 8 bytes, whatever its length: that is faster than a copy
+//! of so many bytes. The bytes past its end are garbage, which the next piece overwrites. The
+//! contracts say that none of this shows: a push appends the piece, and the text is always UTF-8.
+
+use core::slice::chunk_at_mut;
+use std::marker::Model;
+
+/// A text of at most 8 bytes
+#[derive(Clone, Copy)]
+pub struct Piece {
+    bytes: [u8; 8],
+    len: u8,
+    ghost short: { len ≤ 8 },
+    ghost is_text: { specs.is_text (take len bytes) ≡ true },
+}
+
+impl Model for Piece {
+    ghost Value = { List ℕ };
+    ghost Piece = { λ bytes len. take len bytes };
+}
+
+impl Piece {
+    /// `None` if the text is too long
+    pub fn new(text: &str) -> Option<Piece>
+        ensures { elim result [ Some piece ↦ piece ≡ text.now | None ↦ 8 < length text.now ] }
+    {
+        let from = text.as_bytes();
+        if from.len() > 8 {
+            return None;
+        }
+        let mut bytes = [0; 8];
+        bytes.as_mut_slice().split_at_mut(from.len()).0.copy_from_slice(from);
+        Some(Piece { bytes, len: from.len() as u8 })
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now }
+    {
+        self.len as usize
+    }
+}
+
+/// A text that is being written
+#[derive(Drop)]
+pub struct Text {
+    /// The text, then garbage
+    bytes: Vec<u8>,
+    len: usize,
+    ghost fits: { len ≤ length bytes },
+    ghost is_text: { specs.is_text (take len bytes) ≡ true },
+}
+
+impl Model for Text {
+    ghost Value = { List ℕ };
+    ghost Text = { λ bytes len. take len bytes };
+}
+
+/// Makes room for `more` bytes after the first `len`, which it keeps.
+#[inline(always)]
+fn reserve(bytes: &mut Vec<u8>, len: usize, more: usize)
+    requires fits { len ≤ length bytes.old }
+    requires few { more < 2 ^ 63 }
+    ensures room { len + more ≤ length bytes.new }
+    ensures kept { take len bytes.new ≡ take len bytes.old }
+{
+    if bytes.len() - len < more {
+        grow(bytes, len, more);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn grow(bytes: &mut Vec<u8>, len: usize, more: usize)
+    requires fits { len ≤ length bytes.old }
+    requires few { more < 2 ^ 63 }
+    ensures room { len + more ≤ length bytes.new }
+    ensures kept { take len bytes.new ≡ take len bytes.old }
+{
+    let old = bytes.len();
+    // (at least twice as long, so that the copies take linear time in all)
+    let added = if more > old { more } else { old };
+    let mut larger = Vec::zeroed(old + added);
+    larger
+        .as_mut_slice()
+        .split_at_mut(old)
+        .0
+        .copy_from_slice(bytes.as_slice());
+    *bytes = larger;
+}
+
+impl Text {
+    /// An empty text with room for `capacity` bytes
+    pub fn with_capacity(capacity: usize) -> Text
+        ensures { result ≡ [] }
+    {
+        Text { bytes: Vec::zeroed(capacity), len: 0 }
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now }
+    {
+        self.len
+    }
+
+    #[inline]
+    pub fn as_str(&self) -> &str
+        ensures { result.now ≡ self.now }
+    {
+        let bytes = self.bytes.as_slice().split_at(self.len).0;
+        unsafe { str::from_utf8_unchecked(bytes) }
+    }
+
+    pub fn into_string(self) -> String
+        ensures { result ≡ self }
+    {
+        let Text { mut bytes, len } = self;
+        bytes.truncate(len);
+        unsafe { String::from_utf8_unchecked(bytes) }
+    }
+
+    #[inline]
+    pub fn clear(&mut self)
+        ensures { self.new ≡ [] }
+    {
+        self.len = 0;
+    }
+
+    /// Panics if `len` is inside a character.
+    pub fn truncate(&mut self, len: usize)
+        ensures { self.new ≡ take len self.old }
+        panics_only_if { ⊤ }
+    {
+        if len < self.len {
+            self.as_str().split_at(len);
+            self.len = len;
+        }
+    }
+
+    #[inline(always)]
+    pub fn push(&mut self, piece: &Piece)
+        ensures { self.new ≡ self.old ++ piece.now }
+    {
+        let len = self.len;
+        reserve(&mut self.bytes, len, 8);
+        *chunk_at_mut(self.bytes.as_mut_slice(), len) = piece.bytes;
+        self.len = len + piece.len as usize;
+    }
+
+    /// Pushes `joiner` if `takes_joiner`, and then `piece`. It writes the joiner either way, which
+    /// the piece then overwrites, so there is no branch to mispredict.
+    #[inline(always)]
+    pub fn push_joined(&mut self, joiner: &Piece, takes_joiner: bool, piece: &Piece)
+        ensures { self.new ≡ self.old ++ specs.joined takes_joiner joiner.now ++ piece.now }
+    {
+        let len = self.len;
+        reserve(&mut self.bytes, len, 16);
+        *chunk_at_mut(self.bytes.as_mut_slice(), len) = joiner.bytes;
+        let start = len + if takes_joiner { joiner.len as usize } else { 0 };
+        *chunk_at_mut(self.bytes.as_mut_slice(), start) = piece.bytes;
+        self.len = start + piece.len as usize;
+    }
+
+    pub fn push_str(&mut self, text: &str)
+        ensures { self.new ≡ self.old ++ text.now }
+    {
+        let (len, from) = (self.len, text.as_bytes());
+        reserve(&mut self.bytes, len, from.len());
+        self.bytes
+            .as_mut_slice()
+            .split_at_mut(len)
+            .1
+            .split_at_mut(from.len())
+            .0
+            .copy_from_slice(from);
+        self.len = len + from.len();
+    }
+
+    /// Moves the text from `middle` to `end` before the one from `start` to `middle`. Panics if one of
+    /// them is inside a character.
+    pub fn move_before(&mut self, start: usize, middle: usize, end: usize)
+        ensures { self.new ≡ specs.moved start middle end self.old }
+        panics_only_if { ⊤ }
+    {
+        assert!(start <= middle && middle <= end && end <= self.len);
+        let text = self.as_str();
+        text.split_at(start);
+        text.split_at(middle);
+        text.split_at(end);
+        Self::rotate(&mut self.bytes, start, middle, end);
+    }
+
+    #[inline]
+    fn rotate(bytes: &mut Vec<u8>, start: usize, middle: usize, end: usize)
+        requires ordered { start ≤ middle × middle ≤ end × end ≤ length bytes.old }
+        ensures { bytes.new ≡ specs.moved start middle end bytes.old }
+    {
+        let from_start = bytes.as_mut_slice().split_at_mut(start).1;
+        from_start.split_at_mut(end - start).0.rotate_left(middle - start);
+    }
+}

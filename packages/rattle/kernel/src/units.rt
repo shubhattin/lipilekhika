@@ -1,0 +1,190 @@
+//! Text in UTF-16 that is being written, as `text.rt` does it for UTF-8. (Any list of units is one: the
+//! languages with such strings allow a surrogate without its other half.)
+
+use core::slice::chunk_at_mut;
+use std::marker::Model;
+
+/// A text of at most 8 units
+#[derive(Clone, Copy)]
+pub struct Piece {
+    units: [u16; 8],
+    len: u8,
+    ghost short: { len ≤ 8 },
+}
+
+impl Model for Piece {
+    ghost Value = { List ℕ };
+    ghost Piece = { λ units len. take len units };
+}
+
+impl Piece {
+    /// `None` if the text is too long
+    pub fn new(text: &[u16]) -> Option<Piece>
+        ensures { elim result [ Some piece ↦ piece ≡ text.now | None ↦ 8 < length text.now ] }
+    {
+        if text.len() > 8 {
+            return None;
+        }
+        let mut units = [0; 8];
+        units.as_mut_slice().split_at_mut(text.len()).0.copy_from_slice(text);
+        Some(Piece { units, len: text.len() as u8 })
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now }
+    {
+        self.len as usize
+    }
+}
+
+/// A text that is being written
+#[derive(Drop)]
+pub struct Text {
+    /// The text, then garbage
+    units: Vec<u16>,
+    len: usize,
+    ghost fits: { len ≤ length units },
+}
+
+impl Model for Text {
+    ghost Value = { List ℕ };
+    ghost Text = { λ units len. take len units };
+}
+
+/// Makes room for `more` units after the first `len`, which it keeps.
+#[inline(always)]
+fn reserve(units: &mut Vec<u16>, len: usize, more: usize)
+    requires fits { len ≤ length units.old }
+    requires few { more < 2 ^ 63 }
+    ensures room { len + more ≤ length units.new }
+    ensures kept { take len units.new ≡ take len units.old }
+{
+    if units.len() - len < more {
+        grow(units, len, more);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn grow(units: &mut Vec<u16>, len: usize, more: usize)
+    requires fits { len ≤ length units.old }
+    requires few { more < 2 ^ 63 }
+    ensures room { len + more ≤ length units.new }
+    ensures kept { take len units.new ≡ take len units.old }
+{
+    let old = units.len();
+    // (at least twice as long, so that the copies take linear time in all)
+    let added = if more > old { more } else { old };
+    let mut larger = Vec::zeroed(old + added);
+    larger
+        .as_mut_slice()
+        .split_at_mut(old)
+        .0
+        .copy_from_slice(units.as_slice());
+    *units = larger;
+}
+
+impl Text {
+    /// An empty text with room for `capacity` units
+    pub fn with_capacity(capacity: usize) -> Text
+        ensures { result ≡ [] }
+    {
+        Text { units: Vec::zeroed(capacity), len: 0 }
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now }
+    {
+        self.len
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u16]
+        ensures { result.now ≡ self.now }
+    {
+        self.units.as_slice().split_at(self.len).0
+    }
+
+    pub fn into_vec(self) -> Vec<u16>
+        ensures { result ≡ self }
+    {
+        let Text { mut units, len } = self;
+        units.truncate(len);
+        units
+    }
+
+    #[inline]
+    pub fn clear(&mut self)
+        ensures { self.new ≡ [] }
+    {
+        self.len = 0;
+    }
+
+    pub fn truncate(&mut self, len: usize)
+        ensures { self.new ≡ take len self.old }
+    {
+        if len < self.len {
+            self.len = len;
+        }
+    }
+
+    #[inline(always)]
+    pub fn push(&mut self, piece: &Piece)
+        ensures { self.new ≡ self.old ++ piece.now }
+    {
+        let len = self.len;
+        reserve(&mut self.units, len, 8);
+        *chunk_at_mut(self.units.as_mut_slice(), len) = piece.units;
+        self.len = len + piece.len as usize;
+    }
+
+    /// Pushes `joiner` if `takes_joiner`, and then `piece`. It writes the joiner either way, which
+    /// the piece then overwrites, so there is no branch to mispredict.
+    #[inline(always)]
+    pub fn push_joined(&mut self, joiner: &Piece, takes_joiner: bool, piece: &Piece)
+        ensures { self.new ≡ self.old ++ specs.joined takes_joiner joiner.now ++ piece.now }
+    {
+        let len = self.len;
+        reserve(&mut self.units, len, 16);
+        *chunk_at_mut(self.units.as_mut_slice(), len) = joiner.units;
+        let start = len + if takes_joiner { joiner.len as usize } else { 0 };
+        *chunk_at_mut(self.units.as_mut_slice(), start) = piece.units;
+        self.len = start + piece.len as usize;
+    }
+
+    pub fn push_slice(&mut self, from: &[u16])
+        ensures { self.new ≡ self.old ++ from.now }
+    {
+        let len = self.len;
+        reserve(&mut self.units, len, from.len());
+        self.units
+            .as_mut_slice()
+            .split_at_mut(len)
+            .1
+            .split_at_mut(from.len())
+            .0
+            .copy_from_slice(from);
+        self.len = len + from.len();
+    }
+
+    /// Moves the text from `middle` to `end` before the one from `start` to `middle`. Panics if
+    /// they are not in this order.
+    pub fn move_before(&mut self, start: usize, middle: usize, end: usize)
+        ensures { self.new ≡ specs.moved start middle end self.old }
+        panics_only_if { ⊤ }
+    {
+        assert!(start <= middle && middle <= end && end <= self.len);
+        Self::rotate(&mut self.units, start, middle, end);
+    }
+
+    #[inline]
+    fn rotate(units: &mut Vec<u16>, start: usize, middle: usize, end: usize)
+        requires ordered { start ≤ middle × middle ≤ end × end ≤ length units.old }
+        ensures { units.new ≡ specs.moved start middle end units.old }
+    {
+        let from_start = units.as_mut_slice().split_at_mut(start).1;
+        from_start.split_at_mut(end - start).0.rotate_left(middle - start);
+    }
+}

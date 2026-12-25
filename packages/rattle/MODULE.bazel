@@ -1,0 +1,5 @@
+"""The proofs of the Rattle port. `prove.sh` says where Rattle's source is."""
+
+module(name = "lipilekhika")
+
+bazel_dep(name = "rattle")

@@ -1,0 +1,21 @@
+# The benchmark with the Rust package and `rustc`, to compare with (see run.sh)
+[package]
+name = "bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "bench"
+path = "../programs/bench/src/main.rs"
+
+[dependencies]
+lipilekhika = { path = "../../rust" }
+test_data = { path = "../test_data" }
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = 3
+
+[workspace]

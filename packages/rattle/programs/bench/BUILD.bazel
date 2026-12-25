@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "bench",
+    o3 = True,
+    whole_program = True,
+    deps = [
+        "//:lipilekhika",
+        "//test_data",
+        "@rattle//library/std",
+    ],
+)

@@ -1,0 +1,26 @@
+-- What the first elements of a list are, after some were written over in its middle.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from native.List use length, take, take-append_of_le
+from native.Nat use suc-add, zero-add
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+mod _ {A : Type 0} where
+  -- A chunk is written after the first `n`, and only the first `k` of it count.
+  pub pushed : (n k : ℕ) (old chunk rest : List A)
+      → n ≤ length old
+      → k ≤ length chunk
+      → take (n + k) (take n old ++ chunk ++ rest) ≡ take n old ++ take k chunk
+  pushed zero k _ chunk rest _ fits =
+      ap (λ i. take i (chunk ++ rest)) (zero-add k) ∙ take-append_of_le k chunk rest fits
+  pushed (suc n) k [] _ _ h _ = absurd omega
+  pushed (suc n) k (x ∷ old) chunk rest h fits =
+      ap (λ i. take i (x ∷ (take n old ++ chunk ++ rest))) (suc-add n k)
+      ∙ ap (λ l. x ∷ l) (pushed n k old chunk rest omega fits)
+
+  -- Nothing before `n` changes.
+  pub kept : (n : ℕ) (old after : List A) → n ≤ length old → take n (take n old ++ after) ≡ take n old
+  kept zero _ _ _ = refl
+  kept (suc n) [] _ h = absurd omega
+  kept (suc n) (x ∷ old) after h = ap (λ l. x ∷ l) (kept n old after omega)

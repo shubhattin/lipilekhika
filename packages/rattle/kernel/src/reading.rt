@@ -1,0 +1,83 @@
+//! Reading the usual characters of a text: ASCII, and the ones of the block of a script.
+
+use std::marker::Model;
+
+/// The index of a character that isn't usual, and of the end of the text
+pub const NO_INDEX: usize = 256;
+
+/// The `id` and the `key` of no block
+const NO_BLOCK: u32 = 0xffff_ffff;
+
+/// The 128 code points of a script
+#[derive(Clone, Copy)]
+pub struct Block {
+    /// `code point / 128`
+    id: u32,
+    /// What the first two bytes of its characters have in common in UTF-8, see [`Block::new`]
+    key: u32,
+}
+
+impl Block {
+    /// A character `c` whose UTF-8 has three bytes is `1110xxxx 10xxxxxx 10xxxxxx`. The first byte
+    /// and the next five `x` are `c / 128`, which every character of a block shares. As a
+    /// little-endian number these are the bits of the mask `0x3eff`.
+    ///
+    /// A block outside of these characters has no usual ones, such as 0 for a script without one.
+    pub fn new(id: u32) -> Block {
+        if id < 0x10 || id >= 0x1b0 {
+            return Block { id: NO_BLOCK, key: NO_BLOCK };
+        }
+        Block { id, key: 0xe0 + id / 32 + (id % 32) * 0x200 }
+    }
+
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+}
+
+/// A usual character by its index: its code if it is ASCII, and else 128 and its place in the block
+#[derive(Clone, Copy)]
+pub struct Usual {
+    pub index: usize,
+    /// Its bytes, or 1 if it has no index
+    pub len: usize,
+}
+
+/// The four bytes at `at` as a little-endian number, or [`word_near_end`]
+#[inline(always)]
+fn word_at(text: &[u8], at: usize) -> u32 {
+    if at < text.len() && text.len() - at >= 4 {
+        return u32::from_le_bytes(core::slice::copy_chunk_at(text, at));
+    }
+    word_near_end(text, at)
+}
+
+/// The same with zeros after the end. At the end it is a byte that no text has.
+#[cold]
+#[inline(never)]
+fn word_near_end(text: &[u8], at: usize) -> u32 {
+    if at >= text.len() {
+        return 0xff;
+    }
+    let rest = text.split_at(at).1;
+    let mut bytes = [0; 4];
+    if rest.len() < 4 {
+        bytes.as_mut_slice().split_at_mut(rest.len()).0.copy_from_slice(rest);
+    }
+    u32::from_le_bytes(bytes)
+}
+
+/// The character at `at`, which has to be where one starts, or the end
+#[inline(always)]
+pub fn usual_at(text: &[u8], at: usize, block: Block) -> Usual {
+    let word = word_at(text, at);
+    let first = word & 0xff;
+    if word & 0x3eff == block.key {
+        let place = (word >> 2 & 0x40) + (word >> 16 & 0x3f);
+        Usual { index: 128 + place as usize, len: 3 }
+    } else if first < 0x80 {
+        Usual { index: first as usize, len: 1 }
+    } else {
+        Usual { index: NO_INDEX, len: 1 }
+    }
+}

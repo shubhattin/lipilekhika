@@ -1,0 +1,9 @@
+//! The parts of the engine that are fast because they skip checks, each with a proof that it needs
+//! none.
+
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod reading;
+pub mod text;
+pub mod units;

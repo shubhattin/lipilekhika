@@ -1,0 +1,132 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+pub mod Splices
+pub mod Moves
+
+from Prim.Native.Nat use ℕ, ◌-◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Text.Str use IsBoundary
+from Rattle.kernel.specs use is_text, moved
+from Rattle.core.specs.Lemmas.Text.Str use test_append, test_cut, test_in, test_out
+from Rattle.kernel.crate.proofs.Moves use moved-is_text, moved-length, moved-take, rotated
+from Rattle.kernel.crate.proofs.Splices use kept, pushed
+from Rattle.kernel.crate.needs use
+    text-impl-Text-move_before-invariant_of-self-goal, text-impl-Text-move_before-returns-goal, text-impl-Text-rotate-returns-goal,
+    units-impl-Text-move_before-returns-goal, units-impl-Text-rotate-returns-goal,
+    text-grow-returns-clause-kept-goal, text-impl-Text-truncate-invariant_of-self-goal, text-impl-Text-truncate-returns-goal, units-grow-returns-clause-kept-goal, units-impl-Text-truncate-returns-goal
+from native.List use drop, take, lengths, take-take, take-append_of_le, take-length, take_left, take_of_length-le
+from std.List use append-nil, append_assoc, ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, subst, ◌∙◌, ◌≡◌
+
+pub ruleset default_tactic = (auto, append_assoc, append-nil, pushed, kept, test_append, take_left, take-length, test_in, test_out)
+
+pub text-grow-returns-clause-kept {𝓁} : text-grow-returns-clause-kept-goal {𝓁}
+text-grow-returns-clause-kept known =
+    let whole : known.args.bytes.new ≡ known.args.bytes.old ++ known.split_at_mut.result.1.new =
+      grind_qf in
+    rw whole (take-append_of_le known.args.len _ _ known.requires.fits)
+
+pub text-impl-Text-truncate-invariant_of-self {𝓁} : text-impl-Text-truncate-invariant_of-self-goal {𝓁}
+text-impl-Text-truncate-invariant_of-self known = elim known.if-len-len.branch [
+  | inl way ↦ grind (take-take, test_cut, lengths)
+  | inr way ↦ grind_qf
+]
+
+pub text-impl-Text-truncate-returns {𝓁} : text-impl-Text-truncate-returns-goal {𝓁}
+text-impl-Text-truncate-returns known = elim known.if-len-len.branch [
+  | inl way ↦ grind (take-take, lengths)
+  | inr way ↦ grind (take-take, take_of_length-le, lengths)
+]
+
+pub units-grow-returns-clause-kept {𝓁} : units-grow-returns-clause-kept-goal {𝓁}
+units-grow-returns-clause-kept known =
+    let whole : known.args.units.new ≡ known.args.units.old ++ known.split_at_mut.result.1.new =
+      grind_qf in
+    rw whole (take-append_of_le known.args.len _ _ known.requires.fits)
+
+pub units-impl-Text-truncate-returns {𝓁} : units-impl-Text-truncate-returns-goal {𝓁}
+units-impl-Text-truncate-returns known = elim known.if-len-len.branch [
+  | inl way ↦ grind (take-take, lengths)
+  | inr way ↦ grind (take-take, take_of_length-le, lengths)
+]
+
+pub text-impl-Text-rotate-returns {𝓁} : text-impl-Text-rotate-returns-goal {𝓁}
+text-impl-Text-rotate-returns known =
+    let args = known.args in
+    let after = drop args.start args.bytes.old in
+    let part = take (args.end - args.start) after in
+    let count = args.middle - args.start in
+    let whole : args.bytes.new
+        ≡ take args.start args.bytes.old
+          ++ (drop count part ++ take count part)
+          ++ drop (args.end - args.start) after =
+      grind_qf (append_assoc (take args.start args.bytes.old) (drop count part ++ take count part)
+        (drop (args.end - args.start) after)) in
+    whole
+    ∙ rotated args.start args.middle args.end args.bytes.old known.requires.ordered.0
+      known.requires.ordered.1
+
+pub units-impl-Text-rotate-returns {𝓁} : units-impl-Text-rotate-returns-goal {𝓁}
+units-impl-Text-rotate-returns known =
+    let args = known.args in
+    let after = drop args.start args.units.old in
+    let part = take (args.end - args.start) after in
+    let count = args.middle - args.start in
+    let whole : args.units.new
+        ≡ take args.start args.units.old
+          ++ (drop count part ++ take count part)
+          ++ drop (args.end - args.start) after =
+      grind_qf (append_assoc (take args.start args.units.old) (drop count part ++ take count part)
+        (drop (args.end - args.start) after)) in
+    whole
+    ∙ rotated args.start args.middle args.end args.units.old known.requires.ordered.0
+      known.requires.ordered.1
+
+pub text-impl-Text-move_before-invariant_of-self {𝓁} : text-impl-Text-move_before-invariant_of-self-goal {𝓁}
+text-impl-Text-move_before-invariant_of-self known =
+    let args = known.args in
+    let fields = known.fields_of-self in
+    let low = known.assert!if-start-middle.is in
+    let high = known.assert!if-middle-end-then-start-middle.is in
+    let within = known.assert!if-end-len-then-middle-end.is in
+    let result : take fields.len known.borrow-rotate.new ≡ moved args.start args.middle args.end (take fields.len fields.bytes) =
+      ap (take fields.len) known.rotate.ensures.value
+      ∙ moved-take args.start args.middle args.end fields.len fields.bytes low high within known.invariant_of-self.fits in
+    let same : known.as_str-text.result.now ≡ take fields.len fields.bytes = grind_qf in
+    let at : (i : ℕ) → IsBoundary known.as_str-text.result.now i → IsBoundary (take fields.len fields.bytes) i =
+      λ i h. subst (λ text. IsBoundary text i) same h in
+    record {
+      fits =
+          rw (known.rotate.ensures.value,
+            moved-length args.start args.middle args.end fields.bytes low high
+              (omega (within, known.invariant_of-self.fits))) known.invariant_of-self.fits;
+      is_text = ap is_text result
+          ∙ moved-is_text args.start args.middle args.end (take fields.len fields.bytes) low high
+            known.invariant_of-self.is_text (at args.start known.split_at.ensures.fits)
+            (at args.middle known.split_at-2.ensures.fits) (at args.end known.split_at-3.ensures.fits);
+    }
+
+pub text-impl-Text-move_before-returns {𝓁} : text-impl-Text-move_before-returns-goal {𝓁}
+text-impl-Text-move_before-returns known =
+    let args = known.args in
+    let fields = known.fields_of-self in
+    let low = known.assert!if-start-middle.is in
+    let high = known.assert!if-middle-end-then-start-middle.is in
+    let within = known.assert!if-end-len-then-middle-end.is in
+    let result : take fields.len known.borrow-rotate.new ≡ moved args.start args.middle args.end (take fields.len fields.bytes) =
+      ap (take fields.len) known.rotate.ensures.value
+      ∙ moved-take args.start args.middle args.end fields.len fields.bytes low high within known.invariant_of-self.fits in
+    grind_qf only (result, known.end-self, fields.is)
+
+pub units-impl-Text-move_before-returns {𝓁} : units-impl-Text-move_before-returns-goal {𝓁}
+units-impl-Text-move_before-returns known =
+    let args = known.args in
+    let fields = known.fields_of-self in
+    let low = known.assert!if-start-middle.is in
+    let high = known.assert!if-middle-end-then-start-middle.is in
+    let within = known.assert!if-end-len-then-middle-end.is in
+    let result : take fields.len known.borrow-rotate.new ≡ moved args.start args.middle args.end (take fields.len fields.units) =
+      ap (take fields.len) known.rotate.ensures.value
+      ∙ moved-take args.start args.middle args.end fields.len fields.units low high within known.invariant_of-self.fits in
+    grind_qf only (result, known.end-self, fields.is)

@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "lipilekhika",
+    srcs = glob(["src/**"]),
+    const_eval = True,
+    test_deps = ["//test_data"],
+    deps = [
+        "//kernel",
+        "@rattle//library/std",
+    ],
+)

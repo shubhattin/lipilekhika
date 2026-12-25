@@ -1,0 +1,105 @@
+-- Moving a part of a list before the one in front of it, as `specs.moved` defines it.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Text.Str use boundary_in_front, test_append, test_cut
+from Rattle.core.specs.Text.Str use IsBoundary, is_utf8
+from Rattle.kernel.specs use moved
+from RattleGenerated.Prelude use true
+from native.List use
+    drop, drop-append_of_le, drop-drop, drop-take, length, length-drop, length-take_of_le, lengths,
+    take, take-append-drop, take-append_of_le, take-take, take_left
+from std.List use List, append_assoc, ◌++◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What rotating the part from `start` to `end` does
+pub rotated : (start middle end : ℕ) (l : List ℕ)
+    → start ≤ middle
+    → middle ≤ end
+    → let part = take (end - start) (drop start l) in
+      take start l
+      ++ (drop (middle - start) part ++ take (middle - start) part)
+      ++ drop (end - start) (drop start l)
+      ≡ moved start middle end l
+rotated start middle end l low high =
+    let first : drop (middle - start) (take (end - start) (drop start l))
+        ≡ take (end - middle) (drop middle l) =
+      drop-take (middle - start) (end - start) (drop start l)
+      ∙ ap₂ take omega (drop-drop (middle - start) start l ∙ ap (λ i. drop i l) omega) in
+    let second : take (middle - start) (take (end - start) (drop start l))
+        ≡ take (middle - start) (drop start l) =
+      take-take (middle - start) (end - start) (drop start l)
+      ∙ ap (λ i. take i (drop start l)) omega in
+    let rest : drop (end - start) (drop start l) ≡ drop end l =
+      drop-drop (end - start) start l ∙ ap (λ i. drop i l) omega in
+    rw (first, second, rest) (grind only append_assoc)
+
+moved-append : (start middle end : ℕ) (text rest : List ℕ)
+    → start ≤ middle
+    → middle ≤ end
+    → end ≤ length text
+    → moved start middle end (text ++ rest) ≡ moved start middle end text ++ rest
+moved-append start middle end text rest low high fits =
+    let from_middle = length-drop middle text in
+    let from_start = length-drop start text in
+    rw (take-append_of_le start text rest omega,
+      drop-append_of_le middle text rest omega,
+      drop-append_of_le start text rest omega,
+      drop-append_of_le end text rest fits,
+      take-append_of_le (end - middle) (drop middle text) rest omega,
+      take-append_of_le (middle - start) (drop start text) rest omega)
+      (sym (grind only append_assoc))
+
+pub moved-length : (start middle end : ℕ) (text : List ℕ)
+    → start ≤ middle
+    → middle ≤ end
+    → end ≤ length text
+    → length (moved start middle end text) ≡ length text
+moved-length start middle end text low high fits = grind lengths
+
+-- Only the first `n` of the list count, and what is past them stays there.
+pub moved-take : (start middle end n : ℕ) (l : List ℕ)
+    → start ≤ middle
+    → middle ≤ end
+    → end ≤ n
+    → n ≤ length l
+    → take n (moved start middle end l) ≡ moved start middle end (take n l)
+moved-take start middle end n l low high within fits =
+    let size : length (take n l) ≡ n = length-take_of_le n l fits in
+    let inside : end ≤ length (take n l) = omega in
+    let whole = moved start middle end (take n l) in
+    let width : length whole ≡ n = moved-length start middle end (take n l) low high inside ∙ size in
+    ap (λ list. take n (moved start middle end list)) (sym (take-append-drop n l))
+    ∙ ap (take n) (moved-append start middle end (take n l) (drop n l) low high inside)
+    ∙ ap (λ i. take i (whole ++ drop n l)) (sym width)
+    ∙ take_left whole (drop n l)
+
+boundary_later : (start middle : ℕ) (text : List ℕ)
+    → start ≤ middle
+    → is_utf8 text ≡ true
+    → IsBoundary text start
+    → IsBoundary text middle
+    → is_utf8 (take (middle - start) (drop start text)) ≡ true
+boundary_later start middle text low valid first second =
+    let front : is_utf8 (take middle text) ≡ true = (test_cut middle text valid second).0 in
+    let cut = (test_cut start (take middle text) front (boundary_in_front text start middle (low, first, second))).1 in
+    subst (λ l. is_utf8 l ≡ true) (drop-take start middle text) cut
+
+-- Moving whole characters gives whole characters.
+pub moved-is_text : (start middle end : ℕ) (text : List ℕ)
+    → start ≤ middle
+    → middle ≤ end
+    → is_utf8 text ≡ true
+    → IsBoundary text start
+    → IsBoundary text middle
+    → IsBoundary text end
+    → is_utf8 (moved start middle end text) ≡ true
+moved-is_text start middle end text low high valid first second third =
+    let one = take start text in
+    let two = take (end - middle) (drop middle text) in
+    let three = take (middle - start) (drop start text) in
+    let four = drop end text in
+    let first_two = test_append one two (test_cut start text valid first).0
+          (boundary_later middle end text high valid second third) in
+    let first_three =
+      test_append (one ++ two) three first_two (boundary_later start middle text low valid first second) in
+    test_append (one ++ two ++ three) four first_three (test_cut end text valid third).1

@@ -1,0 +1,20 @@
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use Bool, List, [], drop, take, ◌++◌, ◌-◌
+from Rattle.core.specs.Text.Str use is_utf8
+from std.Bool use cond
+
+-- Whether the bytes are UTF-8. The library proves that this test agrees with the Unicode standard's
+-- definition (`test_in` and `test_out`).
+abbrev pub is_text : List ℕ → Bool
+is_text bytes = is_utf8 bytes
+
+abbrev pub joined : Bool → List ℕ → List ℕ
+joined takes_joiner joiner = cond takes_joiner joiner []
+
+-- The list with its part from `middle` to `end` moved before the one from `start` to `middle`
+abbrev pub moved : ℕ → ℕ → ℕ → List ℕ → List ℕ
+moved start middle end l =
+    take start l
+    ++ take (end - middle) (drop middle l)
+    ++ take (middle - start) (drop start l)
+    ++ drop end l
