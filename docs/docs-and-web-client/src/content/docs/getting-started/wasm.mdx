@@ -80,7 +80,7 @@ This means a full-stack app (e.g., Astro on Cloudflare) can use the same import 
 
 ### In the Browser
 
-`lipilekhika/wasm` fetches the `.wasm` file via `new URL('../lipilekhika.wasm', import.meta.url)`—31 KB gzipped instead of 42 KB of base64, independently cacheable, and streaming-compiled as it downloads. If the file cannot be loaded, it falls back to the embedded module and logs a warning.
+`lipilekhika/wasm` fetches the `.wasm` file via `new URL('../lipilekhika.wasm', import.meta.url)`—27 KB gzipped instead of 37 KB of base64, independently cacheable, and streaming-compiled as it downloads. If the file cannot be loaded, it falls back to the embedded module and logs a warning.
 
 | Setup | Extra config |
 | --- | --- |

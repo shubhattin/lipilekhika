@@ -20,27 +20,25 @@ import { OM_KRAMA_INDEX } from '../../transliteration/helpers';
  */
 export type UsualChars = {
   /** By index: an ASCII character is its code, one of the block of the script is `128 +` its place
-   * in it, every other one is `NO_INDEX` (`SLOW`) */
+   * in it, every other one is `NO_INDEX` (`SLOW`). Then the entries of the map, for the texts of more
+   * than one character. */
   items: Int32Array;
-  /** The entry of the map that a character starts, `-1` if none (same indexes) */
-  entries: Int16Array;
-  /** The item of each entry of the map, for the texts of more than one character */
-  entry_items: Int32Array;
-  /** The entries that the two characters of the item of an entry lead to */
-  next_0: Uint16Array;
-  next_1: Uint16Array;
+  /** The indexes (`2 * index`, `+ 1`) of the entries that the two characters of an item lead to */
+  targets: Uint16Array;
   /** the block (`code >> 7`) of a brahmic script, `-1` if none */
   block_id: number;
 };
 
 /** The index of a character without one */
 export const NO_INDEX = 256;
+/** The index of the first entry of the map */
+const FIRST_ENTRY = NO_INDEX + 1;
 
 /** The index of a character in `items` */
 export const index_of = (cp: number, block_id: number): number =>
   cp < 0x80 ? cp : cp >> 7 === block_id ? (cp & 0x7f) | 0x80 : NO_INDEX;
 
-// Packed 32-bit action entry layout (`items` and `entry_items`):
+// Packed 32-bit action entry layout (`items`):
 //
 //   bits  0..8  : `next_0` index (0..=255) of 1st continuation char in the map, or 0 = none
 //   bits  8..16 : `next_1` index (0..=255) of 2nd continuation char in the map, or 0 = none
@@ -111,27 +109,28 @@ const build = (script_data: ScriptData): UsualChars => {
     return item | (krama << KRAMA_SHIFT);
   };
 
-  const entry_items = Int32Array.from(map.kramas, (krama, i) =>
-    item_of(krama.length === 1 ? krama[0] : -1, i)
-  );
-  const items = new Int32Array(NO_INDEX + 1).fill(SLOW);
-  const entries = new Int16Array(NO_INDEX + 1).fill(-1);
+  const items = new Int32Array(FIRST_ENTRY + map.texts.length).fill(SLOW, 0, FIRST_ENTRY);
+  const targets = new Uint16Array(2 * items.length);
+  map.kramas.forEach((krama, i) => {
+    items[FIRST_ENTRY + i] = item_of(krama.length === 1 ? krama[0] : -1, i);
+    map.next_targets[i]?.slice(0, 2).forEach((target, j) => {
+      targets[2 * (FIRST_ENTRY + i) + j] = FIRST_ENTRY + target;
+    });
+  });
   // (NUL is always the general step, `0` is no character in an item)
   for (let i = 1; i < (block_id === -1 ? 0x80 : NO_INDEX); i++) {
     const raw = map.chars.get(i < 0x80 ? i : (block_id << 7) | (i & 0x7f));
-    if (raw >= SKIP_CHAR_TAG) items[i] = COPY | TAKES_JOINER;
+    // (`COPY` writes the table index directly, which only equals the code unit for ASCII)
+    if (raw >= SKIP_CHAR_TAG) items[i] = i < 0x80 ? COPY | TAKES_JOINER : SLOW;
     else if (raw >= DIRECT_KRAMA_FLAG) items[i] = item_of(raw & 0x7fff, -1);
-    else items[i] = entry_items[(entries[i] = raw)];
+    else {
+      const entry = FIRST_ENTRY + raw;
+      items[i] = items[entry];
+      targets.copyWithin(2 * i, 2 * entry, 2 * entry + 2);
+    }
     if (i >= 0x30 && i <= 0x39) items[i] |= IS_ASCII_DIGIT;
   }
-  return {
-    items,
-    entries,
-    entry_items,
-    next_0: Uint16Array.from(map.next_targets, (targets) => targets?.[0] ?? 0),
-    next_1: Uint16Array.from(map.next_targets, (targets) => targets?.[1] ?? 0),
-    block_id
-  };
+  return { items, targets, block_id };
 };
 
 /** The action table of `script_data` when reading it, built on first use */

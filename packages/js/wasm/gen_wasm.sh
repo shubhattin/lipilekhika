@@ -2,7 +2,9 @@
 
 set -e
 
-wasm-pack build --profile wasm-release --target web --no-opt
+# Inlines less than the default of `opt-level = 2` (225): 7 KB smaller at the same speed.
+RUSTFLAGS="${RUSTFLAGS:-} -Cllvm-args=-inline-threshold=100" \
+  wasm-pack build --profile wasm-release --target web --no-opt
 
 WASM_OPT="$(
   command -v wasm-opt || {

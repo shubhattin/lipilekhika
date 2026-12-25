@@ -166,11 +166,6 @@ describe('The fast ways give what the general step gives', () => {
 });
 
 describe('What the engine takes from the script data', () => {
-  it('a krama text has at most 8 UTF-16 units', () => {
-    for (const script of SCRIPT_LIST)
-      expect(Math.max(...getScriptData(script).krama_lengths), script).toBeLessThanOrEqual(8);
-  });
-
   it('only a match without a single krama, or ॐ, is past a vowel and something else', () => {
     const { krama_kinds } = getScriptData('Devanagari');
     const is_vowel = (k: number) =>

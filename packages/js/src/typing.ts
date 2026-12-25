@@ -13,6 +13,7 @@ import { create_ctx } from './transliteration/context';
 import {
   checkpoint_for,
   new_checkpoints,
+  reset_checkpoints,
   transliterate_typing
 } from './transliteration/transliterate';
 import { is_fully_read } from './transliteration/matcher';
@@ -117,17 +118,16 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
   const normalized_typing_lang = normalizeScriptOrThrow(typing_lang);
   const resolved_options = resolveTypingContextOptions(options);
 
-  /** The input of the context which the last key did not change (kept for a change of the options
-   * and `commitContextStart`) */
-  let settled_input = '';
-  /** The rest of it, from where the last key resumed on (one or two tokens), and its output */
+  /** The whole input of the context (kept for a change of the options and `commitContextStart`) */
+  let context_input = '';
+  /** The end of it, from where the last key resumed on (one or two tokens), and its output */
   let curr_input = '';
   let curr_output = '';
   /** The key before the whole input is a letter of the same word: its context was cleared as no key
    * changes it any more, or committed. (Between two romanizations ॐ is read only at the start of a
    * word, `ctx.starts_in_word` tells it for the start of `curr_input`.) */
   let context_starts_in_word = false;
-  let checkpoints = new_checkpoints();
+  const checkpoints = new_checkpoints();
 
   /** length of the whole input in code points (keys) */
   let curr_input_length = 0;
@@ -153,7 +153,7 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
 
   function clearContext() {
     last_time_ms = null;
-    settled_input = '';
+    context_input = '';
     curr_input = '';
     curr_output = '';
     context_starts_in_word = false;
@@ -164,7 +164,7 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
   }
 
   function resetCheckpoints() {
-    checkpoints = new_checkpoints();
+    reset_checkpoints(checkpoints);
     ctx.starts_in_word = context_starts_in_word;
   }
 
@@ -178,9 +178,8 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
   /** Goes back to the start of the context: the next key transliterates all of the input again.
    * (Called before an option is changed.) */
   function restartContext() {
-    if (settled_input !== '') {
-      curr_input = settled_input + curr_input;
-      settled_input = '';
+    if (context_input !== curr_input) {
+      curr_input = context_input;
       // the output of the settled input was not kept, this is what was typed so far
       transliterateInput(curr_input);
       curr_output = output_text();
@@ -222,7 +221,7 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
       transliterateInput(curr_input.substring(0, split));
       ctx.include_inherent_vowel = include_inherent_vowel;
       if (output_text() + tail_output !== curr_output) continue;
-      curr_input = tail_input;
+      context_input = curr_input = tail_input;
       curr_input_length = CONTEXT_KEEP_LENGTH + tries;
       curr_output = tail_output;
       next_trim_length = CONTEXT_TRIM_LENGTH;
@@ -262,15 +261,13 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
     const from = checkpoint_for(ctx, checkpoints, typed.codePointAt(0)!);
     const { in_pos, out_pos } = from;
     // Unlike Rust (which keeps one full `curr_input` string and indexes at `start.in_pos`), JS
-    // slices off the settled prefix into `settled_input` so `transliterate_typing` always runs on
+    // cuts off the settled prefix of `curr_input` so `transliterate_typing` always runs on
     // a tiny 1-2 token `curr_input`. Because `start === 0` in `curr_input` may now actually be
     // mid-word, we remember whether the char right before `in_pos` was a word char (`starts_in_word`)
     // so `is_om_only_at_word_start` still behaves identically.
-    if (in_pos > 0) {
-      ctx.starts_in_word = endsInWord(curr_input, in_pos);
-      settled_input += curr_input.substring(0, in_pos);
-    }
+    if (in_pos > 0) ctx.starts_in_word = endsInWord(curr_input, in_pos);
     curr_input = curr_input.substring(in_pos) + typed;
+    context_input += typed;
     const context_length = transliterate_typing(ctx, curr_input, from, checkpoints);
     const { units, at: length } = output;
 

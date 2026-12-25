@@ -159,6 +159,18 @@ impl Encoding for Utf8 {
 #[inline(always)]
 fn cold() {}
 
+/// The character of two units, U+FFFD if they are not a surrogate pair
+#[inline(never)]
+fn char_of_pair(high: u16, low: u16) -> char {
+    match (high, low) {
+        (0xd800..0xdc00, 0xdc00..0xe000) => {
+            let bits = u32::from(high & 0x3ff) << 10 | u32::from(low & 0x3ff);
+            char::from_u32(0x10000 + bits).unwrap_or_default()
+        }
+        _ => char::REPLACEMENT_CHARACTER,
+    }
+}
+
 /// UTF-16 as the languages with such strings have it: a surrogate without its other half is read
 /// (and written) as U+FFFD.
 #[derive(Debug, Clone, Copy)]
@@ -186,15 +198,22 @@ impl Encoding for Utf16 {
 
     #[inline(always)]
     fn char_at(text: &[u16], pos: usize) -> Option<char> {
-        let units = text.get(pos..)?.iter().take(2).copied();
-        let c = char::decode_utf16(units).next()?;
-        Some(c.unwrap_or(char::REPLACEMENT_CHARACTER))
+        let &unit = text.get(pos)?;
+        // (`None` for a surrogate)
+        let c = char::from_u32(unit.into());
+        Some(c.unwrap_or_else(|| {
+            let next = text.get(pos + 1).copied();
+            char_of_pair(unit, next.unwrap_or_default())
+        }))
     }
 
     fn last_char(units: &[u16]) -> Option<char> {
-        let last_units = units.iter().skip(units.len().saturating_sub(2)).copied();
-        let c = char::decode_utf16(last_units).last()?;
-        Some(c.unwrap_or(char::REPLACEMENT_CHARACTER))
+        let (&last, before) = units.split_last()?;
+        let c = char::from_u32(last.into());
+        Some(c.unwrap_or_else(|| {
+            let prev = before.last().copied();
+            char_of_pair(prev.unwrap_or_default(), last)
+        }))
     }
 
     #[inline(always)]

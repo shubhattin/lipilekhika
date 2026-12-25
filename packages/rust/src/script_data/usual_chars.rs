@@ -170,7 +170,7 @@ fn entry_item(script_data: &ScriptData, entry: &Entry, block_id: u32) -> (u32, [
     let mut item = match entry.krama {
         // ॐ (0) after a vyanjana or inside a word is not read as ॐ
         &[krama]
-            if (krama > 0 || (krama == 0 && entry.text.chars().count() == 1))
+            if (krama > 0 || (krama == 0 && entry.text.chars().nth(1).is_none()))
                 && entry.kind == ListKind::of_krama(krama) =>
         {
             krama_item(script_data, krama)

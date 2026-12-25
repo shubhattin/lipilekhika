@@ -9,7 +9,7 @@
 
 import { buffer_of_memory, read_units, type NodeBuffer } from '../utils/utf16';
 
-/** Units that are free after every write: two short texts, or one krama (at most 8 units) */
+/** Units that are free after every write, for the short texts of `transliterate_usual` */
 export const ROOM = 32;
 const INITIAL_SIZE = 2048;
 /** A longer array is not kept after the call which needed it */
