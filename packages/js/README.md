@@ -11,19 +11,35 @@
 
 ## ✨ Features
 
-- 🔄 **Bidirectional Transliteration** — Supports all the modern Indian scripts, along with the standard romanization schemes such as IAST, ITRANS, SLP1 and Harvard-Kyoto ([script guide](https://lipilekhika.in/reference/script_guide/))
+- 🔄 **Bidirectional Transliteration** — Supports all modern Indian scripts alongside standard romanization schemes such as IAST, ITRANS, SLP1, and Harvard-Kyoto ([script guide](https://lipilekhika.in/reference/script_guide/))
 - 🛡️ **Full TypeScript Support** — Type-safe script/language names and options
 - 📦 **Multiple Module Formats** — Tree-shakable ESM, CommonJS, and UMD builds
 - ⚡ **Real-time Typing** — Low-latency typing engine for browser environments
-- 🚀 **WASM Support** - Use Blazing fast Rust 🦀 in JS environments
+- 🚀 **WASM Support** — Use blazing-fast Rust 🦀 in JS environments
 - 🔧 **Native N-API Module** — Near-native Rust performance for Node.js/Bun/Deno
+- 🧩 **Effect Integration** — Optional [Effect](https://effect.website) v4 API with typed errors and swappable engine layers (`lipilekhika/effect`)
 - 🎯 **Highly Customizable** — Fine-tune transliteration with custom options
 - 🌍 **Universal Runtime** — Works in Node.js, browsers, Deno, Bun, and more
-- 🪶 **Lightweight** — Only 7 KB gzipped
+- 🪶 **Lightweight & Offline** — ~19 KB gzipped (~17 KB brotli) with all script data built in — no network requests, synchronous API ([sizes](#-bundle-size))
 
 ## ⚡ Performance
 
-Fast enough for most web and Node apps out of the box. When you need more throughput, use the [WebAssembly](https://lipilekhika.in/getting-started/wasm/) (`transliterate_wasm`) or native [N-API](https://lipilekhika.in/getting-started/javascript/#nodejs-native-module) (`transliterate_node`) bindings—both are Rust-powered. [Compare all implementations →](https://github.com/shubhattin/lipilekhika#-performance)
+The pure JS engine transliterates about 160 MB of text per second on Node.js (170 MB/s on Bun), so most apps need nothing else. For more throughput on Node.js use the native [N-API](https://lipilekhika.in/getting-started/javascript/#nodejs-native-module) binding (`transliterate_node`, about 2× faster). [WebAssembly](https://lipilekhika.in/getting-started/wasm/) (`transliterate_wasm`) is about 1.6× faster on Node.js and 1.2× on Bun and in browsers. Both run the Rust engine. [Compare all implementations →](https://github.com/shubhattin/lipilekhika#-performance)
+
+## 📦 Bundle Size
+
+The pure JS engine bundles data for all 24 scripts (and their typing maps) in a compact encoded format, decoded per script on first use. The Rust WASM module is separate and only loaded when you call `transliterate_wasm`.
+
+| What you load                                                                |         Raw |        gzip |      brotli |
+| ---------------------------------------------------------------------------- | ----------: | ----------: | ----------: |
+| UMD build (`dist/lipilekhika.umd.js`, transliteration + typing, all scripts) |     43.0 KB |     16.8 KB |     15.0 KB |
+| `lipilekhika` (ESM, `transliterate`; excludes the WASM module)               |     45.9 KB |     16.8 KB |     14.1 KB |
+| `lipilekhika/typing` (ESM, typing + transliteration engine)                  |     51.1 KB |     18.7 KB |     15.8 KB |
+| `lipilekhika/wasm` in the browser: JS glue                                   |     13.8 KB |      4.9 KB |      4.4 KB |
+| + `lipilekhika.wasm` (Rust engine with all script data)                      |     58.7 KB |     26.5 KB |     22.2 KB |
+| **`lipilekhika/wasm` total**                                                 | **72.5 KB** | **31.4 KB** | **26.6 KB** |
+
+The ESM sizes include their static imports; an app that imports both `lipilekhika` and `lipilekhika/typing` loads the shared engine once. Measured on the built package (gzip level 9, brotli quality 11).
 
 ## 📥 Installation
 
@@ -49,17 +65,19 @@ yarn add lipilekhika
 ```typescript
 import { transliterate } from 'lipilekhika';
 
-// Transliterate from Normal script to Devanagari
-const result = await transliterate('na jAyatE mriyatE vA', 'Normal', 'Devanagari');
+// Transliterate from Normal script to Devanagari (synchronous)
+const result = transliterate('na jAyatE mriyatE vA', 'Normal', 'Devanagari');
 console.log(result); // न जायते म्रियते वा
 ```
+
+All script data is bundled with the package, so `transliterate` and the typing API run synchronously with no network requests (each script's data is decoded lazily on first use). Upgrading from 1.x? See [Migrating to 2.0](#-migrating-to-20).
 
 ### With Custom Options
 
 ```typescript
 import { transliterate } from 'lipilekhika';
 
-const result = await transliterate('गङ्गा', 'Devanagari', 'Gujarati', {
+const result = transliterate('गङ्गा', 'Devanagari', 'Gujarati', {
   'brahmic_to_brahmic:replace_pancham_varga_varna_with_anusvAra': true
 });
 console.log(result); // ગંગા (instead of ગઙ્ગા)
@@ -81,33 +99,7 @@ console.log(result); // ગંગા (instead of ગઙ્ગા)
 - `to: ScriptLangType` — Target script/language
 - `options?: TransliterationOptions` — Custom transliteration options
 
-**Returns:** `Promise<TransliterateOutput<T>>` — `string` when `text` is a string, `string[]` when `text` is an array
-
-</details>
-
-<details>
-<summary><strong><code>preloadScriptData(name)</code></strong> — Preload script data to avoid fetch latency</summary>
-
-**Parameters:**
-
-- `name: ScriptLangType` — Script/language name to preload
-
-**Returns:** `Promise<ScriptData>`
-
-**Note:** Useful in browsers to avoid initial loading delay.
-
-</details>
-
-<details>
-<summary><strong><code>preloadAllScriptData()</code></strong> — Preload all script data and typing maps upfront</summary>
-
-<!-- TODO before release: remove this note -->
-
-_Available from the next release (after 1.1.0)._
-
-**Returns:** `Promise<void>`
-
-**Note:** Loads all supported scripts and shared typing maps in parallel, eliminating lazy-loading latency for subsequent transliteration and typing calls.
+**Returns:** `TransliterateOutput<T>` (synchronously) — `string` when `text` is a string, `string[]` when `text` is an array
 
 </details>
 
@@ -119,7 +111,14 @@ _Available from the next release (after 1.1.0)._
 - `from: ScriptLangType` — Source script/language
 - `to: ScriptLangType` — Target script/language
 
-**Returns:** `Promise<string[]>`
+**Returns:** `string[]`
+
+</details>
+
+<details>
+<summary><strong><code>getSchwaStatusForScript(script)</code></strong> — Whether a script writes an inherent vowel (schwa)</summary>
+
+**Returns:** `boolean | null` — `null` for the non-Brahmic scripts
 
 </details>
 
@@ -137,7 +136,7 @@ Read more about [WASM Module](https://lipilekhika.in/getting-started/wasm/)
 
 **Returns:** `Promise<TransliterateOutput<T>>` — `string` when `text` is a string, `string[]` when `text` is an array
 
-**Note:** Uses the fast Rust-based WASM implementation for improved performance. Works with no setup in Node.js, Bun, Deno and browsers (any bundler). On Cloudflare Workers and Vercel Edge, import it from `lipilekhika/wasm` (same API), which in browsers fetches the `.wasm` as a separate file. `lipilekhika/wasm/slim` (`initWasm`) takes the `.wasm` file (`lipilekhika/lipilekhika.wasm`) from you, eg. to host or fetch it yourself.
+**Note:** Uses the fast Rust-based WASM implementation for higher throughput. Works with zero setup in Node.js, Bun, Deno, and browsers (with any bundler). On Cloudflare Workers and Vercel Edge, import from `lipilekhika/wasm` (same API), which also fetches the `.wasm` binary as a separate file in browsers. `lipilekhika/wasm/slim` (`initWasm`) lets you supply the `.wasm` file (`lipilekhika/lipilekhika.wasm`) yourself—for example, to self-host or custom-fetch it.
 
 </details>
 
@@ -173,15 +172,24 @@ Available via `lipilekhika/node`.
 <details>
 <summary><strong><code>isNativeAvailable()</code></strong> / <strong><code>setNativeFallback(fallback)</code></strong> — Check the native module, opt-in JS fallback</summary>
 
-<!-- TODO before release: remove this note -->
-
-_Available from the next release (after 1.1.0)._
-
-Available via `lipilekhika/node`. `isNativeAvailable()` tells whether the native binary can be loaded (never throws). `setNativeFallback('js')` (or `LIPILEKHIKA_NATIVE_FALLBACK=js`) makes `transliterate_node` use the pure JS engine when it can not, with one warning; by default it throws. [More →](https://lipilekhika.in/getting-started/javascript/#js-fallback)
+Available via `lipilekhika/node`. `isNativeAvailable()` returns whether the native binary can be loaded (never throws). `setNativeFallback('js')` (or `LIPILEKHIKA_NATIVE_FALLBACK=js`) makes `transliterate_node` fall back to the pure JS engine when the native binary cannot be loaded, logging a single warning; by default it throws. [More →](https://lipilekhika.in/getting-started/javascript/#js-fallback)
 
 </details>
 
 **Deploying `lipilekhika/node`** (Vercel, Next.js, Nitro, Netlify, bundlers, Cloudflare): see [Bundlers and Serverless](https://lipilekhika.in/getting-started/javascript/#bundlers-and-serverless).
+
+### Effect
+
+Optional [Effect](https://effect.website) v4 integration (`npm install lipilekhika effect`, ESM only) available from `lipilekhika/effect`, `lipilekhika/effect/wasm`, `lipilekhika/effect/wasm/slim`, `lipilekhika/effect/node`, and `lipilekhika/effect/typing`:
+
+```typescript
+import { Effect } from 'effect';
+import { transliterate } from 'lipilekhika/effect';
+
+const result = Effect.runSync(transliterate('namaste', 'Normal', 'Devanagari')); // नमस्ते
+```
+
+Every invalid-argument and module-load failure is a `Data.TaggedError` (catchable with `Effect.catchTag`), and the `Transliterator` service lets you swap between `PureJsLayer`, `WasmLayer`, `WasmSlimLayer`, and `NodeLayer`. 📖 [Effect Guide](https://lipilekhika.in/getting-started/effect/)
 
 ### Constants & Types
 
@@ -195,17 +203,17 @@ import type {
 } from 'lipilekhika';
 ```
 
-| Export                   | Description                                              |
-| ------------------------ | -------------------------------------------------------- |
-| `SCRIPT_LIST`            | Array of all supported script names                      |
-| `LANG_LIST`              | Array of all supported language names mapped to scripts  |
-| `ALL_LANG_SCRIPT_LIST`   | Combined list of all scripts and languages               |
-| `ScriptLangType`         | Type for script/language identifiers (includes aliases)  |
-| `TransliterateInput`     | `string                                                  | readonly string[]` accepted by transliterate APIs |
-| `TransliterateOutput<T>` | Return type inferred from input (`string` or `string[]`) |
-| `TransliterationOptions` | Type for custom transliteration options                  |
-| `ScriptListType`         | Type for the script list                                 |
-| `LangListType`           | Type for the language list                               |
+| Export                   | Description                                                  |
+| ------------------------ | ------------------------------------------------------------ |
+| `SCRIPT_LIST`            | Array of all supported script names                          |
+| `LANG_LIST`              | Array of all supported language names mapped to scripts      |
+| `ALL_LANG_SCRIPT_LIST`   | Combined list of all scripts and languages                   |
+| `ScriptLangType`         | Type for script/language identifiers (includes aliases)      |
+| `TransliterateInput`     | `string \| readonly string[]` accepted by transliterate APIs |
+| `TransliterateOutput<T>` | Return type inferred from input (`string` or `string[]`)     |
+| `TransliterationOptions` | Type for custom transliteration options                      |
+| `ScriptListType`         | Type for the script list                                     |
+| `LangListType`           | Type for the language list                                   |
 
 ## ⌨️ Real-time Typing
 
@@ -254,8 +262,8 @@ const ctx = createTypingContext('Telugu');
 
 **Returns:** `TypingContext` with:
 
-- `ready: Promise<void>` — Await before using (ensures script data loaded). With `handleTypingBeforeInputEvent`, keys typed before it resolves are shown as typed and transliterated once it does: create the context early and await `ready` before the user can type to avoid this. A React controlled input (`value`) also needs `onChange`, as these keys are inserted by the browser
-- `takeKeyInput(char: string)` — Process character input and return diff
+- `takeKeyInput(char: string)` — Process character input and return a diff (ready immediately on creation)
+- `ready: Promise<void>` — _Deprecated_; an already-resolved promise (no need to await it), kept for 1.x compatibility and parity with the `lipilekhika/node` N-API context
 - `clearContext()` — Clear internal state
 - `updateUseNativeNumerals(value: boolean)` — Update numeral preference
 - `updateIncludeInherentVowel(value: boolean)` — Update inherent vowel inclusion
@@ -271,6 +279,8 @@ const ctx = createTypingContext('Telugu');
 - `event: InputEvent` — The beforeinput event
 - `callback?: (newValue: string) => void` — Called with updated value
 - `enabled?: boolean` — `false` lets the input through as it is (default: `true`)
+
+**Returns:** `void` — each key is handled synchronously within the event
 
 </details>
 
@@ -288,17 +298,28 @@ Handles keyboard events (Arrow keys, Esc, etc.) to clear context appropriately.
 
 ### Additional Utilities
 
+All synchronous:
+
 ```typescript
-import { getScriptKramaData, getScriptTypingDataMap } from 'lipilekhika/typing';
+import {
+  getScriptKramaData,
+  getScriptTypingDataMap,
+  getScriptInputTexts
+} from 'lipilekhika/typing';
 
 // Get sequential character array (krama) for a script
-const kramaData = await getScriptKramaData('Devanagari');
+const kramaData = getScriptKramaData('Devanagari');
 // Returns: [['ॐ', 'anya'], ['अ', 'svara'], ['', 'mAtrA'], ...] (`[text, type]` in krama order)
 
 // Get detailed typing mappings for a script
-const typingMap = await getScriptTypingDataMap('Telugu');
+const typingMap = getScriptTypingDataMap('Telugu');
 // Useful for building typing helper UIs
+
+// Every input token a script recognizes, including alternate spellings (`R^i` alongside `RRi` in ITRANS)
+const inputTexts = getScriptInputTexts('ITRANS'); // string[]
 ```
+
+📖 [Realtime Typing reference](https://lipilekhika.in/reference/realtime_typing#getscriptinputtexts)
 
 ## 🌐 CDN Usage (No Build Step)
 
@@ -309,7 +330,7 @@ const typingMap = await getScriptTypingDataMap('Telugu');
 <script type="module">
   import { transliterate } from 'https://cdn.jsdelivr.net/npm/lipilekhika/dist/esm/index.mjs';
 
-  const text = await transliterate('namaste', 'Normal', 'Devanagari');
+  const text = transliterate('namaste', 'Normal', 'Devanagari');
   console.log(text); // नमस्ते
 </script>
 ```
@@ -322,11 +343,25 @@ const typingMap = await getScriptTypingDataMap('Telugu');
 ```html
 <script src="https://cdn.jsdelivr.net/npm/lipilekhika"></script>
 <script>
-  lipilekhika.transliterate('namaste', 'Normal', 'Devanagari').then((text) => console.log(text)); // नमस्ते
+  console.log(lipilekhika.transliterate('namaste', 'Normal', 'Devanagari')); // नमस्ते
 </script>
 ```
 
+The UMD build is completely standalone—all script data is embedded in the file, with no network fetches.
+
 </details>
+
+## 🔀 Migrating to 2.0
+
+2.0 embeds all script data in the package (ESM, CommonJS, and UMD) and makes the pure JS API synchronous:
+
+- `transliterate`, `getAllOptions`, and `getSchwaStatusForScript` (plus `getScriptKramaData`, `getScriptInputTexts`, and `getScriptTypingDataMap` from `lipilekhika/typing`) now return values directly instead of promises. `await` still works, but `.then(...)` does not—use the return value directly, and catch errors with `try`/`catch` rather than `.catch(...)`
+- `preloadScriptData` and `preloadAllScriptData` have been removed, since script data is now embedded
+- `createTypingContext` is ready immediately upon creation; `ctx.ready` is deprecated (it is now an already-resolved promise)
+- `handleTypingBeforeInputEvent` and `handleTypingInputEvent` now return `void` instead of a promise
+- Unchanged (still async): `transliterate_wasm`, `preloadWasm`, `initWasm`, and `lipilekhika/node` (`transliterate_node`, `preloadNode`, and its `createTypingContext` with `ready`)
+
+See the [changelog](./CHANGELOG.md) for the details.
 
 ---
 

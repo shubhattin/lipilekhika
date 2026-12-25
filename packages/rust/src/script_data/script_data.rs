@@ -1,230 +1,268 @@
-use core::ops::Deref;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use once_cell::race::OnceBox;
 
+use super::char_table::{CharIndexTable, EMPTY};
+use super::usual_chars::UsualChars;
 use crate::scripts::ScriptListEnum;
+use crate::transliterate::encoding::Encoding;
 
-use super::blob::{CustomChars, get_lipi_data, hash_lookup};
-use super::char_table::{CharIndexTable, CharIndexTableU8, DIRECT_KRAMA_FLAG};
-use super::schema::{CompactMapEntry, KramaMeta, ListKind, MapTable};
-
-/// The data of a script, read in place from the embedded `lipi_data.bin` (see `blob.rs`):
-/// every field is a view of it, the lookup tables included (built ahead of time by
-/// `lipi_data_bin.ts`).
-#[derive(Debug)]
-pub struct CommonScriptAttr {
-    pub script_name: &'static str,
-    pub script_id: u8,
-    pub text_to_krama_map: MapTable,
-    pub typing_text_to_krama_map: MapTable,
-    pub custom_script_chars_arr: CustomChars,
-
-    pub krama_text_char_lookup: CharIndexTableU8,
-    /// Combined single-char lookup for non-typing transliteration (also serves map-only lookups):
-    /// - `0..DIRECT_KRAMA_FLAG`: index in `text_to_krama_map`
-    /// - `DIRECT_KRAMA_FLAG..SKIP_CHAR_TAG`: direct index in `krama_text_arr` (low 15 bits)
-    /// - `SKIP_CHAR_TAG`: passthrough skip char
-    /// - `EMPTY`: not present in either table
-    pub combined_char_lookup: CharIndexTable,
-    /// Combined single-char lookup for typing mode (`Normal -> self`):
-    /// - `0..DIRECT_KRAMA_FLAG`: index in `typing_text_to_krama_map`
-    /// - `DIRECT_KRAMA_FLAG..SKIP_CHAR_TAG`: direct index in `Normal`'s `krama_text_arr`
-    /// - `SKIP_CHAR_TAG`: passthrough skip char
-    /// - `EMPTY`: not present in either table
-    pub typing_combined_char_lookup: CharIndexTable,
-    /// text -> first index, of the texts of more than one character (or none): one character
-    /// is looked up in the char tables
-    pub(super) krama_hash: &'static [u8],
-    pub(super) map_hash: &'static [u8],
-    pub(super) typing_hash: &'static [u8],
-    /// text -> first index, of all the texts
-    pub(super) custom_hash: &'static [u8],
-
-    /// The hot fields of `text_to_krama_map`
-    pub compact_map: &'static [CompactMapEntry],
-    /// The hot fields of `typing_text_to_krama_map`
-    pub compact_typing_map: &'static [CompactMapEntry],
-    /// Index in `text_to_krama_map` of a sign written as a consonant + halant (the Tamil
-    /// anusvAra ம்). Where the sign cannot be it is that consonant + halant.
-    pub dead_consonant_sign_index: Option<usize>,
-    /// The UTF-8 texts of the file (`krama_meta` points into them), ending with 8 NUL bytes
-    pub krama_text_blob: &'static str,
-    /// Per krama entry: its text, `ListKind`, svara mAtrA, halant flag (`krama_text_arr`)
-    pub krama_meta: &'static [KramaMeta],
+/// What an item is. A krama has a kind in the brahmic scripts only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ListKind {
+    #[default]
+    None,
+    Anya,
+    Vyanjana,
+    Matra,
+    Svara,
 }
 
-#[derive(Debug)]
-pub enum ScriptData {
-    Brahmic {
-        common_script_attr: CommonScriptAttr,
-        schwa_property: bool,
-        halant: &'static str,
-        nuqta: Option<&'static str>,
-    },
-    Other {
-        common_script_attr: CommonScriptAttr,
-        schwa_character: &'static str,
-    },
-}
+// The krama indexes with a meaning of their own, the same in every script (checked by the
+// generator of the script data)
+pub const KRAMA_SCHWA: i16 = 1;
+pub const KRAMA_HALANT: i16 = 49;
+pub(super) const KRAMA_NUQTA: i16 = 50;
+/// The number of kramas of every script
+pub(super) const KRAMAS: usize = 117;
 
-impl Deref for ScriptData {
-    type Target = CommonScriptAttr;
-    /// Acts as a trick to access the common attributes as the compiles performs
-    /// auto deref, eg :- data.script_id -> (*data).deref().script_id.
-    #[inline(always)]
-    fn deref(&self) -> &Self::Target {
-        match &self {
-            ScriptData::Brahmic {
-                common_script_attr, ..
-            }
-            | ScriptData::Other {
-                common_script_attr, ..
-            } => common_script_attr,
+impl ListKind {
+    /// The kind of a krama in every brahmic script, `None` if there is none (`-1`)
+    pub fn of_krama(krama: i16) -> ListKind {
+        match krama {
+            // (a svara, then its mAtrA)
+            1..=44 if krama % 2 == 1 => ListKind::Svara,
+            1..=44 => ListKind::Matra,
+            52..=100 => ListKind::Vyanjana,
+            _ => ListKind::None,
         }
     }
 }
 
-/// The character of a text of exactly one character
-#[inline(always)]
-fn single_char(text: &str) -> Option<char> {
-    let mut chars = text.chars();
-    let ch = chars.next()?;
-    chars.as_str().is_empty().then_some(ch)
+/// A text of a [`Map`] and what it is read as
+#[derive(Debug)]
+pub struct Entry {
+    pub text: &'static str,
+    /// The kramas, `-1` in it: only the start of longer texts
+    pub krama: &'static [i16],
+    /// `krama` is of this text. Else it is the krama with the same text, or empty if there is none.
+    pub has_krama: bool,
+    /// The kind of the text: the one of its kramas, if the data has no other one
+    pub kind: ListKind,
+    /// The characters that continue the text to a longer one, and the index of that one
+    pub next: Vec<(char, u16)>,
+    /// In a typing map: the index in `customs` of the character only this script has
+    pub custom: Option<u8>,
+}
+
+impl Entry {
+    /// The text is read as some krama, it is not only the start of longer texts (`c` of `ch`)
+    pub fn has_output(&self) -> bool {
+        !matches!(self.krama, [] | [-1])
+    }
+
+    /// Like [`Self::has_output`], and no part of it is only the start of a longer text
+    pub fn is_fully_read(&self) -> bool {
+        self.has_krama && !self.krama.is_empty() && !self.krama.contains(&-1)
+    }
+
+    /// The entry that `c` continues this one to
+    #[inline]
+    pub fn next(&self, c: char) -> Option<usize> {
+        let found = self.next.iter().find(|&&(next, _)| next == c);
+        found.map(|&(_, index)| usize::from(index))
+    }
+}
+
+/// Texts and the krama they are read as: the texts of a script which are not a krama text of one
+/// character, or the keys of a typing map. The longest text is found from the first character on
+/// by following `next`.
+#[derive(Debug)]
+pub struct Map {
+    /// In the order of their texts
+    pub entries: Vec<Entry>,
+    /// What a character starts: an entry, a krama text of one character
+    /// (`DIRECT_KRAMA_FLAG`), or it is copied
+    pub chars: CharIndexTable,
+}
+
+impl Map {
+    pub fn index_of(&self, text: &str) -> Option<usize> {
+        self.entries.binary_search_by(|e| e.text.cmp(text)).ok()
+    }
+}
+
+/// A character that only one script has, or that is typed with a key of its own
+#[derive(Debug)]
+pub struct CustomChar {
+    pub text: &'static str,
+    pub kind: ListKind,
+    /// The index of its key in the map
+    pub key: Option<usize>,
+}
+
+/// The keys of typing. Shared by the scripts with the same ones.
+#[derive(Debug)]
+pub struct TypingMap {
+    pub map: Map,
+    pub customs: Vec<CustomChar>,
+}
+
+/// The units of a text that are stored in place (and written with one store)
+pub const TEXT_UNITS: usize = 8;
+
+/// A krama as it is written, in UTF-8 or UTF-16. (Also the text that joins the items.)
+#[derive(Debug, Clone, Copy)]
+#[repr(C, align(8))]
+pub struct Krama<U> {
+    /// The text, then zeros
+    pub units: [U; TEXT_UNITS],
+    /// The length of the text, more than [`TEXT_UNITS`] if it is not in `units`
+    pub len: u8,
+    /// The krama that is written after a vyanjana (to a brahmic script): of a svara its mAtrA
+    pub after_vyanjana: u8,
+    /// The text ends with a Tamil-Extended superscript
+    pub ends_with_superscript: bool,
+}
+
+/// The data of a script, with the tables used to look things up in it
+#[derive(Debug)]
+pub struct ScriptData {
+    pub script_name: &'static str,
+    pub script: ScriptListEnum,
+    pub is_brahmic: bool,
+    /// The inherent vowel is not read at the end of a word (brahmic)
+    pub schwa_property: bool,
+    /// Empty if it is not a brahmic script (or has no nuqta)
+    pub halant: &'static str,
+    pub nuqta: &'static str,
+    /// What joins the items when writing this script: the halant (brahmic), else the inherent
+    /// vowel
+    pub joiner: &'static str,
+    pub map: Map,
+    /// Index in `map` of a sign written as a consonant + halant (the Tamil anusvAra ம்). Where the
+    /// sign cannot be it is that consonant + halant.
+    pub dead_consonant_sign: Option<usize>,
+    /// The text of each krama. The same index is the same letter in every script.
+    pub krama_texts: Vec<&'static str>,
+    /// The first krama with a text of one character
+    pub(super) krama_chars: CharIndexTable,
+    /// The line of its typing map, `None` for `Normal`
+    pub(super) typing_map: Option<usize>,
+    pub(super) usual_chars: OnceBox<UsualChars>,
+    /// The kramas as the engine writes them, per encoding
+    pub(crate) utf8_kramas: OnceBox<Vec<Krama<u8>>>,
+    pub(crate) utf16_kramas: OnceBox<Vec<Krama<u16>>>,
 }
 
 impl ScriptData {
-    /// Returns the data of `script` (all scripts are checked and viewed together on first use).
-    #[inline]
-    pub fn get_script_data(script: &ScriptListEnum) -> &'static ScriptData {
-        &get_lipi_data().script_data[*script as usize]
+    /// The text of a krama, empty if there is none (`-1`)
+    pub fn krama_text(&self, index: i16) -> &'static str {
+        self.krama_texts
+            .get(index as usize)
+            .copied()
+            .unwrap_or_default()
     }
 
-    #[inline]
-    pub fn is_brahmic(&self) -> bool {
-        matches!(self, ScriptData::Brahmic { .. })
-    }
-
-    /// The texts of `krama_text_arr` with the kind of their list item
-    pub fn krama_texts(&self) -> impl Iterator<Item = (&'static str, Option<ListKind>)> + '_ {
-        (0..self.krama_meta.len()).map(|i| {
-            let m = self.krama_meta[i];
-            let start = m.text_offset();
-            (&self.krama_text_blob[start..start + m.text_len()], m.kind())
-        })
-    }
-
-    /// The first index of `text` in the (typing) text to krama map
-    #[inline]
-    pub fn text_to_krama_map_index(&self, text: &str, use_typing_map: bool) -> Option<usize> {
-        match single_char(text) {
-            Some(ch) => self.text_to_krama_map_char_index(ch, use_typing_map),
-            None => {
-                let (map, hash) = if use_typing_map {
-                    (&self.typing_text_to_krama_map, self.typing_hash)
-                } else {
-                    (&self.text_to_krama_map, self.map_hash)
-                };
-                hash_lookup(hash, text, |i| map.text(i))
-            }
-        }
-    }
-
-    #[inline]
-    pub fn text_to_krama_map_char_index(&self, ch: char, use_typing_map: bool) -> Option<usize> {
-        let v = if use_typing_map {
-            self.typing_combined_char_lookup.get_raw(ch)
+    /// The kind of a krama, `None` if there is none (`-1`) or this is not a brahmic script
+    pub fn krama_kind(&self, index: i16) -> ListKind {
+        if self.is_brahmic {
+            ListKind::of_krama(index)
         } else {
-            self.combined_char_lookup.get_raw(ch)
-        };
-        (v < DIRECT_KRAMA_FLAG).then_some(v as usize)
-    }
-
-    pub fn custom_script_char_index_of_text(&self, text: &str) -> Option<usize> {
-        let customs = self.custom_script_chars_arr;
-        hash_lookup(self.custom_hash, text, |i| customs.text(i))
-    }
-
-    /// The first index of `text` in `krama_text_arr`
-    #[inline]
-    pub fn krama_index_of_text(&self, text: &str) -> Option<usize> {
-        match single_char(text) {
-            Some(ch) => self.krama_text_char_lookup.get(ch),
-            None => hash_lookup(self.krama_hash, text, |i| self.krama_text_static(i)),
+            ListKind::None
         }
     }
 
-    #[inline]
-    pub fn krama_index_of_char(&self, ch: char) -> Option<usize> {
-        self.krama_text_char_lookup.get(ch)
+    /// The first krama with the text `c`, `-1` if none
+    pub fn krama_of_char(&self, c: char) -> i16 {
+        // (`EMPTY` is -1 as well)
+        const _: () = assert!(EMPTY as i16 == -1);
+        self.krama_chars.get(c) as i16
     }
 
-    /// The text of krama `idx` (which must be in bounds)
-    #[inline(always)]
-    fn krama_text_static(&self, idx: usize) -> &'static str {
-        let meta = self.krama_meta[idx];
-        let start = meta.text_offset();
-        let blob: &'static str = self.krama_text_blob;
-        // SAFETY: checked at load (`blob::check_texts`): in bounds, on char boundaries.
-        unsafe { blob.get_unchecked(start..start + meta.text_len()) }
+    pub fn is_halant(&self, c: char) -> bool {
+        self.krama_of_char(c) == KRAMA_HALANT
+    }
+
+    /// The action table of the usual characters when reading this script (not for typing)
+    pub fn usual_chars(&self) -> &UsualChars {
+        self.usual_chars
+            .get_or_init(|| Box::new(UsualChars::of(self)))
+    }
+
+    /// The kramas in the encoding `E`.
+    ///
+    /// In the canonical krama layout (`1..=44`), every svara sits at an odd index `i` and its
+    /// corresponding mAtrA sits at `i + 1`. When a script writes a short and long vowel identically
+    /// (so `krama_texts[i] == krama_texts[i - 2]`, e.g. Devanagari short `e`/`o` reusing `E`/`O`),
+    /// `after_vyanjana` points back to the earlier mAtrA at `i - 1` (`(i + 1) - 2`).
+    pub(crate) fn make_kramas<E: Encoding>(&self) -> Vec<Krama<E::Unit>> {
+        let kramas = self.krama_texts.iter().enumerate().map(|(i, &text)| {
+            let is_svara = self.krama_kind(i as i16) == ListKind::Svara;
+            // (a short and a long vowel written the same have the mAtrA of the short one)
+            let is_same = i >= 3 && text == self.krama_texts[i - 2];
+            let krama = E::krama_of(text);
+            // (`read_usual` does not check it)
+            assert!(
+                E::HAS_LONG_KRAMAS || usize::from(krama.len) <= TEXT_UNITS,
+                "{}: krama {i} is longer than {TEXT_UNITS} units",
+                self.script_name
+            );
+            Krama {
+                after_vyanjana: (i + usize::from(is_svara)) as u8
+                    - 2 * u8::from(is_svara && is_same),
+                ..krama
+            }
+        });
+        kramas.collect()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::script_data::{get_script_data, get_typing_map};
     use crate::scripts::SCRIPTS;
     use core::str::FromStr;
 
+    fn all_scripts() -> impl Iterator<Item = &'static ScriptData> {
+        SCRIPTS
+            .iter()
+            .map(|(name, _)| get_script_data(ScriptListEnum::from_str(name).unwrap()))
+    }
+
     #[test]
     fn all_scripts_have_data() {
-        for (name, id) in SCRIPTS {
-            let script = ScriptListEnum::from_str(name).unwrap();
-            assert_eq!(ScriptListEnum::from_id(*id), Some(script));
-            let data = ScriptData::get_script_data(&script);
+        for (data, (name, id)) in all_scripts().zip(SCRIPTS) {
+            assert_eq!(ScriptListEnum::from_id(*id), Some(data.script));
             assert_eq!(data.script_name, *name);
-            assert_eq!(data.script_id, *id);
+            assert_eq!(data.krama_texts.len(), KRAMAS, "{name}");
         }
     }
 
     /// The lookups agree with a scan of the texts (first index wins), for every key
     #[test]
     fn lookups_find_the_first_index_of_every_text() {
-        for (name, _) in SCRIPTS {
-            let data = ScriptData::get_script_data(&ScriptListEnum::from_str(name).unwrap());
-            let kramas: alloc::vec::Vec<&str> = data.krama_texts().map(|(t, _)| t).collect();
-            for (i, t) in kramas.iter().enumerate() {
-                let first = kramas.iter().position(|x| x == t).unwrap();
-                assert_eq!(
-                    data.krama_index_of_text(t),
-                    Some(first),
-                    "{name} krama {i} {t:?}"
-                );
-            }
-            for typing in [false, true] {
-                let map = if typing {
-                    data.typing_text_to_krama_map
-                } else {
-                    data.text_to_krama_map
-                };
-                let texts: alloc::vec::Vec<&str> = map.iter().map(|m| m.text).collect();
-                for t in &texts {
-                    let first = texts.iter().position(|x| x == t).unwrap();
-                    assert_eq!(
-                        data.text_to_krama_map_index(t, typing),
-                        Some(first),
-                        "{name} typing={typing} {t:?}"
-                    );
+        for data in all_scripts() {
+            for text in &data.krama_texts {
+                let mut chars = text.chars();
+                if let (Some(c), None) = (chars.next(), chars.next()) {
+                    let first = data.krama_texts.iter().position(|t| t == text).unwrap();
+                    assert_eq!(data.krama_of_char(c), first as i16);
                 }
             }
-            let customs = data.custom_script_chars_arr;
-            for i in 0..customs.len() {
-                let t = customs.text(i);
-                let first = (0..customs.len()).find(|&j| customs.text(j) == t);
-                assert_eq!(
-                    data.custom_script_char_index_of_text(t),
-                    first,
-                    "{name} {t:?}"
-                );
+            for map in [&data.map, &get_typing_map(data).map] {
+                for (i, entry) in map.entries.iter().enumerate() {
+                    assert_eq!(map.index_of(entry.text), Some(i));
+                    for &(c, target) in &entry.next {
+                        let longer = map.entries[usize::from(target)].text;
+                        assert_eq!(
+                            longer.strip_prefix(entry.text),
+                            Some(c.encode_utf8(&mut [0; 4]) as &str)
+                        );
+                    }
+                }
             }
-            assert_eq!(data.krama_index_of_text("\u{10FFFF}xyz"), None);
         }
     }
 }

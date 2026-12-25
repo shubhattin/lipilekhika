@@ -4,14 +4,16 @@
 /// input typing with transliteration support.
 library;
 
+import 'package:meta/meta.dart';
+
+import 'direct.dart';
+import 'main.dart' show direct, getNormalizedScriptName;
 import 'rust/api/typing.dart' as rust_typing;
 
 // Re-export types from the generated bindings
 export 'rust/api/typing.dart'
     show
-        TypingContext,
         TypingContextOptions,
-        TypingDiff,
         ListType,
         TypingDataMapItem,
         ScriptTypingDataMap,
@@ -28,6 +30,134 @@ bool get defaultUseNativeNumerals => rust_typing.defaultUseNativeNumerals();
 /// By default avoids schwa deletion.
 bool get defaultIncludeInherentVowel =>
     rust_typing.defaultIncludeInherentVowel();
+
+/// Result of processing a single key in a typing context.
+@immutable
+final class TypingDiff {
+  const TypingDiff({
+    required this.toDeleteCharsCount,
+    required this.diffAddText,
+    required this.contextLength,
+  });
+
+  /// Number of characters (code points) that should be deleted from the current input state.
+  final BigInt toDeleteCharsCount;
+
+  /// Text that should be inserted into the current input state.
+  final String diffAddText;
+
+  /// Remaining internal context length (0 means context was cleared).
+  final BigInt contextLength;
+
+  @override
+  bool operator ==(Object other) =>
+      other is TypingDiff &&
+      other.toDeleteCharsCount == toDeleteCharsCount &&
+      other.diffAddText == diffAddText &&
+      other.contextLength == contextLength;
+
+  @override
+  int get hashCode =>
+      Object.hash(toDeleteCharsCount, diffAddText, contextLength);
+
+  @override
+  String toString() =>
+      'TypingDiff(toDeleteCharsCount: $toDeleteCharsCount, diffAddText: $diffAddText, '
+      'contextLength: $contextLength)';
+}
+
+/// The small numbers of the diffs: a new [BigInt] is slower than the key itself
+final List<BigInt> _bigInts = List.generate(16, BigInt.from);
+
+BigInt _bigInt(int n) => n < _bigInts.length ? _bigInts[n] : BigInt.from(n);
+
+/// Stateful isolated context for character-by-character input typing, see [createTypingContext].
+///
+/// It holds a Rust object, which is freed by [dispose] or after the context is garbage collected.
+final class TypingContext {
+  /// Creates a new typing context for the given script/language.
+  ///
+  /// Throws an exception if an invalid script name is provided.
+  factory TypingContext({
+    required String typingLang,
+    rust_typing.TypingContextOptions? options,
+  }) {
+    // (of an unknown name it throws)
+    final script = getNormalizedScriptName(typingLang);
+    final useNativeNumerals =
+        options?.useNativeNumerals ?? _defaultUseNativeNumerals;
+    final includeInherentVowel =
+        options?.includeInherentVowel ?? _defaultIncludeInherentVowel;
+    final clearTimeMs = options?.autoContextClearTimeMs.toSigned(64).toInt() ??
+        _defaultClearTimeMs;
+    return TypingContext._(
+      direct.newTypingContext(
+        direct.scriptId(script)!,
+        clearTimeMs,
+        useNativeNumerals,
+        includeInherentVowel,
+      ),
+      script,
+      useNativeNumerals,
+      includeInherentVowel,
+    );
+  }
+
+  TypingContext._(
+    this._context,
+    this._script,
+    this._useNativeNumerals,
+    this._includeInherentVowel,
+  );
+
+  final DirectTypingContext _context;
+  final String _script;
+  bool _useNativeNumerals;
+  bool _includeInherentVowel;
+
+  /// Clears all internal state and contexts.
+  void clearContext() => _context.clear();
+
+  /// Accepts character-by-character input and returns the diff relative to the previous output.
+  TypingDiff takeKeyInput({required String key}) {
+    final diff = _context.takeKey(key);
+    return TypingDiff(
+      toDeleteCharsCount: _bigInt(DirectTypingContext.deletedOf(diff)),
+      diffAddText: _context.textOf(diff),
+      contextLength: _bigInt(DirectTypingContext.contextLengthOf(diff)),
+    );
+  }
+
+  /// Updates whether native numerals should be used for subsequent typing.
+  void updateUseNativeNumerals({required bool useNativeNumerals}) {
+    _context.setOptions(useNativeNumerals, _includeInherentVowel);
+    _useNativeNumerals = useNativeNumerals;
+  }
+
+  /// Updates whether inherent vowels should be included for subsequent typing.
+  void updateIncludeInherentVowel({required bool includeInherentVowel}) {
+    _context.setOptions(_useNativeNumerals, includeInherentVowel);
+    _includeInherentVowel = includeInherentVowel;
+  }
+
+  /// Gets whether native numerals are currently enabled.
+  bool getUseNativeNumerals() => _useNativeNumerals;
+
+  /// Gets whether inherent vowels are currently included.
+  bool getIncludeInherentVowel() => _includeInherentVowel;
+
+  /// Returns the normalized script name.
+  String getNormalizedScript() => _script;
+
+  /// Frees the Rust object now. The context can not be used after this.
+  void dispose() => _context.dispose();
+
+  bool get isDisposed => _context.isDisposed;
+}
+
+final int _defaultClearTimeMs = defaultAutoContextClearTimeMs;
+final bool _defaultUseNativeNumerals = defaultUseNativeNumerals;
+final bool _defaultIncludeInherentVowel = defaultIncludeInherentVowel;
 
 /// Creates a stateful isolated context for character by character input typing.
 ///
@@ -57,14 +187,11 @@ bool get defaultIncludeInherentVowel =>
 /// // UTF-16 code units: a char outside the BMP (eg. Brahmi 𑀓) is 2 code units of a Dart String
 /// // diff.diffAddText tells what text to add
 /// ```
-rust_typing.TypingContext createTypingContext({
+TypingContext createTypingContext({
   required String typingLang,
   rust_typing.TypingContextOptions? options,
 }) {
-  return rust_typing.TypingContext(
-    typingLang: typingLang,
-    options: options,
-  );
+  return TypingContext(typingLang: typingLang, options: options);
 }
 
 /// Returns the typing data map for a script.

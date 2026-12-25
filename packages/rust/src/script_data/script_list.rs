@@ -1,9 +1,23 @@
 use alloc::boxed::Box;
-use alloc::string::ToString;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 use once_cell::race::OnceBox;
+use serde::{Deserialize, Serialize};
 
-use super::schema::ScriptListData;
 use crate::scripts::{LANG_SCRIPT_MAP, LANGS, SCRIPT_ALTERNATES_MAP, SCRIPTS};
+
+// indexmap is built with `default-features = false` for no_std; without `std` there is no
+// default hasher, so `indexmap::IndexMap<K, V>` needs a third type param. foldhash matches
+// hashbrown's default hasher in this crate.
+type IndexMap<K, V> = indexmap::IndexMap<K, V, foldhash::fast::RandomState>;
+
+#[derive(Serialize, Deserialize)]
+pub struct ScriptListData {
+    pub scripts: Vec<String>,
+    pub langs: Vec<String>,
+    pub lang_script_map: IndexMap<String, String>,
+    pub script_alternates_map: IndexMap<String, String>,
+}
 
 static SCRIPT_LIST_DATA_CACHE: OnceBox<ScriptListData> = OnceBox::new();
 

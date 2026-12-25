@@ -5,7 +5,7 @@ use crate::{
     Error, Result, new_nested_array, new_string, new_string_array, parse_script, run, to_jboolean,
 };
 use jni::JNIEnv;
-use jni::objects::{JClass, JIntArray, JObject, JObjectArray, JString};
+use jni::objects::{JClass, JObject, JObjectArray, JString};
 use jni::sys::{jboolean, jint, jlong, jobjectArray, jstring};
 use lipilekhika::typing as lt;
 
@@ -115,32 +115,36 @@ ctx_native!(Java_com_shubhattin_lipilekhika_core_TypingContext_nativeClearContex
     Ok(())
 });
 
-// `out` gets `[toDeleteCharsCount, contextLength]`, the added text is returned (or null if empty).
+// The diff of a key in one number, so that no Java object is made or written here (each is a slow
+// JNI call). From the low bits:
+// - 32 bits: the first two UTF-16 units of the added text
+// - 8 bits: its length, `3` if it is longer (`nativeDiffText` returns it then)
+// - 8 bits: the context length
+// - 16 bits: the characters to delete
 ctx_native!(
-    Java_com_shubhattin_lipilekhika_core_TypingContext_nativeTakeKeyCodePoint(
-        code_point: jint,
-        out: JIntArray<'local>,
-    ) -> jstring,
-    std::ptr::null_mut(),
-    |env, ctx| {
-        let diff = if code_point < 0 {
-            ctx.take_key_input("")
+    Java_com_shubhattin_lipilekhika_core_TypingContext_nativeTakeKey(code_point: jint) -> jlong,
+    0,
+    |_env, ctx| {
+        let (deleted, text, context_length) = if code_point < 0 {
+            (0, "", ctx.take_key_input("").context_length)
         } else {
-            let ch = char::from_u32(code_point as u32).unwrap_or('\u{FFFD}');
-            ctx.take_key_input_char(ch)
+            let ch = char::from_u32(code_point as u32).unwrap_or(char::REPLACEMENT_CHARACTER);
+            ctx.take_key_input_char_borrowed(ch)
         };
-        let counts = [
-            jint::try_from(diff.to_delete_chars_count).unwrap_or(jint::MAX),
-            jint::try_from(diff.context_length).unwrap_or(jint::MAX),
-        ];
-        env.set_int_array_region(&out, 0, &counts)?;
-        if diff.diff_add_text.is_empty() {
-            Ok(std::ptr::null_mut())
-        } else {
-            new_string(env, &diff.diff_add_text)
-        }
+        let mut units = text.encode_utf16();
+        let (first, second) = (units.next(), units.next());
+        let len = [first, second, units.next()].iter().flatten().count();
+        // (a key only changes the end of the context, which is a few characters)
+        let numbers = (deleted as u64) << 16 | (context_length as u64) << 8 | len as u64;
+        let text = u64::from(second.unwrap_or(0)) << 16 | u64::from(first.unwrap_or(0));
+        Ok((numbers << 32 | text) as jlong)
     }
 );
+
+// The added text of the last key
+ctx_native!(Java_com_shubhattin_lipilekhika_core_TypingContext_nativeDiffText()
+        -> jstring, std::ptr::null_mut(),
+    |env, ctx| new_string(env, ctx.last_diff_text()));
 
 ctx_native!(
     Java_com_shubhattin_lipilekhika_core_TypingContext_nativeUpdateUseNativeNumerals(

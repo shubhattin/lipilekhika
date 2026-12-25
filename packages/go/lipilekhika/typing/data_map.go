@@ -1,7 +1,7 @@
 package typing
 
 import (
-	"strings"
+	"slices"
 	"unicode/utf8"
 
 	"github.com/shubhattin/lipilekhika/packages/go/lipilekhika/internal/scriptdata"
@@ -68,9 +68,9 @@ func GetScriptKramaData(script string) ([]KramaDataItem, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := make([]KramaDataItem, len(data.KramaMeta))
-	for i, item := range data.KramaMeta {
-		out[i] = KramaDataItem{Text: item.Text, Type: listTypeOfKind(item.Kind)}
+	out := make([]KramaDataItem, len(data.KramaTexts))
+	for i, text := range data.KramaTexts {
+		out[i] = KramaDataItem{Text: text, Type: listTypeOfKind(data.KramaKind(int16(i)))}
 	}
 	return out, nil
 }
@@ -87,22 +87,10 @@ func GetScriptInputTexts(script string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := make([]string, 0, data.TextToKramaMap.Len())
-	for i := 0; i < data.TextToKramaMap.Len(); i++ {
-		text := data.TextToKramaMap.Text(i)
-		krama := data.TextToKramaMap.Krama(i)
-		if text == "" || len(krama) == 0 {
-			continue
-		}
-		valid := true
-		for _, k := range krama {
-			if k < 0 {
-				valid = false
-				break
-			}
-		}
-		if valid {
-			out = append(out, text)
+	out := make([]string, 0, len(data.Map.Entries))
+	for i := range data.Map.Entries {
+		if entry := &data.Map.Entries[i]; entry.Text != "" && entry.IsFullyRead() {
+			out = append(out, entry.Text)
 		}
 	}
 	return out, nil
@@ -117,161 +105,78 @@ func GetScriptTypingDataMap(script string) (ScriptTypingDataMap, error) {
 	if err != nil {
 		return ScriptTypingDataMap{}, err
 	}
-	normalData, err := scriptdata.GetScriptData("Normal")
+	normal, err := scriptdata.GetScriptData("Normal")
 	if err != nil {
 		return ScriptTypingDataMap{}, err
 	}
 
-	commonKramaMap := make([]TypingDataMapItem, len(data.KramaMeta))
-	for i, item := range data.KramaMeta {
-		commonKramaMap[i] = TypingDataMapItem{Text: item.Text, Type: listTypeOfKind(item.Kind)}
+	typingMap := data.TypingMap()
+	common := make([]TypingDataMapItem, len(data.KramaTexts))
+	for i, text := range data.KramaTexts {
+		common[i] = TypingDataMapItem{Text: text, Type: listTypeOfKind(data.KramaKind(int16(i)))}
 	}
-	scriptSpecificKramaMap := make([]TypingDataMapItem, len(data.CustomScriptCharsArr))
-	for i, item := range data.CustomScriptCharsArr {
-		scriptSpecificKramaMap[i] = TypingDataMapItem{Text: item.Text, Type: listTypeOfKind(item.Kind)}
+	scriptSpecific := make([]TypingDataMapItem, len(typingMap.Customs))
+	for i, custom := range typingMap.Customs {
+		scriptSpecific[i] = TypingDataMapItem{Text: custom.Text, Type: listTypeOfKind(custom.Kind)}
 	}
-
-	// A key without a krama in the typing map is read from the Normal krama (Step 2 of the
-	// transliteration), the first index of its text wins
-	type textIndex struct {
-		text  string
-		index int
-	}
-	var normalKramaIndex []textIndex
-	normalIndexOf := map[string]int{}
-	for i, item := range normalData.KramaMeta {
-		if item.Text == "" {
-			continue
-		}
-		if _, seen := normalIndexOf[item.Text]; !seen {
-			normalIndexOf[item.Text] = i
-			normalKramaIndex = append(normalKramaIndex, textIndex{item.Text, i})
-		}
-	}
-
-	typingMapTexts := map[string]struct{}{}
 	var multiKramaKeys []TypingDataMapItem
+	addKey := func(item *TypingDataMapItem, key string) { item.Mappings = append(item.Mappings, key) }
 
-	typingMap := data.TypingTextToKramaMap
-	for i := 0; i < typingMap.Len(); i++ {
-		key := typingMap.Text(i)
-		entry := typingMap.Compact[i]
-		krama := typingMap.Krama(i)
-		typingMapTexts[key] = struct{}{}
-		if key == "" {
-			continue
-		}
-
-		if entry.CustomBackRef < 0 && len(krama) == 0 {
-			// a prefix of longer keys which is a character too (`sh` -> श, the start of `shh`)
-			if idx, ok := normalIndexOf[key]; ok && idx < len(commonKramaMap) {
-				commonKramaMap[idx].Mappings = append(commonKramaMap[idx].Mappings, key)
+	for i := range typingMap.Map.Entries {
+		entry := &typingMap.Map.Entries[i]
+		switch {
+		case entry.Text == "":
+		case entry.Custom >= 0:
+			addKey(&scriptSpecific[entry.Custom], entry.Text)
+		case len(entry.Krama) == 1:
+			// (one without a krama of its own is a prefix of longer keys which is a character too: `sh` ->
+			// श, the start of `shh`)
+			if krama := entry.Krama[0]; krama >= 0 {
+				addKey(&common[krama], entry.Text)
 			}
-			continue
-		}
-
-		if entry.CustomBackRef >= 0 {
-			if idx := int(entry.CustomBackRef); idx < len(scriptSpecificKramaMap) {
-				scriptSpecificKramaMap[idx].Mappings = append(scriptSpecificKramaMap[idx].Mappings, key)
+		case !entry.HasNext() && entry.IsFullyRead():
+			// A key of several krama (`x` -> क्ष). An intermediate typing state (`AU` of `AUM`) is not a
+			// key of its own
+			item := TypingDataMapItem{Mappings: []string{entry.Text}}
+			for _, krama := range entry.Krama {
+				item.Text += data.KramaText(krama)
+				item.Type = listTypeOfKind(data.KramaKind(krama))
 			}
-			continue
+			multiKramaKeys = append(multiKramaKeys, item)
 		}
-
-		if len(krama) == 1 {
-			if idx := int(krama[0]); idx >= 0 && idx < len(commonKramaMap) {
-				commonKramaMap[idx].Mappings = append(commonKramaMap[idx].Mappings, key)
-			}
-			continue
-		}
-
-		// A key of several krama (`x` -> क्ष). An intermediate typing state (`AU` of `AUM`)
-		// is not a key of its own
-		if entry.HasNext() {
-			continue
-		}
-		allValid := true
-		for _, k := range krama {
-			if k < 0 {
-				allValid = false
-				break
-			}
-		}
-		if !allValid {
-			continue
-		}
-		var text strings.Builder
-		for _, k := range krama {
-			if int(k) < len(data.KramaMeta) {
-				text.WriteString(data.KramaMeta[k].Text)
-			}
-		}
-		listType := ListTypeAnya
-		if last := int(krama[len(krama)-1]); last < len(data.KramaMeta) {
-			listType = listTypeOfKind(data.KramaMeta[last].Kind)
-		}
-		multiKramaKeys = append(multiKramaKeys, TypingDataMapItem{Text: text.String(), Type: listType, Mappings: []string{key}})
 	}
-
 	// the keys which are not in the typing map at all (`m` -> म), read by their code point
-	for _, ti := range normalKramaIndex {
-		if _, inMap := typingMapTexts[ti.text]; inMap || utf8.RuneCountInString(ti.text) != 1 {
-			continue
-		}
-		if ti.index < len(commonKramaMap) {
-			commonKramaMap[ti.index].Mappings = append(commonKramaMap[ti.index].Mappings, ti.text)
+	for i, text := range normal.KramaTexts {
+		ch, size := utf8.DecodeRuneInString(text)
+		if size > 0 && size == len(text) && normal.KramaOfChar(ch) == int16(i) && typingMap.Map.IndexOf(text) < 0 {
+			addKey(&common[i], text)
 		}
 	}
-
-	// A key whose character this script lacks falls back to an empty text (`.a1` to the
-	// a1 mAtrA, which is the empty a mAtrA in Devanagari), nothing to show for it.
-	// The context clearing `q` has no text either.
 	return ScriptTypingDataMap{
-		CommonKramaMap:         withoutEmptyText(mergeDuplicateTextMappings(append(commonKramaMap, multiKramaKeys...))),
-		ScriptSpecificKramaMap: withoutEmptyText(mergeDuplicateTextMappings(scriptSpecificKramaMap)),
+		CommonKramaMap:         mergeItems(append(common, multiKramaKeys...)),
+		ScriptSpecificKramaMap: mergeItems(scriptSpecific),
 	}, nil
 }
 
-// mergeDuplicateTextMappings merges the items with the same text and type (keeping the
-// mappings unique and in order) and drops the items without mappings.
-func mergeDuplicateTextMappings(items []TypingDataMapItem) []TypingDataMapItem {
-	type textType struct {
-		text     string
-		listType ListType
-	}
-	indexOf := map[textType]int{}
-	var seen []map[string]struct{}
-	var out []TypingDataMapItem
+// mergeItems gives the items with the same text (and type) as one. A key whose character the script lacks
+// falls back to an empty text (`.a1` to the a1 mAtrA, which is the empty a mAtrA in Devanagari), nothing
+// to show for it. The context clearing `q` has no text either.
+func mergeItems(items []TypingDataMapItem) []TypingDataMapItem {
+	merged := []TypingDataMapItem{}
 	for _, item := range items {
-		key := textType{item.Text, item.Type}
-		i, exists := indexOf[key]
-		if !exists {
-			i = len(out)
-			indexOf[key] = i
-			out = append(out, TypingDataMapItem{Text: item.Text, Type: item.Type, Mappings: []string{}})
-			seen = append(seen, map[string]struct{}{})
+		if item.Text == "" || len(item.Mappings) == 0 {
+			continue
 		}
-		for _, m := range item.Mappings {
-			if _, dup := seen[i][m]; !dup {
-				seen[i][m] = struct{}{}
-				out[i].Mappings = append(out[i].Mappings, m)
+		i := slices.IndexFunc(merged, func(m TypingDataMapItem) bool { return m.Text == item.Text && m.Type == item.Type })
+		if i < 0 {
+			i = len(merged)
+			merged = append(merged, TypingDataMapItem{Text: item.Text, Type: item.Type})
+		}
+		for _, key := range item.Mappings {
+			if !slices.Contains(merged[i].Mappings, key) {
+				merged[i].Mappings = append(merged[i].Mappings, key)
 			}
 		}
 	}
-	filtered := out[:0]
-	for _, item := range out {
-		if len(item.Mappings) != 0 {
-			filtered = append(filtered, item)
-		}
-	}
-	return filtered
-}
-
-func withoutEmptyText(items []TypingDataMapItem) []TypingDataMapItem {
-	out := make([]TypingDataMapItem, 0, len(items))
-	for _, item := range items {
-		if item.Text != "" {
-			out = append(out, item)
-		}
-	}
-	return out
+	return merged
 }

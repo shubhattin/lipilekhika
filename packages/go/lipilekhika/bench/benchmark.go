@@ -234,11 +234,7 @@ func toTypingOptions(m map[string]any) *typing.TypingContextOptions {
 }
 
 func preloadData() error {
-	list, err := scriptdata.GetScriptListData()
-	if err != nil {
-		return err
-	}
-	for _, script := range list.Scripts {
+	for _, script := range scriptdata.GetScriptListData().Scripts {
 		if _, err := scriptdata.GetScriptData(script); err != nil {
 			return err
 		}

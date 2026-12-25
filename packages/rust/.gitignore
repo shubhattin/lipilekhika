@@ -1,6 +1,5 @@
 # JSON input of `lipilekhika-datagen`, copied by `bun run make-script-data` (lipi_script_data).
-# The artifacts generated from it (src/generated/lipi_data.bin, src/scripts.rs,
-# src/custom_options.rs) are committed.
+# The artifacts generated from it (src/scripts.rs, src/custom_options.rs) are committed.
 /data/
 # legacy location of the JSON input (before the generated data was committed)
 /src/data/

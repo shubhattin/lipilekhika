@@ -14,7 +14,16 @@
     "noEmit": true,
     "paths": {
       "@lipilekhika/script-data/lang_list": ["../dist/types/script-data/lang_list/index.d.ts"],
-      "@lipilekhika/script-data/*": ["../dist/types/script-data/*"]
+      "@lipilekhika/script-data/*": ["../dist/types/script-data/*"],
+      // `lipilekhika/effect*` import the package by its name: these are copies of its bundled
+      // declarations (build.ts) in a `node_modules` path, so api-extractor takes it as an external
+      // package and keeps the imports (resolved by the name of the package, they would be inlined)
+      "lipilekhika": ["../dist/types/node_modules/lipilekhika/index.d.ts"],
+      "lipilekhika/typing": ["../dist/types/node_modules/lipilekhika/typing.d.ts"],
+      "lipilekhika/node": ["../dist/types/node_modules/lipilekhika/node.d.ts"],
+      "lipilekhika/wasm": ["../dist/types/node_modules/lipilekhika/wasm.d.ts"],
+      "lipilekhika/wasm/slim": ["../dist/types/node_modules/lipilekhika/wasm_slim.d.ts"],
+      "lipilekhika/effect": ["../dist/types/node_modules/lipilekhika/effect.d.ts"]
     }
   },
   "files": ["../dist/types/src/index.d.ts", "../wasm/wasm_modules.d.ts"]

@@ -11,7 +11,7 @@
 
 ## ✨ Features
 
-- 🔄 **Bidirectional Transliteration** — Supports all the modern Indian scripts, along with the standard romanization schemes such as IAST, ITRANS, SLP1 and Harvard-Kyoto ([script guide](https://lipilekhika.in/reference/script_guide/))
+- 🔄 **Bidirectional Transliteration** — Supports all modern Indian scripts alongside standard romanization schemes such as IAST, ITRANS, SLP1, and Harvard-Kyoto ([script guide](https://lipilekhika.in/reference/script_guide/))
 - 🦀 **Rust-Powered** — Uses compiled Rust functions for blazing-fast operations
 - 🛡️ **Full Type Safety** — Type hints for all functions and proper IDE support
 - ⚡ **Real-time Typing** — Low-latency typing engine for interactive applications
@@ -24,7 +24,7 @@
 pip install lipilekhika
 ```
 
-**Requirements:** Python 3.10+ (CPython). Prebuilt wheels for Linux (glibc and musl), macOS and Windows: one stable ABI (`abi3`) wheel covers every Python from 3.10 on, and the free-threaded Python (no GIL) has wheels too: `3.14t`, and one `abi3t` wheel for `3.15t` on. Android: Python 3.14.
+**Requirements:** Python 3.10+ (CPython). Prebuilt wheels are provided for Linux (glibc and musl), macOS, and Windows: a single stable-ABI (`abi3`) wheel covers Python 3.10+, and free-threaded (no-GIL) wheels are available for `3.14t` plus an `abi3t` wheel for `3.15t`+. Android requires Python 3.14.
 
 ## 🚀 Quick Start
 
@@ -155,11 +155,21 @@ ctx = create_typing_context("Devanagari", options)
 ### Additional Utilities
 
 ```python
-from lipilekhika.typing import get_script_typing_data_map
+from lipilekhika.typing import (
+    get_script_input_texts,
+    get_script_krama_data,
+    get_script_typing_data_map,
+)
 
 # Get detailed typing mappings for a script
 typing_map = get_script_typing_data_map("Telugu")
 # Useful for building typing helper UIs
+
+# Script characters in krama (alphabet) order, as (text, type) tuples
+krama = get_script_krama_data("Devanagari")
+
+# Every input token a script recognizes, including alternate spellings (`R^i` alongside `RRi` in ITRANS)
+texts = get_script_input_texts("ITRANS")  # list[str]
 ```
 
 ---

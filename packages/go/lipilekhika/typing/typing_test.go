@@ -2,6 +2,7 @@ package typing_test
 
 import (
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strings"
@@ -376,6 +377,67 @@ func TestEmptyKeyDoesNotChangeContext(t *testing.T) {
 	}
 	if got != "" {
 		t.Errorf("empty key added %q", got)
+	}
+}
+
+// Typing a text gives what transliterating it gives. (Into the romanization schemes `lAUM` was typed as
+// l + ॐ: the context is cleared after `l`, as no longer key starts with it (#267).)
+func TestTypedWordsMatchTheirTransliteration(t *testing.T) {
+	// the keys of Normal. (Without two vowels in a row: `aa` is a key for आ when typing.)
+	consonants := strings.Fields("k kz kh khz g gz gh G ch Ch j jz jh J t th d dh n nz T Th D Dz Dh Dhz N " +
+		"p ph phz b bh m y yz v r rz l L Lz h s sh Sh")
+	vowels := append(strings.Fields("a A i I u U R RR LR E ai O au aM aH AU AUM AUMM"), "", "")
+	rng := rand.New(rand.NewPCG(1, 2))
+	for _, script := range lipilekhika.ScriptList {
+		check := func(text string) {
+			t.Helper()
+			ctx, err := typing.NewTypingContext(script, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, _ := typeKeys(t, ctx, strings.Split(text, ""))
+			want, err := lipilekhika.Transliterate(text, "Normal", script, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != want {
+				t.Errorf("%s %s: typed %q, want %q", script, text, got, want)
+			}
+		}
+		for _, consonant := range consonants {
+			for _, vowel := range []string{"AUM", "AUMM", "AU", "aM"} {
+				check(consonant + vowel)
+			}
+		}
+		for range 500 {
+			text := ""
+			for range 2 {
+				text += []string{"", "a", "AUM", "E"}[rng.IntN(4)]
+				for range 1 + rng.IntN(4) {
+					text += consonants[rng.IntN(len(consonants))] + vowels[rng.IntN(len(vowels))]
+				}
+				text += " "
+			}
+			check(text)
+		}
+	}
+}
+
+// A cleared context is not inside a word: the caret may be somewhere else
+func TestOmIsReadAfterTheContextIsCleared(t *testing.T) {
+	ctx, err := typing.NewTypingContext("Harvard-Kyoto", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	typeKeys(t, ctx, []string{"l"})
+	if got, _ := typeKeys(t, ctx, []string{"A", "U", "M"}); got != "AUM" {
+		t.Errorf("AUM after l typed as %q", got)
+	}
+	ctx.ClearContext()
+	typeKeys(t, ctx, []string{"l"})
+	ctx.ClearContext()
+	if got, _ := typeKeys(t, ctx, []string{"A", "U", "M"}); got != "OM" {
+		t.Errorf("AUM after a clear typed as %q", got)
 	}
 }
 

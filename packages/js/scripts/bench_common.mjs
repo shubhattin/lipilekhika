@@ -42,6 +42,21 @@ export async function load_lib() {
 }
 
 /**
+ * Builds the lookup tables of every script and shared typing map of the pure JS engine ahead of
+ * the measured runs. The script data is embedded and built on first use (synchronously), this
+ * keeps that one-time cost out of the timings.
+ * @param {any} main `lipilekhika` (`load_lib().main`)
+ * @param {any} typing `lipilekhika/typing` (`load_lib().typing`)
+ */
+export function warm_up_js(main, typing) {
+  for (const script of main.SCRIPT_LIST) {
+    main.transliterate('', 'Normal', script);
+    main.transliterate('', script, 'Normal');
+    typing.createTypingContext(script);
+  }
+}
+
+/**
  * The cases of all the `.yaml` files below `dir` (files in sorted order).
  * @param {string} dir
  * @param {{ skip_dirs?: string[] }} [opts]
@@ -70,10 +85,23 @@ export const load_typing_cases = () =>
 /**
  * Types `text` key by key, keeping the output like an input field would.
  * @param {Function} create `createTypingContext` of `lipilekhika/typing` or `lipilekhika/node`
+ * (only the N-API context needs `await ctx.ready`, the pure JS one is ready when created)
  */
 export async function emulate_typing(create, text, script, options) {
   const ctx = create(script, options ?? undefined);
   await ctx.ready;
+  return type_keys(ctx, text);
+}
+
+/**
+ * `emulate_typing` for the pure JS context (`lipilekhika/typing`), synchronous like it: no
+ * `await` per call, as an app uses it
+ */
+export function emulate_typing_sync(create, text, script, options) {
+  return type_keys(create(script, options ?? undefined), text);
+}
+
+function type_keys(ctx, text) {
   let result = '';
   for (const key of text) {
     const { diff_add_text, to_delete_chars_count } = ctx.takeKeyInput(key);

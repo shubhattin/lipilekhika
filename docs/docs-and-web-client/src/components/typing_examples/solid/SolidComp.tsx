@@ -1,4 +1,4 @@
-import { createSignal, createMemo, createEffect } from 'solid-js';
+import { createSignal, createMemo } from 'solid-js';
 import { SCRIPT_LIST, type ScriptListType } from 'lipilekhika';
 import {
   createTypingContext,
@@ -11,12 +11,6 @@ export default function SolidComp() {
   const [script, setScript] = createSignal<ScriptListType>('Devanagari');
 
   const ctx = createMemo(() => createTypingContext(script()));
-
-  // Eagerly access contexts to trigger background preloading
-  // to avoid lazy evaluation of `createMemo`
-  createEffect(() => {
-    ctx().ready;
-  });
 
   return (
     <div class="mx-auto max-w-[700px] p-8 font-sans">

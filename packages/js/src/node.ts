@@ -1,5 +1,5 @@
 import { script_list_obj } from './utils/lang_list';
-import { getNormalizedScriptName } from './utils/lang_list/script_normalization';
+import { normalizeScriptOrThrow } from './utils/errors';
 import {
   getNativeLoadFailure,
   loadNativeBinding,
@@ -13,8 +13,19 @@ import { validate_text } from './utils/validate_input';
 import type { ScriptLangType, TransliterateInput, TransliterateOutput } from './types';
 import type { TypingContextOptions, TypingDiff } from './typing';
 import { checkBooleanOption, resolveTypingContextOptions } from './utils/typing_options';
+export type { LipiErrorCode } from './utils/errors';
 
 type NativeTypingContext = InstanceType<NativeModule['NativeTypingContext']>;
+
+/**
+ * Where the native typing contexts write the diff of a key (it is read right after the call, so one
+ * is enough): the deleted count, the context length, the length of the text and its UTF-16 units. A
+ * longer text is returned by the call.
+ *
+ * (Of an `ArrayBuffer` of its own: the engines may keep a small typed array on their heap, where it
+ * can move.)
+ */
+const DIFF_BUFFER = new Uint32Array(new ArrayBuffer(7 * 4));
 
 const RESOLVED_VOID: Promise<void> = Promise.resolve();
 let loadedNativeMod: NativeModule | null = null;
@@ -136,22 +147,31 @@ export async function isNativeAvailable(): Promise<boolean> {
   }
 }
 
+/** The text of the diff in {@link DIFF_BUFFER} */
+function diffText(): string {
+  const { fromCharCode } = String;
+  const length = DIFF_BUFFER[2];
+  if (length === 0) return '';
+  let text = fromCharCode(DIFF_BUFFER[3]);
+  for (let i = 1; i < length; i++) text += fromCharCode(DIFF_BUFFER[3 + i]);
+  return text;
+}
+
 /**
  * Creates a stateful isolated context for character-by-character input typing,
  * backed by the native Node N-API binding.
  *
- * This mirrors the public API of `createTypingContext` from `typing.ts`, including
- * the `ready` promise and synchronous `takeKeyInput` calls after initialization.
+ * This mirrors the public API of `createTypingContext` from `lipilekhika/typing`, with one
+ * difference: the native binding is loaded asynchronously the first time, so await `ready`
+ * before the first `takeKeyInput` (the pure JS context is ready as soon as it is created, its
+ * `ready` is deprecated). `takeKeyInput` is synchronous.
  *
  * @param typing_lang - The script/language to type in
  * @param options - The options for the typing context
  * @returns A closed-over context object with the same methods as the TS typing version
  */
 export function createTypingContext(typing_lang: ScriptLangType, options?: TypingContextOptions) {
-  const normalized_typing_lang = getNormalizedScriptName(typing_lang);
-  if (!normalized_typing_lang) {
-    throw new Error(`Invalid script name: ${String(typing_lang)}`);
-  }
+  const normalized_typing_lang = normalizeScriptOrThrow(typing_lang);
 
   const resolved_options = resolveTypingContextOptions(options);
   let use_native_numerals = resolved_options.use_native_numerals;
@@ -160,16 +180,28 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
   let should_clear_on_ready = false;
   /** Why the native binding could not be loaded (eg. no binary for this platform) */
   let load_error: unknown = null;
-  const counts = new Uint32Array(2);
+  /** `take_key` of the native module and the id it has for this context */
+  let takeKey: NativeModule['takeKey'] | null = null;
+  let context_id = 0;
+  const createContext = (nativeMod: NativeModule) => {
+    const context = new nativeMod.NativeTypingContext(
+      normalized_typing_lang,
+      {
+        auto_context_clear_time_ms: resolved_options.auto_context_clear_time_ms,
+        use_native_numerals,
+        include_inherent_vowel
+      },
+      DIFF_BUFFER
+    );
+    context_id = context.id();
+    takeKey = nativeMod.takeKey;
+    return context;
+  };
 
   let ready: Promise<void>;
   if (loadedNativeMod) {
     try {
-      native_ctx = new loadedNativeMod.NativeTypingContext(normalized_typing_lang, {
-        auto_context_clear_time_ms: resolved_options.auto_context_clear_time_ms,
-        use_native_numerals,
-        include_inherent_vowel
-      });
+      native_ctx = createContext(loadedNativeMod);
       ready = RESOLVED_VOID;
     } catch (error: unknown) {
       load_error = error;
@@ -178,12 +210,7 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
     }
   } else {
     ready = (async () => {
-      const nativeMod = await loadNativeModule();
-      native_ctx = new nativeMod.NativeTypingContext(normalized_typing_lang, {
-        auto_context_clear_time_ms: resolved_options.auto_context_clear_time_ms,
-        use_native_numerals,
-        include_inherent_vowel
-      });
+      native_ctx = createContext(await loadNativeModule());
 
       if (should_clear_on_ready) {
         native_ctx.clear_context();
@@ -196,12 +223,9 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
     });
   }
 
-  const getNativeContext = () => {
-    if (!native_ctx) {
-      if (load_error !== null) throw load_error;
-      throw new Error('Typing context not ready. Await `ctx.ready` before calling takeKeyInput.');
-    }
-    return native_ctx;
+  const throwNotReady = (): never => {
+    if (load_error !== null) throw load_error;
+    throw new Error('Typing context not ready. Await `ctx.ready` before calling takeKeyInput.');
   };
 
   return {
@@ -214,7 +238,7 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
       }
     },
     takeKeyInput: (key: string): TypingDiff => {
-      const ctx = native_ctx ?? getNativeContext();
+      if (!takeKey) return throwNotReady();
       const len = key.length;
       let cp: number;
       if (len === 0) {
@@ -230,11 +254,11 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
           cp = 0xfffd;
         }
       }
-      const add = ctx.take_key_codepoint(cp, counts);
+      const text = takeKey(context_id, cp);
       return {
-        to_delete_chars_count: counts[0],
-        diff_add_text: add ?? '',
-        context_length: counts[1]
+        to_delete_chars_count: DIFF_BUFFER[0],
+        diff_add_text: text ?? diffText(),
+        context_length: DIFF_BUFFER[1]
       };
     },
     /** @throws TypeError if the value is not a boolean */
@@ -277,14 +301,8 @@ export async function transliterate_node<T extends TransliterateInput>(
 ): Promise<TransliterateOutput<T>> {
   validate_text(text);
   const trans_options = validate_trans_options(trans_options_);
-  const normalized_from = getNormalizedScriptName(from);
-  if (!normalized_from) {
-    throw new Error(`Invalid script name: ${String(from)}`);
-  }
-  const normalized_to = getNormalizedScriptName(to);
-  if (!normalized_to) {
-    throw new Error(`Invalid script name: ${String(to)}`);
-  }
+  const normalized_from = normalizeScriptOrThrow(from);
+  const normalized_to = normalizeScriptOrThrow(to);
 
   if (normalized_from === normalized_to) {
     return (typeof text === 'string' ? text : [...text]) as TransliterateOutput<T>;
@@ -292,8 +310,9 @@ export async function transliterate_node<T extends TransliterateInput>(
 
   const nativeMod = loadedNativeMod ?? (await loadNativeOrFallback());
   if (!nativeMod) {
-    // loaded only when used: the pure JS engine and its script data are not part of what
-    // `lipilekhika/node` loads (or a bundler / file tracer pulls in) otherwise
+    // loaded only when used: the pure JS engine and its embedded script data are not part of
+    // what `lipilekhika/node` loads (or a bundler / file tracer pulls in) otherwise. The pure JS
+    // `transliterate` itself is synchronous.
     jsTransliterate ??= (await import('./index_main')).transliterate;
     return jsTransliterate(text, normalized_from, normalized_to, trans_options);
   }

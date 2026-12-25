@@ -61,35 +61,37 @@ Benchmarks on the shared [`test_data`](./test_data) corpus. **Speed** is how man
 
 | Implementation          | Time (ms) |      Speed |
 | ----------------------- | --------: | ---------: |
-| **Rust**, multi-thread  |       2.8 | **14.37×** |
-| Go, multi-thread        |       6.3 |      6.41× |
-| **Rust**                |      11.2 |  **3.61×** |
-| N-API ¹², Node.js       |      17.6 |      2.29× |
-| Python ¹²               |      18.4 |      2.19× |
-| Kotlin ¹, JVM/JNI       |      18.6 |      2.17× |
-| N-API ¹², Bun           |      21.0 |      1.92× |
-| Go                      |      23.4 |      1.72× |
-| WebAssembly ¹, Node.js  |      26.1 |      1.55× |
-| WebAssembly ¹, Bun      |      27.3 |      1.48× |
-| JavaScript, Bun         |      39.3 |      1.03× |
-| **JavaScript**, Node.js |      40.4 |      1.00× |
+| **Rust**, multi-thread  |       1.4 | **10.63×** |
+| Go, multi-thread        |       2.6 |      5.73× |
+| **Rust**                |       5.2 |  **2.83×** |
+| N-API ¹², Node.js       |       7.2 |      2.04× |
+| Kotlin ¹, JVM/JNI       |       7.6 |      1.93× |
+| Go                      |       8.8 |      1.67× |
+| Python ¹²               |       9.0 |      1.64× |
+| Dart ¹, FFI             |       9.8 |      1.51× |
+| WebAssembly ¹, Node.js  |      10.1 |      1.46× |
+| N-API ¹², Bun           |      10.2 |      1.44× |
+| WebAssembly ¹, Bun      |      11.5 |      1.28× |
+| JavaScript, Bun         |      13.9 |      1.06× |
+| **JavaScript**, Node.js |      14.7 |      1.00× |
 
 **Typing** (the 4,010 `Normal` cases, typed key by key)
 
-| Implementation          | Time (ms) |      Speed |
-| ----------------------- | --------: | ---------: |
-| **Rust**                |      25.6 | **13.22×** |
-| Kotlin ¹, JVM/JNI       |     118.8 |      2.85× |
-| Go                      |     133.2 |      2.54× |
-| Python ¹²               |     136.3 |      2.49× |
-| N-API ¹², Node.js       |     142.7 |      2.38× |
-| N-API ¹², Bun           |     172.0 |      1.97× |
-| JavaScript, Bun         |     332.1 |      1.02× |
-| **JavaScript**, Node.js |     338.9 |      1.00× |
+| Implementation          | Time (ms) |     Speed |
+| ----------------------- | --------: | --------: |
+| **Rust**                |      21.6 | **5.74×** |
+| Go                      |      51.3 |     2.41× |
+| Kotlin ¹, JVM/JNI       |      81.8 |     1.51× |
+| N-API ¹², Node.js       |      86.9 |     1.42× |
+| Dart ¹, FFI             |      90.0 |     1.38× |
+| Python ¹²               |     117.3 |     1.06× |
+| **JavaScript**, Node.js |     123.8 |     1.00× |
+| N-API ¹², Bun           |     156.2 |     0.79× |
+| JavaScript, Bun         |     157.1 |     0.79× |
 
-¹ via the Rust core. ² shipped release binaries built with LLVM PGO (Rust `crates.io` is shown without PGO since downstream Cargo builds compile without PGO by default; see [docs/PERFORMANCE.md](./docs/PERFORMANCE.md) for Non-PGO vs PGO numbers). Dart (FFI) also wraps the Rust core (not measured here).
+¹ via the Rust core. ² the released binaries are built with LLVM PGO, which makes them another 4–9% faster than the standard release builds measured here (see [docs/PERFORMANCE.md](./docs/PERFORMANCE.md#6-llvm-pgo--what-we-tested-and-skipped)).
 
-Averages of the statistical suites: Rust [criterion](./packages/rust/src/benches/benchmark.rs), JS / WASM / N-API [mitata](./packages/js/scripts/bench_suite.mjs) (built package), Go [`testing.B`](./packages/go/lipilekhika/benchmark_test.go), Python [pytest-benchmark](./packages/python/benchmarks/bench_lipilekhika.py), Kotlin [JUnit](./packages/kotlin/lipilekhika/src/test/kotlin/com/shubhattin/lipilekhika/core/Benchmark.kt). See [Contributing](./CONTRIBUTING.md#benchmarks) for how to run them, and [docs/PERFORMANCE.md](./docs/PERFORMANCE.md) for full details.
+Averages of the statistical suites: Rust [criterion](./packages/rust/src/benches/benchmark.rs), JS / WASM / N-API [mitata](./packages/js/scripts/bench_suite.mjs) (built package), Go [`testing.B`](./packages/go/lipilekhika/benchmark_test.go), Python [pytest-benchmark](./packages/python/benchmarks/bench_lipilekhika.py), Kotlin [JUnit](./packages/kotlin/lipilekhika/src/test/kotlin/com/shubhattin/lipilekhika/core/Benchmark.kt), Dart [its benchmark script](./packages/dart/lipilekhika/scripts/benchmark.dart). See [Contributing](./CONTRIBUTING.md#benchmarks) for how to run them, and [docs/PERFORMANCE.md](./docs/PERFORMANCE.md) for full details.
 
 ## 🤝 Contributing
 

@@ -12,9 +12,11 @@ import chalk from 'chalk';
 import {
   RUNTIME,
   emulate_typing,
+  emulate_typing_sync,
   load_lib,
   load_transliteration_cases,
-  load_typing_cases
+  load_typing_cases,
+  warm_up_js
 } from './bench_common.mjs';
 
 const TEST_DATA = load_transliteration_cases();
@@ -64,48 +66,60 @@ function buildTypingBatches(transliterationTestData, typingTestData) {
   }));
 }
 
-async function measureIndividualTransliteration(transliterateFn) {
+// `sync`: the pure JS functions are synchronous, they are called without an `await` (as an app
+// calls them), the WASM and N-API ones are awaited
+
+async function measureIndividualTransliteration(transliterateFn, sync = false) {
   const start = performance.now();
   for (let i = 0; i < TEST_DATA.length; i++) {
     const testData = TEST_DATA[i];
-    await transliterateFn(
+    const out = transliterateFn(
       testData.input,
       testData.from,
       testData.to,
       testData.options ?? undefined
     );
+    if (!sync) await out;
   }
   return performance.now() - start;
 }
 
-async function measureBulkTransliteration(transliterateFn) {
+async function measureBulkTransliteration(transliterateFn, sync = false) {
   const start = performance.now();
   for (let i = 0; i < TRANSLITERATION_BATCHES.length; i++) {
     const batch = TRANSLITERATION_BATCHES[i];
-    await transliterateFn(batch.input, batch.from, batch.to);
+    const out = transliterateFn(batch.input, batch.from, batch.to);
+    if (!sync) await out;
   }
   return performance.now() - start;
 }
 
-async function measureTypingEmulation(createTypingContext) {
+async function measureTypingEmulation(createTypingContext, sync = false) {
+  const type = (...args) =>
+    sync
+      ? emulate_typing_sync(createTypingContext, ...args)
+      : emulate_typing(createTypingContext, ...args);
   const normal_to_others_test_data = TEST_DATA.filter((testData) => testData.from === 'Normal');
   const start = performance.now();
   for (let i = 0; i < normal_to_others_test_data.length; i++) {
     const testData = normal_to_others_test_data[i];
-    await emulate_typing(createTypingContext, testData.input, testData.to);
+    if (sync) type(testData.input, testData.to);
+    else await type(testData.input, testData.to);
   }
   for (let i = 0; i < TYPING_TEST_DATA.length; i++) {
     const testData = TYPING_TEST_DATA[i];
-    await emulate_typing(createTypingContext, testData.text, testData.script, testData.options);
+    if (sync) type(testData.text, testData.script, testData.options);
+    else await type(testData.text, testData.script, testData.options);
   }
   return performance.now() - start;
 }
 
-async function measureBulkTypingEmulation(createTypingContext) {
+async function measureBulkTypingEmulation(createTypingContext, sync = false) {
   const start = performance.now();
   for (let i = 0; i < TYPING_BATCHES.length; i++) {
     const batch = TYPING_BATCHES[i];
-    await emulate_typing(createTypingContext, batch.input, batch.script);
+    if (sync) emulate_typing_sync(createTypingContext, batch.input, batch.script);
+    else await emulate_typing(createTypingContext, batch.input, batch.script);
   }
   return performance.now() - start;
 }
@@ -127,12 +141,12 @@ async function benchmark() {
     )
   );
 
-  for (const script of lib.SCRIPT_LIST) await lib.preloadScriptData(script);
-  const transliterationIterated = await measureIndividualTransliteration(lib.transliterate);
-  const transliterationBulk = await measureBulkTransliteration(lib.transliterate);
+  warm_up_js(lib, typing);
+  const transliterationIterated = await measureIndividualTransliteration(lib.transliterate, true);
+  const transliterationBulk = await measureBulkTransliteration(lib.transliterate, true);
 
-  const typingEmulationIterated = await measureTypingEmulation(typing.createTypingContext);
-  const typingEmulationBulk = await measureBulkTypingEmulation(typing.createTypingContext);
+  const typingEmulationIterated = await measureTypingEmulation(typing.createTypingContext, true);
+  const typingEmulationBulk = await measureBulkTypingEmulation(typing.createTypingContext, true);
 
   await lib.preloadWasm();
   const transliterationWasmIterated = await measureIndividualTransliteration(

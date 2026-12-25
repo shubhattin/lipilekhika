@@ -1,266 +1,139 @@
-//! Tamil-Extended: an aspirated / voiced consonant is the Tamil consonant + a superscript number
-//! (க² is ख), and the writer puts the halant, the mAtrA and the Vedic svaras **before** the
-//! superscript (க்² is ख्, கி⁴ is घि). So going from it the superscript is read with the
-//! consonant before these, and going to it these are written before the superscript already in
-//! the result.
+//! From Tamil-Extended: an aspirated / voiced consonant is the Tamil consonant + a superscript
+//! number (க² is ख), and the writer puts the halant, the mAtrA and the Vedic svaras **before** the
+//! superscript (க்² is ख्, கி⁴ is घि). So the superscript is read with the consonant before these.
+//! (Going to it these are written before the superscript, see `move_before_superscript`.)
 
-use super::context::TransliterateCtx;
-use super::helpers::{char_eq_str, is_ta_ext_superscript_tail, is_vedic_svara_tail};
-use crate::script_data::{NextTransitions, Rule, TextToKramaMap};
+use super::encoding::Encoding;
+use super::engine::Run;
+use super::helpers::{is_superscript, is_vedic_svara};
+use crate::script_data::ListKind;
 use alloc::string::String;
-use core::borrow::Borrow;
 
-/// A Tamil-Extended superscript read in Step 1 with the match before it, which is not next to it
-/// in the input (a halant, a mAtrA or Vedic svaras are written in between)
-#[derive(Debug, Clone, Copy)]
-pub(super) struct TaExtSuperscript {
-    /// Index of the superscript in the input: it is skipped when the cursor gets there
-    /// (`ta_ext_skip_index`)
-    pub(super) index: usize,
-    /// Only Vedic svaras are in between, and no superscript was being skipped: the superscript
-    /// is not advanced over with the match
-    pub(super) detached: bool,
-}
+impl<E: Encoding> Run<'_, E> {
+    /// The character at `pos` if it is one that `is` tells, `pos` is then moved after it
+    fn take_char(&self, pos: &mut usize, is: impl Fn(char) -> bool) -> Option<char> {
+        let c = E::char_at(self.text, *pos).filter(|&c| is(c))?;
+        *pos += E::char_len(c);
+        Some(c)
+    }
 
-impl<'a, R> TransliterateCtx<'a, R>
-where
-    R: Borrow<Rule>,
-{
-    /// Step 1, from Tamil-Extended: the match followed by a superscript that comes after a
-    /// halant or a mAtrA and Vedic svaras, as the writer puts them before it:
+    /// The superscript at `pos` or after the Vedic svaras there. `pos` is moved to it.
+    fn superscript_after_svaras(&self, pos: &mut usize) -> Option<char> {
+        while self.take_char(pos, |c| is_vedic_svara(Some(c))).is_some() {}
+        E::char_at(self.text, *pos).filter(|&c| is_superscript(Some(c)))
+    }
+
+    /// Peeks ahead past an intervening halant/mAtrA and Vedic svaras to find a trailing superscript
+    /// belonging to the match `index` (which currently ends at `self.pos`):
     ///   `[halant | mAtrA | mAtrA mAtrA]? svara* superscript`
     ///
-    /// eg. க்² (ख्), கி⁴ (घि), கொ⁴ (घो as ெ + ா), க॒॑⁴ (घ॒॑), க்॒² (ख्॒), கி॒⁴ (घि॒), ரு॒॑² (ऋ॒॑).
+    /// Examples: க்² (ख्), கி⁴ (घि), கொ⁴ (घो as ெ + ா), க॒॑⁴ (घ॒॑), க்॒² (ख्॒), கி॒⁴ (घि॒), ரு॒॑² (ऋ॒॑).
     ///
-    /// In the match the superscript takes the place of these, which are read next.
+    /// Key trick: `self.pos` is **not** advanced past the halant/mAtrA/svaras! Only the superscript's
+    /// position is recorded in `self.skipped_superscript`, so the consonant+superscript is emitted
+    /// now, the next iteration reads the halant/mAtrA/svaras normally, and when `read()` or
+    /// `ta_ext_walk()` reaches `skipped_superscript`, it skips that already-consumed superscript.
     ///
-    /// - `next_chars`: the characters that can continue the current match
-    /// - `char_to_search`: the text of the current match, `end_index` the index after it
-    /// - `nth_next_character`: the character at `end_index`
-    ///
-    /// Returns the index in `text_to_krama_map` of the match with the superscript, and the
-    /// superscript
-    #[inline(never)]
-    pub(super) fn ta_ext_match_with_superscript(
-        &self,
-        halant: &str,
-        next_transitions: &NextTransitions,
-        end_index: usize,
-        nth_next_character: Option<char>,
-    ) -> Option<(usize, TaExtSuperscript)> {
-        let from_script_data = self.from_script_data;
-        let is_sign = |c: char| char_eq_str(c, halant) || from_script_data.is_matra_char(c);
-        let mut sup_index = end_index;
-        let sign = nth_next_character.filter(|&c| is_sign(c));
-        if let Some(sign) = sign {
-            sup_index += 1;
-            // mAtrA duplicates like O = E + A in gEA (or gO as visible when)
-            if from_script_data.is_matra_char(sign)
-                && self
-                    .cursor
-                    .peek_at(sup_index)
-                    .is_some_and(|c| from_script_data.is_matra_char(c))
-            {
-                sup_index += 1;
+    /// Returns the index in the map of the match with the superscript.
+    fn match_with_later_superscript(&mut self, index: usize) -> Option<usize> {
+        let from = self.config.from;
+        let mut pos = self.pos;
+        if self.take_char(&mut pos, |c| from.is_halant(c)).is_none() {
+            // Up to 2 mAtrA code points for split/two-part vowel signs (e.g. கொ⁴ = க + ெ + ா + ⁴)
+            let is_matra = |c: char| from.krama_kind(from.krama_of_char(c)) == ListKind::Matra;
+            for _ in 0..2 {
+                self.take_char(&mut pos, is_matra);
             }
         }
-        let svaras_start = sup_index;
-        while is_vedic_svara_tail(self.cursor.peek_at(sup_index)) {
-            sup_index += 1;
-        }
-        let sup_character = self.cursor.peek_at(sup_index);
-        if !(sign.is_some() || sup_index > svaras_start)
-            || !is_ta_ext_superscript_tail(sup_character)
-            // no superscript is being skipped, or (with only svaras in between)
-            // the skipped one is inside this match: the ² of க்² in க்²ரு॑² (खृ॑)
-            || !(self.ta_ext_skip_index == -1
-                || (sign.is_none() && self.ta_ext_skip_index < end_index as isize))
-        {
+        let has_sign = pos > self.pos;
+        let superscript = self.superscript_after_svaras(&mut pos)?;
+        // Why `can_skip` allows overwriting `skipped_superscript` when `!has_sign && skipped < self.pos`:
+        // in `க்²ரு॑²` (`खृ॑`), `க்²` first set `skipped_superscript` to the first `²`. On the next
+        // token (`்ரு²`), `ta_ext_walk` already stepped past that first `²` (`skipped < self.pos`),
+        // matched `்ரு`, and now only the Vedic svara `॑` (`!has_sign`) separates it from the
+        // second `²`. Since the first `²` is already behind `self.pos`, it is safe to overwrite.
+        let can_skip = match self.skipped_superscript {
+            Some(skipped) => !has_sign && skipped < self.pos,
+            None => true,
+        };
+        if pos == self.pos || !can_skip {
             return None;
         }
-        let match_index = sup_character.and_then(|c| next_transitions.get(c))?;
-        // With only svaras in between, a superscript already skipped inside
-        // this match (the ² of க்² in க்²ரு॑²) makes up for the one after the
-        // svaras in the match length, so the whole match is advanced over.
-        let superscript = TaExtSuperscript {
-            index: sup_index,
-            detached: sign.is_none() && self.ta_ext_skip_index == -1,
-        };
-        Some((match_index, superscript))
+        let with_superscript = from.map.entries[index].next(superscript)?;
+        self.skipped_superscript = Some(pos);
+        Some(with_superscript)
     }
 
-    /// Step 1, from Tamil-Extended: the match ends with a halant, or a halant + a letter, that
-    /// cannot be continued (ல் and ல்ர are the start of ல்ரி² ல்ரீ² (ऌ ॡ)), but the halant
-    /// starts a mAtrA ending in a superscript (்ரு² ்ரூ² ்ல்ரி² ்ல்ரீ²): stop the
-    /// match before the halant, so ல்ரு² is read as ல + ்ரு² (लृ) and ல்ல்ரி²
-    /// as ல + ்ல்ரி² (लॢ, like க்ல்ரி² कॢ)
+    /// The match `index` ends with a halant, or a halant + a letter, that cannot be continued (ல் and
+    /// ல்ர are the start of ல்ரி² ல்ரீ² (ऌ ॡ)), but the halant starts a mAtrA ending in a superscript
+    /// (்ரு² ்ரூ² ்ல்ரி² ்ல்ரீ²): stop the match before the halant, so ல்ரு² is read as ல + ்ரு²
+    /// (लृ) and ல்ல்ரி² as ல + ்ல்ரி² (लॢ, like க்ல்ரி² कॢ)
     ///
-    /// Returns the index in `text_to_krama_map` of the text before the halant
-    #[inline(never)]
-    pub(super) fn ta_ext_split_before_halant_matra(
-        &self,
-        halant: &str,
-        next_transitions: &NextTransitions,
-        char_to_search: &str,
-        end_index: usize,
-        nth_next_character: Option<char>,
-    ) -> Option<usize> {
-        let from_script_data = self.from_script_data;
-        let is_halant = |c: char| char_eq_str(c, halant);
-        let mut rev = char_to_search.char_indices().rev();
-        let (tail_start, back) = match (rev.next(), rev.next()) {
-            (Some((i, c)), _) if is_halant(c) => (i, 1),
-            (Some(_), Some((i, c))) if is_halant(c) => (i, 2),
-            _ => return None,
-        };
-        let nth_ch = nth_next_character?;
-        let tail_slice = char_to_search.get(tail_start..)?;
-        if tail_start == 0
-            || next_transitions.contains(nth_ch)
-            || end_index < back
-            || self.cursor.slice(end_index - back, end_index) != Some(tail_slice)
-        {
+    /// Returns the index in the map of the text before the halant, `pos` is then moved there
+    fn split_before_halant_matra(&mut self, index: usize) -> Option<usize> {
+        let from = self.config.from;
+        let text = from.map.entries[index].text;
+        // the halant is the last char of the match, or the one before it
+        let mut last_two = text.char_indices().rev().take(2);
+        let (tail_start, _) = last_two.find(|&(_, c)| from.is_halant(c))?;
+        let (head, tail) = text.split_at(tail_start);
+        let before = self.chars_before(self.pos).take(tail.chars().count());
+        if head.is_empty() || !before.eq(tail.chars().rev()) {
             return None;
         }
-        // the longest text from the halant up to the superscript (after
-        // Vedic svaras)
-        let mut tail = String::with_capacity(24);
-        tail.push_str(tail_slice);
-        let mut tail_end = end_index;
-        while let Some(c) = self.cursor.peek_at(tail_end) {
-            if is_ta_ext_superscript_tail(Some(c)) {
+        // the longest text from the halant up to the superscript (after Vedic svaras)
+        let mut tail_text = String::from(tail);
+        let mut pos = self.pos;
+        while let Some(c) = E::char_at(self.text, pos).filter(|&c| !is_superscript(Some(c))) {
+            tail_text.push(c);
+            if from.map.index_of(&tail_text).is_none() {
+                tail_text.pop();
                 break;
             }
-            tail.push(c);
-            if from_script_data
-                .text_to_krama_map_index(&tail, false)
-                .is_none()
-            {
-                tail.pop();
-                break;
-            }
-            tail_end += 1;
+            pos += E::char_len(c);
         }
-        while is_vedic_svara_tail(self.cursor.peek_at(tail_end)) {
-            tail_end += 1;
-        }
-        let tail_sup = self.cursor.peek_at(tail_end);
-        if !is_ta_ext_superscript_tail(tail_sup) {
-            return None;
-        }
-        tail.extend(tail_sup);
-        let tail_is_matra = from_script_data
-            .text_to_krama_map_index(&tail, false)
-            .and_then(|i| from_script_data.text_to_krama_map.krama(i))
-            .and_then(|krama| match krama {
-                &[k] => from_script_data.krama_kind(k),
-                _ => None,
-            })
-            .is_some_and(|k| k.is_matra());
-        if !tail_is_matra {
-            return None;
-        }
-        from_script_data.text_to_krama_map_index(char_to_search.get(..tail_start)?, false)
+        tail_text.push(self.superscript_after_svaras(&mut pos)?);
+        let matra = &from.map.entries[from.map.index_of(&tail_text)?];
+        let is_matra = matches!(matra.krama, &[k] if from.krama_kind(k) == ListKind::Matra);
+        let head = from.map.index_of(head).filter(|_| is_matra)?;
+        self.pos -= tail.chars().map(E::char_len).sum::<usize>();
+        Some(head)
     }
 
-    /// The characters of the matched text that are not advanced over: `1` when it ends with a
-    /// superscript that is not next to the rest of it in the input (it is skipped later, see
-    /// `ta_ext_skip_index`), else `0`.
+    /// Follows the map from its text `index` to the longest text, and moves `pos` with it.
     ///
-    /// (only relevant while skipping a Tamil-Extended superscript; evaluated lazily)
-    #[inline(always)]
-    pub(super) fn ta_ext_unconsumed_superscript_units(
-        &self,
-        superscript_detached: bool,
-        matched_text: &str,
-        matched_char_count: usize,
-        map: &TextToKramaMap,
-    ) -> usize {
-        if superscript_detached
-            || (self.ta_ext_skip_index != -1
-                && matched_char_count > 1
-                && map
-                    .krama
-                    .as_ref()
-                    .and_then(|k| k.first())
-                    .and_then(|&ki| self.from_script_data.krama_kind(ki))
-                    .is_some_and(|l| l.is_vyanjana())
-                && is_ta_ext_superscript_tail(matched_text.chars().last()))
-        {
-            1
-        } else {
-            0
-        }
-    }
-
-    /// To Tamil-Extended, the result ends with a superscript: emits the texts of `krama`, a
-    /// mAtrA / halant or a Vedic svara goes before the superscript.
-    #[inline(never)]
-    pub(super) fn emit_krama_after_ta_ext_superscript(&mut self, krama: &[i16], to_halant: &str) {
-        let to_script_data = self.to_script_data;
-        // Stack buffer (no heap allocation); only this reorder path
-        // needs the pieces as a slice. krama sequences are at most
-        // ~4 entries in practice; 8 is a safe upper bound.
-        let mut pieces_buf = [""; 8];
-        let mut pieces_len = 0usize;
-        for &k in krama.iter() {
-            if k < 0 {
-                continue;
+    /// A superscript that was already consumed by the previous token (`skipped_superscript`) is
+    /// skipped mid-walk so compound signs written across it still match: e.g. in `க்⁴ரு²` (`ghR`),
+    /// `க⁴` consumed `⁴`, and this walk reads `்` + (skips `⁴`) + `ரு²` as the mAtrA `்ரு²` (`ृ`).
+    pub(super) fn ta_ext_walk(&mut self, mut index: usize) -> Option<usize> {
+        let entries = &self.config.map.entries;
+        loop {
+            let mut next = E::char_at(self.text, self.pos);
+            if self.skipped_superscript.is_some()
+                && let Some(superscript) = next.filter(|&c| is_superscript(Some(c)))
+            {
+                // If this is the exact superscript already consumed earlier, ignore it; if it is a
+                // different superscript (e.g. the ending `²` of `்ரு²`), advance the trie with it.
+                if self.skipped_superscript != Some(self.pos) {
+                    index = entries[index].next(superscript)?;
+                }
+                self.pos += E::char_len(superscript);
+                next = E::char_at(self.text, self.pos);
             }
-            if pieces_len < pieces_buf.len() {
-                pieces_buf[pieces_len] = to_script_data.krama_text_or_empty(k);
-                pieces_len += 1;
+            if entries[index].next.is_empty() {
+                return Some(index);
             }
-        }
-        let pieces = &pieces_buf[..pieces_len];
-        if pieces.len() == 1 && pieces[0] == to_halant
-            || krama
-                .last()
-                .and_then(|&last| to_script_data.krama_kind(last))
-                .is_some_and(|k| k.is_matra())
-        {
-            self.result
-                .emit_pieces_with_reorder(pieces, to_halant, true);
-        } else if pieces
-            .last()
-            .and_then(|k| k.chars().last())
-            .is_some_and(|s| is_vedic_svara_tail(Some(s)))
-        {
-            let last = self.result.pop_last_char().unwrap_or_default();
-            self.result.emit_pieces(pieces);
-            self.result.emit_char(last);
-        } else {
-            self.result.emit_pieces(pieces);
-        }
-    }
-
-    /// [`Self::emit_krama_after_ta_ext_superscript`] for the text of one krama index (Step 2).
-    #[inline(never)]
-    pub(super) fn emit_piece_after_ta_ext_superscript(
-        &mut self,
-        krama_index: usize,
-        to_halant: &str,
-    ) {
-        let to_script_data = self.to_script_data;
-        let pieces = [to_script_data.krama_text_or_empty(krama_index as i16)];
-        if pieces[0] == to_halant
-            || to_script_data
-                .krama_meta_of(krama_index)
-                .kind()
-                .is_some_and(|k| k.is_matra())
-        {
-            self.result
-                .emit_pieces_with_reorder(&pieces, to_halant, true);
-        } else if pieces[0]
-            .chars()
-            .last()
-            .is_some_and(|s| is_vedic_svara_tail(Some(s)))
-        {
-            let last = self.result.pop_last_char().unwrap_or_default();
-            self.result.emit_pieces(&pieces);
-            self.result.emit_char(last);
-        } else {
-            self.result.emit_pieces(&pieces);
+            if let Some(with_superscript) = self.match_with_later_superscript(index) {
+                return Some(with_superscript);
+            }
+            let Some(c) = next else {
+                return Some(index);
+            };
+            match entries[index].next(c) {
+                Some(longer) => index = longer,
+                None => return self.split_before_halant_matra(index).or(Some(index)),
+            }
+            self.pos += E::char_len(c);
         }
     }
 }

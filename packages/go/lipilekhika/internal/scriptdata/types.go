@@ -1,21 +1,14 @@
 package scriptdata
 
-type ScriptType string
-
-const (
-	ScriptTypeBrahmic ScriptType = "brahmic"
-	ScriptTypeOther   ScriptType = "other"
-	ScriptTypeAll     ScriptType = "all"
+import (
+	"encoding/binary"
+	"sort"
+	"strings"
+	"sync"
+	"unicode/utf8"
 )
 
-type CheckIn string
-
-const (
-	CheckInInput  CheckIn = "input"
-	CheckInOutput CheckIn = "output"
-)
-
-// ListKind is the character kind tag in Brahmic scripts (matches lipi_data.bin).
+// ListKind is what an item is. A krama has a kind in the brahmic scripts only.
 type ListKind uint8
 
 const (
@@ -26,239 +19,203 @@ const (
 	ListKindSvara
 )
 
-// ListMeta holds value-type character metadata (kind + svara linked matra krama index).
-type ListMeta struct {
-	Kind          ListKind
-	MatraKramaIdx int16
-}
-
-// ListMetaEmpty represents a missing list metadata value.
-var ListMetaEmpty = ListMeta{Kind: ListKindNone, MatraKramaIdx: -1}
-
-// ListMetaAnya represents a synthetic `anya` list metadata value.
-var ListMetaAnya = ListMeta{Kind: ListKindAnya, MatraKramaIdx: -1}
-
-// ListMetaOfKind constructs a ListMeta with the given kind and no linked matra.
-func ListMetaOfKind(kind ListKind) ListMeta {
-	return ListMeta{Kind: kind, MatraKramaIdx: -1}
-}
-
+// The krama indexes with a meaning of their own, the same in every script (checked by the generator
+// of the script data)
 const (
-	KramaFlagHalant uint8 = 1 << 0
-	KramaFlagNuqta  uint8 = 1 << 1
+	KramaOm     = 0
+	KramaSchwa  = 1
+	KramaHalant = 49
+	kramaNuqta  = 50
 )
 
-// KramaKind classifies a map entry's Krama list (stored in bits 0..2 of CompactMapEntry.Flags).
-type KramaKind uint8
-
-const (
-	KramaKindNone KramaKind = iota
-	KramaKindHasOutput
-	KramaKindPrefixOnly
-)
-
-// KramaMeta holds flat per-krama metadata for L1-friendly hot-path lookups.
-type KramaMeta struct {
-	Text          string
-	Kind          ListKind
-	Flags         uint8
-	MatraKramaIdx int16
-}
-
-// CustomScriptCharItem holds one entry of `custom_script_chars_arr`.
-type CustomScriptCharItem struct {
-	Text    string
-	BackRef int16 // -1 if none
-	Kind    ListKind
-}
-
-const (
-	CompactNoRune      rune  = -1
-	CompactNoOverflow  uint8 = 0xFF
-	CompactFlagHasNext uint8 = 1 << 2
-	CompactFlagHasTran uint8 = 1 << 3
-)
-
-// CompactMapEntry is a 16-byte value-type trie/map record mirroring lipi_data.bin's compact_maps.
-// Inline 2 transitions cover >99.9% of transition checks.
-type CompactMapEntry struct {
-	T0Rune           rune
-	T1Rune           rune
-	T0Target         uint8
-	T1Target         uint8
-	OverflowIdx      uint8
-	SingleKrama      int8
-	FallbackKramaIdx int8
-	CustomBackRef    int8
-	FallbackKind     ListKind
-	Flags            uint8 // bits0..2 KramaKind, bit2 HasNext, bit3 HasTrans, bits4..8 charLen
-}
-
-// KramaKind returns the entry's KramaKind (bits 0..2 of Flags).
-func (e CompactMapEntry) KramaKind() KramaKind {
-	return KramaKind(e.Flags & 3)
-}
-
-// HasNext reports whether the entry has any continuation keys.
-func (e CompactMapEntry) HasNext() bool {
-	return (e.Flags & CompactFlagHasNext) != 0
-}
-
-// HasTrans reports whether the entry has at least one trie transition.
-func (e CompactMapEntry) HasTrans() bool {
-	return (e.Flags & CompactFlagHasTran) != 0
-}
-
-// NextTarget looks up the direct trie transition for `r`, returning -1 if none.
-func (e CompactMapEntry) NextTarget(r rune, overflow Overflow) int {
-	if e.T0Rune == r {
-		return int(e.T0Target)
+// KindOfKrama is the kind of a krama in every brahmic script, ListKindNone if there is none (-1)
+func KindOfKrama(krama int16) ListKind {
+	switch {
+	// (a svara, then its mAtrA)
+	case krama >= 1 && krama <= 44:
+		if krama%2 == 1 {
+			return ListKindSvara
+		}
+		return ListKindMatra
+	case krama >= 52 && krama <= 100:
+		return ListKindVyanjana
 	}
-	if e.T1Rune == r {
-		return int(e.T1Target)
-	}
-	if e.OverflowIdx != CompactNoOverflow {
-		return overflow.Get(int(e.OverflowIdx), r)
+	return ListKindNone
+}
+
+// Entry is a text of a Map and what it is read as.
+type Entry struct {
+	Text string
+	// Krama are its kramas, -1 in it: only the start of longer texts
+	Krama []int16
+	// HasKrama: Krama is of this text. Else it is the krama with the same text, or empty if there is
+	// none.
+	HasKrama bool
+	// Kind of the text: the one of its kramas, if the data has no other one
+	Kind ListKind
+	// In a typing map: the index in Customs of the character only this script has, -1 if none
+	Custom int
+	// Usual is the item of the text for the loop of the usual characters, without the characters that
+	// continue it (see usual_chars.go)
+	Usual uint32
+	// The characters that continue the text to a longer one, and the index of that one
+	next []charValue
+}
+
+// HasNext reports that longer texts start with this one.
+func (e *Entry) HasNext() bool { return len(e.next) > 0 }
+
+// Next is the index of the entry that `r` continues this one to, -1 if there is none
+func (e *Entry) Next(r rune) int {
+	for _, next := range e.next {
+		if next.char == r {
+			return int(next.value)
+		}
 	}
 	return -1
 }
 
-// MapTable is a zero-copy view over a script's text_to_krama_map or typing_text_to_krama_map
-// in lipi_data.bin.
-type MapTable struct {
-	Compact  []CompactMapEntry
-	textOff  []uint16
-	textLen  []uint8
-	krama    []uint16
-	Overflow Overflow
-	pools    *blobPools
+// HasOutput reports that the text is read as some krama, it is not only the start of longer texts
+// (`c` of `ch`).
+func (e *Entry) HasOutput() bool {
+	return len(e.Krama) > 1 || (len(e.Krama) == 1 && e.Krama[0] != -1)
 }
 
-func (m MapTable) Len() int {
-	return len(m.Compact)
+// IsFullyRead is HasOutput, and no part of the text is only the start of a longer one.
+func (e *Entry) IsFullyRead() bool {
+	for _, krama := range e.Krama {
+		if krama == -1 {
+			return false
+		}
+	}
+	return e.HasKrama && len(e.Krama) > 0
 }
 
-func (m MapTable) Text(i int) string {
-	off := int(m.textOff[i])
-	return m.pools.strs[off : off+int(m.textLen[i])]
+// SingleKrama is the krama of a text which is read as exactly one, else -1
+func (e *Entry) SingleKrama() int16 {
+	if len(e.Krama) == 1 {
+		return e.Krama[0]
+	}
+	return -1
 }
 
-func (m MapTable) Krama(i int) []int16 {
-	return m.pools.mapKrama(m.krama[i])
+// Map holds texts and the krama they are read as: the texts of a script which are not a krama text of
+// one character, or the keys of a typing map. The longest text is found from the first character on
+// by following Entry.Next.
+type Map struct {
+	// Entries in the order of their texts
+	Entries []Entry
+	// Chars is what a character starts: an entry, a krama text of one character (DirectKramaFlag), or
+	// it is copied
+	Chars *CharIndexTable
 }
 
-func (m MapTable) HasNext(i int) bool {
-	return m.Compact[i].HasNext()
+// IndexOf is the index of the entry of `text`, -1 if there is none
+func (m *Map) IndexOf(text string) int {
+	i, found := sort.Find(len(m.Entries), func(i int) int { return strings.Compare(text, m.Entries[i].Text) })
+	if !found {
+		return -1
+	}
+	return i
 }
 
-func (m MapTable) NextTarget(i int, r rune) int {
-	return m.Compact[i].NextTarget(r, m.Overflow)
+// CustomChar is a character that only one script has, or that is typed with a key of its own.
+type CustomChar struct {
+	Text string
+	Kind ListKind
+	// Key is the index of its key in the map, -1 if none
+	Key int
 }
 
-// ScriptData holds all read-only data and prebuilt lookup tables of one script from lipi_data.bin.
+// TypingMap has the keys of typing. It is shared by the scripts with the same ones.
+type TypingMap struct {
+	Map     Map
+	Customs []CustomChar
+}
+
+// Krama is a krama as it is written. (Also the text that joins the items.)
+type Krama struct {
+	// Word is the text (little-endian), then zeros: it is written with one store of 8 bytes. Only the
+	// start of a longer text.
+	Word uint64
+	// Len is the length of the text
+	Len uint8
+	// AfterVyanjana is the krama that is written after a vyanjana (to a brahmic script): of a svara its
+	// mAtrA
+	AfterVyanjana uint8
+	// EndsWithSuperscript: the text ends with a Tamil-Extended superscript
+	EndsWithSuperscript bool
+}
+
+// WordLen is the length of the texts that a Krama has in its Word
+const WordLen = 8
+
+// NewKrama makes the krama of a text, which is not a svara
+func NewKrama(text string) Krama {
+	var word [WordLen]byte
+	copy(word[:], text)
+	last, _ := utf8.DecodeLastRuneInString(text)
+	return Krama{
+		Word:                binary.LittleEndian.Uint64(word[:]),
+		Len:                 uint8(len(text)),
+		EndsWithSuperscript: IsSuperscript(last),
+	}
+}
+
+// IsSuperscript reports a Tamil-Extended superscript number.
+func IsSuperscript(r rune) bool { return r == '²' || r == '³' || r == '⁴' }
+
+// ScriptData is the data of a script, with the tables used to look things up in it.
 type ScriptData struct {
 	ScriptName string
-	ScriptID   uint8
-	ScriptType ScriptType
+	IsBrahmic  bool
+	IsTamilExt bool
+	Halant     string // empty if it is not a brahmic script
+	Nuqta      string // empty if it has none
+	Map        Map
+	// DeadConsonantSign is the index in Map of a sign written as a consonant + halant (the Tamil
+	// anusvAra ம்), -1 if none. Where the sign cannot be it is that consonant + halant.
+	DeadConsonantSign int
+	// KramaTexts is the text of each krama. The same index is the same letter in every script.
+	KramaTexts []string
+	// Kramas are the kramas as they are written. (Its length is a power of two: no bounds check for
+	// `krama % KramasLen`. The one of -1 is empty.)
+	Kramas *[KramasLen]Krama
 
-	// KramaMeta holds per-krama text, kind, flags, and linked matra index (same length/order as krama_text_arr).
-	KramaMeta            []KramaMeta
-	CustomScriptCharsArr []CustomScriptCharItem
+	kramaChars *CharIndexTable
+	// the line of its typing map, -1 for Normal
+	typingMap int
 
-	TextToKramaMap       MapTable
-	TypingTextToKramaMap MapTable
-
-	// Single-rune lookup of krama entries (`r -> krama index`, -1 if none).
-	KramaTextCharLookup CharIndexTableU8
-	// Combined single-rune lookup for non-typing transliteration (map entries, direct krama, skip chars).
-	CombinedCharLookup CharIndexTable
-	// Combined single-rune lookup for typing mode (`Normal -> self`).
-	TypingCombinedCharLookup CharIndexTable
-
-	// Hash tables (u8 slots in lipi_data.bin) for multi-rune lookups (and all custom chars).
-	kramaHash  []uint8
-	mapHash    []uint8
-	typingHash []uint8
-	customHash []uint8
-
-	// Index in TextToKramaMap of a sign written as consonant + halant (Tamil anusvAra ம்), -1 if none.
-	DeadConsonantSignIndex int
-
-	SchwaProperty  bool
-	Halant         string
-	Nuqta          *string
-	SchwaCharacter string
+	usualOnce  sync.Once
+	usualChars *UsualChars
 }
 
-// KramaIndexOfText returns the first krama index whose text equals `text`, or -1 if not found.
-func (s *ScriptData) KramaIndexOfText(text string) int {
-	if r, ok := singleRune(text); ok {
-		return s.KramaTextCharLookup.Get(r)
+// KramasLen is the length of ScriptData.Kramas
+const KramasLen = 128
+
+// KramaText is the text of a krama, empty if there is none (-1)
+func (s *ScriptData) KramaText(krama int16) string {
+	if krama < 0 || int(krama) >= len(s.KramaTexts) {
+		return ""
 	}
-	return hashLookup(s.kramaHash, text, func(i int) string {
-		return s.KramaMeta[i].Text
-	})
+	return s.KramaTexts[krama]
 }
 
-// TextToKramaMapIndex returns the index of `text` in `TextToKramaMap` (or `TypingTextToKramaMap`),
-// or -1 if not found.
-func (s *ScriptData) TextToKramaMapIndex(text string, useTypingMap bool) int {
-	if r, ok := singleRune(text); ok {
-		return s.TextToKramaMapCharIndex(r, useTypingMap)
+// KramaKind is the kind of a krama, ListKindNone if there is none (-1) or this is not a brahmic script
+func (s *ScriptData) KramaKind(krama int16) ListKind {
+	if !s.IsBrahmic {
+		return ListKindNone
 	}
-	if useTypingMap {
-		return hashLookup(s.typingHash, text, func(i int) string {
-			return s.TypingTextToKramaMap.Text(i)
-		})
-	}
-	return hashLookup(s.mapHash, text, func(i int) string {
-		return s.TextToKramaMap.Text(i)
-	})
+	return KindOfKrama(krama)
 }
 
-// TextToKramaMapCharIndex is TextToKramaMapIndex for a single rune (no string needed).
-func (s *ScriptData) TextToKramaMapCharIndex(r rune, useTypingMap bool) int {
-	if useTypingMap {
-		return s.TypingCombinedCharLookup.GetMapIndex(r)
-	}
-	return s.CombinedCharLookup.GetMapIndex(r)
+// KramaOfChar is the first krama with the text `r`, -1 if none
+func (s *ScriptData) KramaOfChar(r rune) int16 {
+	return int16(s.kramaChars.Get(r)) // (EmptyChar is -1 as well)
 }
 
-// CustomScriptCharIndex returns the index of `text` in `CustomScriptCharsArr`, or -1 if not found.
-func (s *ScriptData) CustomScriptCharIndex(text string) int {
-	return hashLookup(s.customHash, text, func(i int) string {
-		return s.CustomScriptCharsArr[i].Text
-	})
-}
-
-type Rule struct {
-	Type string
-
-	UseReplace *bool
-	CheckIn    *CheckIn
-
-	Prev        []int16
-	Following   []int16
-	ToReplace   [][]int16
-	ReplaceWith []int16
-	ReplaceText *string
-}
-
-type CustomOption struct {
-	FromScriptName []string
-	FromScriptType *ScriptType
-	ToScriptName   []string
-	ToScriptType   *ScriptType
-	CheckIn        CheckIn
-	Rules          []Rule
-}
-
-type ScriptListData struct {
-	Scripts             []string
-	Langs               []string
-	LangScriptMap       map[string]string
-	ScriptAlternatesMap map[string]string
-
-	// set of `Scripts` (for the already normalized fast path)
-	scriptSet map[string]struct{}
+// UsualChars is the action table of the usual characters when reading this script (not for typing).
+func (s *ScriptData) UsualChars() *UsualChars {
+	s.usualOnce.Do(func() { s.usualChars = newUsualChars(s) })
+	return s.usualChars
 }

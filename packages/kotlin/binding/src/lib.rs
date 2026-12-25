@@ -78,158 +78,59 @@ pub(crate) fn run<'local, T>(
     default
 }
 
-const STACK_UTF16_LEN: usize = 512;
-const STACK_UTF8_LEN: usize = STACK_UTF16_LEN * 3;
-const STACK_SCRIPT_UTF16_LEN: usize = 64;
+/// Texts up to this length (UTF-16 units) are read into a buffer on the stack
+const STACK_UTF16_LEN: usize = 1024;
 
-/// Encodes UTF-16 `units` into `out` (`out.len() >= units.len() * 3`), replacing lone surrogates
-/// with U+FFFD. Returns the number of valid UTF-8 bytes written.
-#[inline]
-fn utf16_to_utf8_uninit(units: &[u16], out: &mut [MaybeUninit<u8>]) -> usize {
-    assert!(out.len() >= units.len() * 3);
-    let mut o = 0usize;
-    let mut i = 0usize;
-    let len = units.len();
-    let dst = out.as_mut_ptr().cast::<u8>();
-    // SAFETY: `o` advances by at most 3 bytes per UTF-16 unit (4 bytes per 2-unit surrogate pair),
-    // so `dst.add(o)` always stays within `out.len() >= len * 3`.
-    unsafe {
-        while i < len {
-            let u = *units.get_unchecked(i);
-            if u < 0x80 {
-                *dst.add(o) = u as u8;
-                o += 1;
-                i += 1;
-            } else if u < 0x800 {
-                *dst.add(o) = (0xC0 | (u >> 6)) as u8;
-                *dst.add(o + 1) = (0x80 | (u & 0x3F)) as u8;
-                o += 2;
-                i += 1;
-            } else if (u & 0xF800) != 0xD800 {
-                *dst.add(o) = (0xE0 | (u >> 12)) as u8;
-                *dst.add(o + 1) = (0x80 | ((u >> 6) & 0x3F)) as u8;
-                *dst.add(o + 2) = (0x80 | (u & 0x3F)) as u8;
-                o += 3;
-                i += 1;
-            } else if u <= 0xDBFF && i + 1 < len && (*units.get_unchecked(i + 1) & 0xFC00) == 0xDC00
-            {
-                let cp = 0x10000
-                    + ((((u as u32) - 0xD800) << 10)
-                        | ((*units.get_unchecked(i + 1) as u32) - 0xDC00));
-                *dst.add(o) = (0xF0 | (cp >> 18)) as u8;
-                *dst.add(o + 1) = (0x80 | ((cp >> 12) & 0x3F)) as u8;
-                *dst.add(o + 2) = (0x80 | ((cp >> 6) & 0x3F)) as u8;
-                *dst.add(o + 3) = (0x80 | (cp & 0x3F)) as u8;
-                o += 4;
-                i += 2;
-            } else {
-                *dst.add(o) = 0xEF;
-                *dst.add(o + 1) = 0xBF;
-                *dst.add(o + 2) = 0xBD;
-                o += 3;
-                i += 1;
-            }
-        }
-    }
-    o
-}
-
-/// Reads a Java `String` into stack buffers (heap fallback for > `STACK_UTF16_LEN` UTF-16 units)
-/// and passes it as `&str` to `f`, replacing lone surrogates with U+FFFD.
-pub(crate) fn with_jstring<R>(
+/// Calls `f` with the UTF-16 units of a Java `String`
+fn with_jstring_units<R>(
     env: &JNIEnv,
     s: &JString,
-    f: impl FnOnce(&str) -> Result<R>,
+    f: impl FnOnce(&[u16]) -> Result<R>,
 ) -> Result<R> {
     let raw = env.get_raw();
     let s = s.as_raw();
     if s.is_null() {
         return Err(Error::InvalidArgument("a string argument is null".into()));
     }
-    // SAFETY: `s` is a non-null local reference to a `String`, and the region read is its length.
+    // SAFETY: `s` is a non-null local reference to a `String`.
     let len = unsafe { ((**raw).GetStringLength.unwrap())(raw, s) as usize };
-    if len == 0 {
-        return f("");
-    }
+    let read = |units: *mut u16| {
+        // SAFETY: the region is the whole string, `units` has room for it.
+        unsafe { ((**raw).GetStringRegion.unwrap())(raw, s, 0, len as jsize, units) }
+    };
     if len <= STACK_UTF16_LEN {
-        let mut u16_stack = [MaybeUninit::<u16>::uninit(); STACK_UTF16_LEN];
-        unsafe {
-            ((**raw).GetStringRegion.unwrap())(
-                raw,
-                s,
-                0,
-                len as jsize,
-                u16_stack.as_mut_ptr().cast(),
-            );
-        }
-        let units = unsafe { std::slice::from_raw_parts(u16_stack.as_ptr().cast::<u16>(), len) };
-        let mut u8_stack = [MaybeUninit::<u8>::uninit(); STACK_UTF8_LEN];
-        let u8_len = utf16_to_utf8_uninit(units, &mut u8_stack);
-        let bytes = unsafe { std::slice::from_raw_parts(u8_stack.as_ptr().cast::<u8>(), u8_len) };
-        let text = unsafe { std::str::from_utf8_unchecked(bytes) };
-        return f(text);
+        let mut stack = [MaybeUninit::<u16>::uninit(); STACK_UTF16_LEN];
+        read(stack.as_mut_ptr().cast());
+        // SAFETY: `read` initialized `len` units.
+        return f(unsafe { std::slice::from_raw_parts(stack.as_ptr().cast::<u16>(), len) });
     }
-    let mut u16_heap = Vec::<u16>::with_capacity(len);
-    unsafe {
-        ((**raw).GetStringRegion.unwrap())(raw, s, 0, len as jsize, u16_heap.as_mut_ptr());
-        u16_heap.set_len(len);
-    }
-    let mut u8_heap = Vec::<u8>::with_capacity(len * 3);
-    let u8_len = utf16_to_utf8_uninit(&u16_heap, u8_heap.spare_capacity_mut());
-    unsafe { u8_heap.set_len(u8_len) };
-    let text = unsafe { std::str::from_utf8_unchecked(&u8_heap) };
-    f(text)
+    let mut heap = Vec::<u16>::with_capacity(len);
+    read(heap.as_mut_ptr());
+    // SAFETY: as above.
+    unsafe { heap.set_len(len) };
+    f(&heap)
 }
 
 /// The text of a Java `String` (a lone surrogate reads as U+FFFD)
 pub(crate) fn read_string(env: &JNIEnv, s: &JString) -> Result<String> {
-    with_jstring(env, s, |text| Ok(text.to_owned()))
+    with_jstring_units(env, s, |units| Ok(String::from_utf16_lossy(units)))
 }
 
-/// A new Java `String` of `text`
-pub(crate) fn new_string(env: &JNIEnv, text: &str) -> Result<jstring> {
+/// A new Java `String` of UTF-16 `units`
+fn new_string_of_units(env: &JNIEnv, units: &[u16]) -> Result<jstring> {
     let raw = env.get_raw();
-    if text.is_empty() {
-        let empty: [u16; 1] = [0];
-        // SAFETY: `empty` is non-null and length is 0.
-        let s = unsafe { ((**raw).NewString.unwrap())(raw, empty.as_ptr(), 0) };
-        if s.is_null() {
-            return Err(Error::Jni(jni::errors::Error::JavaException));
-        }
-        return Ok(s);
-    }
-    let mut stack = [MaybeUninit::<u16>::uninit(); STACK_UTF16_LEN];
-    let mut len = 0usize;
-    let mut iter = text.encode_utf16();
-    for unit in iter.by_ref() {
-        if len == STACK_UTF16_LEN {
-            let mut units = Vec::with_capacity(STACK_UTF16_LEN + text.len() / 2);
-            // SAFETY: `stack[..STACK_UTF16_LEN]` was initialized in the loop above.
-            units.extend_from_slice(unsafe {
-                std::slice::from_raw_parts(stack.as_ptr().cast::<u16>(), STACK_UTF16_LEN)
-            });
-            units.push(unit);
-            units.extend(iter);
-            // SAFETY: `units` holds `units.len()` UTF-16 units.
-            let s =
-                unsafe { ((**raw).NewString.unwrap())(raw, units.as_ptr(), units.len() as jsize) };
-            if s.is_null() {
-                // an OutOfMemoryError is pending
-                return Err(Error::Jni(jni::errors::Error::JavaException));
-            }
-            return Ok(s);
-        }
-        stack[len].write(unit);
-        len += 1;
-    }
-    // SAFETY: `stack[..len]` was initialized in the loop above.
-    let s =
-        unsafe { ((**raw).NewString.unwrap())(raw, stack.as_ptr().cast::<u16>(), len as jsize) };
+    // SAFETY: `units` is valid for its length (its pointer is not null, also when it is empty).
+    let s = unsafe { ((**raw).NewString.unwrap())(raw, units.as_ptr(), units.len() as jsize) };
     if s.is_null() {
         // an OutOfMemoryError is pending
         return Err(Error::Jni(jni::errors::Error::JavaException));
     }
     Ok(s)
+}
+
+/// A new Java `String` of `text`
+pub(crate) fn new_string(env: &JNIEnv, text: &str) -> Result<jstring> {
+    new_string_of_units(env, &text.encode_utf16().collect::<Vec<_>>())
 }
 
 /// A new Java `String[]` of `items`
@@ -264,45 +165,6 @@ pub(crate) fn new_nested_array<'local>(
 
 /// A script/language name, exactly as JS and Rust read it (no trimming of spaces)
 pub(crate) fn parse_script(env: &JNIEnv, name: &JString, label: &str) -> Result<Script> {
-    let raw = env.get_raw();
-    let raw_s = name.as_raw();
-    if raw_s.is_null() {
-        return Err(Error::InvalidArgument("a string argument is null".into()));
-    }
-    // Fast path: all valid script/language/alias names are short ASCII strings.
-    let len = unsafe { ((**raw).GetStringLength.unwrap())(raw, raw_s) as usize };
-    if len <= STACK_SCRIPT_UTF16_LEN {
-        let mut u16_buf = [MaybeUninit::<u16>::uninit(); STACK_SCRIPT_UTF16_LEN];
-        if len > 0 {
-            // SAFETY: `raw_s` is a non-null `String` of length `len <= STACK_SCRIPT_UTF16_LEN`.
-            unsafe {
-                ((**raw).GetStringRegion.unwrap())(
-                    raw,
-                    raw_s,
-                    0,
-                    len as jsize,
-                    u16_buf.as_mut_ptr().cast(),
-                );
-            }
-        }
-        let units = unsafe { std::slice::from_raw_parts(u16_buf.as_ptr().cast::<u16>(), len) };
-        let mut ascii = [0u8; STACK_SCRIPT_UTF16_LEN];
-        let mut all_ascii = true;
-        for (i, &u) in units.iter().enumerate() {
-            if u < 0x80 {
-                ascii[i] = u as u8;
-            } else {
-                all_ascii = false;
-                break;
-            }
-        }
-        if all_ascii {
-            // SAFETY: every byte in `ascii[..len]` is < 0x80 (valid UTF-8).
-            let s = unsafe { std::str::from_utf8_unchecked(&ascii[..len]) };
-            return Script::from_str(s)
-                .map_err(|e| Error::InvalidScript(format!("invalid {label} {s:?}: {e}")));
-        }
-    }
     let name = read_string(env, name)?;
     Script::from_str(&name)
         .map_err(|e| Error::InvalidScript(format!("invalid {label} {name:?}: {e}")))
@@ -329,15 +191,13 @@ fn read_options<'local>(
     let mut options = lipilekhika::CustomOptions::default();
     for (i, value) in values.into_iter().enumerate() {
         let key = JString::from(env.get_object_array_element(option_keys, i as jsize)?);
-        let res = with_jstring(env, &key, |key_text| {
-            options
-                .try_set(key_text, value != sys::JNI_FALSE)
-                .map_err(|_| {
-                    Error::UnknownOption(format!("unknown transliteration option {key_text:?}"))
-                })
-        });
+        let key_text = read_string(env, &key)?;
         env.delete_local_ref(key)?;
-        res?;
+        options
+            .try_set(&key_text, value != sys::JNI_FALSE)
+            .map_err(|_| {
+                Error::UnknownOption(format!("unknown transliteration option {key_text:?}"))
+            })?;
     }
     Ok(Some(options))
 }
@@ -347,6 +207,25 @@ fn script_from_id(id: jint, label: &str) -> Result<Script> {
         .ok()
         .and_then(Script::from_id)
         .ok_or_else(|| Error::InvalidScript(format!("invalid {label} id {id}")))
+}
+
+fn transliterate_jstring(
+    env: &JNIEnv,
+    text: JString,
+    from: Script,
+    to: Script,
+    options: Option<&lipilekhika::CustomOptions>,
+) -> Result<jstring> {
+    if ScriptListEnum::from(from) == ScriptListEnum::from(to) {
+        // a same-script pair gives the text as it is
+        return Ok(text.into_raw());
+    }
+    with_jstring_units(env, &text, |units| {
+        new_string_of_units(
+            env,
+            &lipilekhika::transliterate_utf16(units, from, to, options),
+        )
+    })
 }
 
 /// `NativeLib.transliterate`: [text] from one script to another; `optionKeys` and
@@ -365,16 +244,7 @@ pub extern "system" fn Java_com_shubhattin_lipilekhika_core_NativeLib_transliter
         let options = read_options(env, &option_keys, &option_values)?;
         let from = parse_script(env, &from_script, "from_script")?;
         let to = parse_script(env, &to_script, "to_script")?;
-        if ScriptListEnum::from(from) == ScriptListEnum::from(to) {
-            // a same-script pair gives the text as it is
-            return Ok(text.into_raw());
-        }
-        with_jstring(env, &text, |s| {
-            new_string(
-                env,
-                &lipilekhika::transliterate(s, from, to, options.as_ref()),
-            )
-        })
+        transliterate_jstring(env, text, from, to, options.as_ref())
     })
 }
 
@@ -392,12 +262,7 @@ pub extern "system" fn Java_com_shubhattin_lipilekhika_core_NativeLib_transliter
     run(&mut env, std::ptr::null_mut(), |env| {
         let from = script_from_id(from_id, "from_script")?;
         let to = script_from_id(to_id, "to_script")?;
-        if ScriptListEnum::from(from) == ScriptListEnum::from(to) {
-            return Ok(text.into_raw());
-        }
-        with_jstring(env, &text, |s| {
-            new_string(env, &lipilekhika::transliterate(s, from, to, None))
-        })
+        transliterate_jstring(env, text, from, to, None)
     })
 }
 
@@ -416,15 +281,7 @@ pub extern "system" fn Java_com_shubhattin_lipilekhika_core_NativeLib_transliter
         let options = read_options(env, &option_keys, &option_values)?;
         let from = script_from_id(from_id, "from_script")?;
         let to = script_from_id(to_id, "to_script")?;
-        if ScriptListEnum::from(from) == ScriptListEnum::from(to) {
-            return Ok(text.into_raw());
-        }
-        with_jstring(env, &text, |s| {
-            new_string(
-                env,
-                &lipilekhika::transliterate(s, from, to, options.as_ref()),
-            )
-        })
+        transliterate_jstring(env, text, from, to, options.as_ref())
     })
 }
 

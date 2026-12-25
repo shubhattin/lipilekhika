@@ -8,7 +8,7 @@
 
 import { performance } from 'node:perf_hooks';
 import chalk from 'chalk';
-import { RUNTIME, load_lib, load_transliteration_cases } from './bench_common.mjs';
+import { RUNTIME, load_lib, load_transliteration_cases, warm_up_js } from './bench_common.mjs';
 
 const BULK_SEPARATOR = '\n';
 
@@ -219,7 +219,7 @@ async function main() {
     )
   );
 
-  const { main: lib, node } = await load_lib();
+  const { main: lib, node, typing } = await load_lib();
   const testData = load_transliteration_cases();
   const baseBatches = buildBaseBatches(testData);
   const baseChars = baseBatches.reduce((sum, b) => sum + b.input.length, 0);
@@ -236,7 +236,7 @@ async function main() {
     )
   );
 
-  for (const script of lib.SCRIPT_LIST) await lib.preloadScriptData(script);
+  warm_up_js(lib, typing);
   await analyzeImplementation('JS', lib.transliterate, baseBatches);
 
   await lib.preloadWasm();

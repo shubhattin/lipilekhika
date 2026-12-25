@@ -127,19 +127,22 @@ describe('backends agree on edge inputs', () => {
 
   it('every backend takes an undefined option value as not set', async () => {
     const options = { 'normal_to_all:use_typing_chars': undefined } as never;
-    expect(await transliterate('f', 'Normal', 'Devanagari', options)).toBe('f');
+    expect(transliterate('f', 'Normal', 'Devanagari', options)).toBe('f');
     expect(await transliterate_wasm('f', 'Normal', 'Devanagari', options)).toBe('f');
     expect(await transliterate_node('f', 'Normal', 'Devanagari', options)).toBe('f');
   });
 
   it('every backend rejects an unknown option key', async () => {
     const options = { foo: true } as never;
-    for (const fn of [transliterate, transliterate_wasm, transliterate_node])
-      for (const [from, to] of [
-        ['Normal', 'Devanagari'],
-        ['Hindi', 'Sanskrit']
-      ] as const)
+    for (const [from, to] of [
+      ['Normal', 'Devanagari'],
+      ['Hindi', 'Sanskrit']
+    ] as const) {
+      // the pure JS `transliterate` is synchronous: it throws
+      expect(() => transliterate('k', from, to, options)).toThrow('unknown trans_options key: foo');
+      for (const fn of [transliterate_wasm, transliterate_node])
         await expect(fn('k', from, to, options)).rejects.toThrow('unknown trans_options key: foo');
+    }
   });
 });
 
@@ -159,7 +162,7 @@ describe('node binding typing matches the TS typing diffs (#155)', () => {
           const options = test.options ?? undefined;
           const ctx = createTypingContext(script, options);
           const ctx_ts = createTypingContextTs(script, options);
-          await Promise.all([ctx.ready, ctx_ts.ready]);
+          await ctx.ready;
           let result = '';
           for (const ch of test.text) {
             const diff = ctx.takeKeyInput(ch);
@@ -235,7 +238,7 @@ describe('node binding typing: auto clear and empty key', () => {
   it('an empty key returns the current context length like the TS context', async () => {
     const ctx = createTypingContext('Devanagari');
     const ctx_ts = createTypingContextTs('Devanagari');
-    await Promise.all([ctx.ready, ctx_ts.ready]);
+    await ctx.ready;
     for (const key of ['k', '', 'a', '']) {
       expect(ctx.takeKeyInput(key), `key ${JSON.stringify(key)}`).toEqual(ctx_ts.takeKeyInput(key));
     }
@@ -277,7 +280,7 @@ describe('wasm binding smoke check', () => {
     it.each(EXAMPLES.batchTransliterate)(
       'returns an array of results for $from -> $to',
       async ({ texts, from, to, outputs }) => {
-        const out_arr = await transliterate(texts, from, to);
+        const out_arr = transliterate(texts, from, to);
         expect(out_arr).toEqual(outputs);
       }
     );
@@ -326,19 +329,19 @@ describe('wasm binding smoke check', () => {
     it('handles strings exceeding stack (>512 UTF-16) and WASM scratch (>64 KiB) buffers', async () => {
       // >512 UTF-16 units with mixed ASCII, Indic, Brahmi (supplementary), and lone surrogates
       const medium = `${'namaste '.repeat(80)}\ud800${'𑀓𑀸'.repeat(40)}\udc00`;
-      const expectedMedium = await transliterate(medium, 'Normal', 'Devanagari');
+      const expectedMedium = transliterate(medium, 'Normal', 'Devanagari');
       expect(await transliterate_node(medium, 'Normal', 'Devanagari')).toBe(expectedMedium);
       expect(await transliterate_wasm(medium, 'Normal', 'Devanagari')).toBe(expectedMedium);
 
       // >64 KiB UTF-8 to exercise the WASM scratch-buffer fallback path
       const huge = 'नमस्ते '.repeat(4000);
-      const expectedHuge = await transliterate(huge, 'Devanagari', 'Telugu');
+      const expectedHuge = transliterate(huge, 'Devanagari', 'Telugu');
       expect(await transliterate_wasm(huge, 'Devanagari', 'Telugu')).toBe(expectedHuge);
       expect(await transliterate_node(huge, 'Devanagari', 'Telugu')).toBe(expectedHuge);
 
       // Pure ASCII output >512 bytes (exercises N-API latin1 path + heap UTF-16 input)
       const longDev = 'नमस्ते '.repeat(120);
-      const expectedAscii = await transliterate(longDev, 'Devanagari', 'Normal');
+      const expectedAscii = transliterate(longDev, 'Devanagari', 'Normal');
       expect(await transliterate_node(longDev, 'Devanagari', 'Normal')).toBe(expectedAscii);
       expect(await transliterate_wasm(longDev, 'Devanagari', 'Normal')).toBe(expectedAscii);
     });
@@ -346,7 +349,7 @@ describe('wasm binding smoke check', () => {
     it('N-API typing matches TS on supplementary, multi-char, and lone-surrogate keys', async () => {
       const ctx = createTypingContext('Devanagari');
       const ctxTs = createTypingContextTs('Devanagari');
-      await Promise.all([ctx.ready, ctxTs.ready]);
+      await ctx.ready;
       for (const key of ['k', 'kh', '\ud800', 'k', '\udc00', '𑀓', 'k', 'a', '']) {
         expect(ctx.takeKeyInput(key), `key ${JSON.stringify(key)}`).toEqual(
           ctxTs.takeKeyInput(key)

@@ -3,13 +3,17 @@
 import init from './pkg/lipilekhika_wasm.js';
 import { createWasmBackend } from './core';
 import type { WasmSource } from '../src/wasm_api';
+import { withCode } from '../src/utils/errors';
 
 let source: WasmSource | null = null;
 
 const backend = createWasmBackend(async () => {
   if (source === null) {
-    throw new Error(
-      "The WASM module is not initialized: call `initWasm(...)` from 'lipilekhika/wasm/slim' first."
+    throw withCode(
+      new Error(
+        "The WASM module is not initialized: call `initWasm(...)` from 'lipilekhika/wasm/slim' first."
+      ),
+      'ERR_LIPI_WASM_NOT_INITIALIZED'
     );
   }
   try {
@@ -51,10 +55,13 @@ const isWasmSource = (wasm: unknown) =>
 export function initWasm(wasm: WasmSource): Promise<void> {
   if (!isWasmSource(wasm)) {
     return Promise.reject(
-      new TypeError(
-        'initWasm needs the WASM module: a WebAssembly.Module, its bytes, a Response or a URL ' +
-          '(eg. of the file `lipilekhika/lipilekhika.wasm`), got ' +
-          String(wasm)
+      withCode(
+        new TypeError(
+          'initWasm needs the WASM module: a WebAssembly.Module, its bytes, a Response or a URL ' +
+            '(eg. of the file `lipilekhika/lipilekhika.wasm`), got ' +
+            String(wasm)
+        ),
+        'ERR_LIPI_INVALID_WASM_SOURCE'
       )
     );
   }

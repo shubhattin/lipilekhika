@@ -63,8 +63,8 @@ jobs:
           cd packages/rust
           cargo package -p lipilekhika
 
-  # The committed `src/generated/lipi_data.bin`, `src/scripts.rs` and `src/custom_options.rs`
-  # must match what `bun run make-script-data` generates from the current JS data.
+  # The committed `src/generated/script_data.txt`, `src/scripts.rs`
+  # and `src/custom_options.rs` must match what `bun run make-script-data` generates from the current JS data.
   script-data-in-sync:
     runs-on: ubuntu-latest
     steps:

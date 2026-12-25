@@ -8,23 +8,17 @@ documentation = "https://lipilekhika.in/getting-started/rust"
 keywords = ["indic-scripts", "transliteration"]
 categories = ["text-processing", "localization"]
 
-version = "1.2.0"
+version = "2.0.0"
 edition = "2024"
 rust-version = "1.88"
 # `include` bypasses .gitignore, so list only what the crate needs
-include = ["src/**/*.rs", "src/generated/*.bin", "Cargo.toml", "LICENCE*", "README*"]
+include = ["src/**/*.rs", "src/generated/*.txt", "Cargo.toml", "LICENCE*", "README*"]
 
 
 [dependencies]
 serde = { version = "1.0", default-features = false, features = [
     "derive",
     "alloc",
-] }
-bytemuck = { version = "1.25", default-features = false, features = ["derive"] }
-hashbrown = { version = "0.15", default-features = false, features = [
-    "alloc",
-    "serde",
-    "default-hasher",
 ] }
 foldhash = { version = "0.1", default-features = false }
 indexmap = { version = "2", default-features = false, features = ["serde"] }
@@ -42,6 +36,11 @@ std = []
 
 [dev-dependencies]
 clap = { version = "4.5.54", features = ["derive"] }
+hashbrown = { version = "0.15", default-features = false, features = [
+    "alloc",
+    "serde",
+    "default-hasher",
+] }
 criterion = { version = "0.5.1", default-features = true }
 owo-colors = "4.2.0"
 serde_yaml_ng = "0.10.0"

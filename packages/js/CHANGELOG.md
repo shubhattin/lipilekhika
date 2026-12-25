@@ -1,19 +1,72 @@
 # Changelog
 
-## Unreleased
+## js-lib@2.0.0 (Unreleased)
 
-<!-- TODO before release: document `getScriptInputTexts(script)` in the README and on the docs site (Realtime Typing page) -->
-<!-- TODO before release: remove the "next release" notes (README, docs site getting-started/javascript.mdx) -->
+### Embedded script data, synchronous pure JS API (breaking)
 
-- New `preloadAllScriptData()`: preloads all supported script data and shared typing maps in parallel upfront to eliminate lazy-loading latency for subsequent transliteration and typing calls
-- Smaller WASM bundle and JS script data: `lipilekhika.wasm` reduced from `365 KB` → `188 KB` raw (`96.6 KB` → `74.0 KB` gzip, −48% raw / −23% gzip) via compact `lipi_data.bin` v4 (`225.8 → 81.8 KiB`) and WASM code-size optimizations; compact JS script data schema with deduplicated lazy-loaded shared typing maps (~62 KB raw total across all 24 scripts + 7 typing maps, npm tarball `~928 → ~809 KB`), with identical runtime performance
-- **Breaking:** the internal `ScriptData` object shape returned by `preloadScriptData` changed to the compact tuple schema (`list` removed; `krama_text_arr`, `text_to_krama_map`, and `custom_script_chars_arr` use compact tuple entries). Call `preloadScriptData` / `preloadAllScriptData` only to warm caches rather than reading internal fields
-- New `getScriptInputTexts(script)`: every text a script reads, with the other spellings of its letters (ITRANS `R^i` for `RRi`)
+All script data is now bundled in every build (ESM, CommonJS, and UMD), and the pure JS API is synchronous. Previously, data was loaded per script on first use via dynamic JSON chunk imports in ESM/CommonJS, or via `fetch` from jsDelivr per script (and per shared typing map) in the UMD build.
+
+- **Breaking:** `transliterate`, `getAllOptions`, and `getSchwaStatusForScript` (`lipilekhika` and the UMD global), along with `getScriptKramaData`, `getScriptInputTexts`, and `getScriptTypingDataMap` (`lipilekhika/typing`), now return values directly instead of promises: `transliterate(text, from, to, options?)` returns `string` / `string[]`, `getAllOptions` returns `CustomOptionList[]`, and `getSchwaStatusForScript` returns `boolean | null`. Errors (invalid script name, text, or option) are thrown synchronously rather than returned as rejected promises
+- **Breaking:** `preloadScriptData` and `preloadAllScriptData` have been removed since there is nothing left to preload. (`preloadAllScriptData` was never released; `preloadScriptData` previously returned the internal script data)
+- **Breaking:** `handleTypingBeforeInputEvent` and the deprecated `handleTypingInputEvent` now return `void` instead of a promise—each key is transliterated synchronously within its event, with no microtask in between
+- `createTypingContext` (`lipilekhika/typing`) prepares the script data, typing map, rules, and lookup tables on creation, so `takeKeyInput` works immediately. `ctx.ready` is deprecated and is now an already-resolved promise, kept so `await ctx.ready` (and code shared with `lipilekhika/node`'s N-API context, which still loads its native binding asynchronously) continues to work
+- Browser typing helpers: removed the buffering logic for keys typed before script data finished loading (which previously let the browser insert them and transliterated them afterward), since contexts are now ready immediately. React controlled inputs no longer need an `onChange` handler for that path
+- UMD (`dist/lipilekhika.umd.js`): now standalone and works offline with no jsDelivr requests (`dist/umd_json/` has been removed from the package). Bundle size with all 24 scripts and 7 shared typing maps: `51.2` → `49.9 KiB` raw, `16.6` → `19.4 KiB` gzip, `14.8` → `16.9 KiB` brotli
+- ESM / CommonJS: consolidated into a single module containing compact data for all scripts instead of separate per-script and typing-map chunks (npm tarball: `143` → `50` files, `789.7` → `751 KiB`, both measured with one native binary). `lipilekhika` (`dist/esm/index.mjs` and its static imports): `58.1` → `74.7 KiB` raw, `13.9` → `19.1 KiB` brotli. Neither `lipilekhika/node` (unless its opt-in JS fallback is used) nor the WASM entrypoints bundle this data
+- Each script's data is stored in a compact encoded form (Brahmic block-offset ASCII, derived krama metadata and trie continuations, delta-encoded shared typing maps) and decoded lazily on first use when its lookup tables are built—unused scripts cost no startup time or memory. Cold start (Node.js 26, median of 15): importing the package `~4.5 ms`, first `transliterate` `~1.7 ms`, loading all 24 scripts `~5.1 ms` (`~6.0 MB` heap)
+- Slightly faster pure JS transliteration and typing without per-call promise overhead (mitata, Node.js 26): all transliteration cases `39.5` → `38.0 ms` (−3.8%), typing emulation `336.9` → `329.9 ms` (−2.1%), typing cases `0.87` → `0.80 ms` (−8%)
+- Unchanged (still async): `transliterate_wasm`, `preloadWasm` (`lipilekhika`, `lipilekhika/wasm`), `initWasm` (`lipilekhika/wasm/slim`), and `lipilekhika/node` (`transliterate_node`, `preloadNode`, `isNativeAvailable`, and its `createTypingContext` with `ready`)
+
+### Effect: `lipilekhika/effect`
+
+Adds an optional [Effect](https://effect.website) v4 API with typed errors across `lipilekhika/effect`, `lipilekhika/effect/typing`, `lipilekhika/effect/wasm`, `lipilekhika/effect/wasm/slim`, and `lipilekhika/effect/node` (ESM only, matching `effect`). Requires `effect` v4 as an optional peer dependency (declared as `*` so projects on `effect` v3 can still install `lipilekhika`; importing `lipilekhika/effect` under v3 throws an error noting that v4 is required). `effect` is not installed by default, and no other entrypoint imports it or its types.
+
+- `transliterate`, `getAllOptions`, `getSchwaStatusForScript`, the `lipilekhika/typing` data lookups (`getScriptInputTexts`, `getScriptKramaData`, `getScriptTypingDataMap`), `transliterate_wasm` / `preloadWasm` / `initWasm`, and `transliterate_node` / `preloadNode` each return an `Effect` that executes when run, preserving input/output types (`string` / `string[]` and script names)
+- Typed errors (`Data.TaggedError`): `InvalidScriptError` (`script`), `InvalidTextError`, `InvalidOptionsError` (`key`), `WasmLoadError`, `WasmNotInitializedError`, and `NativeLoadError` (`reason`, `binary`). Any other unexpected thrown error (a bug) is surfaced as a defect
+- `Transliterator` service with swappable engine layers: `PureJsLayer`, `WasmLayer`, `WasmSlimLayer(source)`, and `NodeLayer` (WASM and native bindings load during layer construction, failing with their typed error; when JS fallback is enabled and no native binary is available, `NodeLayer` uses the pure JS engine). `lipilekhika/effect/node` also exports `setNativeFallback` and `isNativeAvailable`
+- The typing context (`createTypingContext` and browser input event handlers) has no Effect wrapper, as it is synchronous, stateful UI code
+
+### Error codes
+
+Every error thrown for an invalid argument or a module load failure now carries a `code` property (`LipiErrorCode`, exported from `lipilekhika` and all sub-entrypoints): `ERR_LIPI_INVALID_SCRIPT` (with `script`), `ERR_LIPI_INVALID_TEXT`, `ERR_LIPI_INVALID_OPTIONS` (with `key`), `ERR_LIPI_INVALID_WASM_SOURCE`, `ERR_LIPI_WASM_NOT_INITIALIZED`, and `ERR_LIPI_NATIVE_LOAD`. Any other failure while loading the native binding (e.g., Deno's `NotCapable` without permissions) is also wrapped as `ERR_LIPI_NATIVE_LOAD` with the original error as `cause`. If importing the embedded WASM chunk (`transliterate_wasm` from `lipilekhika`) fails, the next call retries it. Error classes and messages are unchanged, and the added properties are non-enumerable so existing error equality checks (e.g., `toThrow(new TypeError(message))`) continue to pass.
+
+### Migrating from 1.x
+
+```ts
+// 1.x
+const out = await transliterate('namaste', 'Normal', 'Devanagari');
+transliterate('rAma', 'Normal', 'Telugu').then((text) => show(text));
+await preloadScriptData('Devanagari');
+const ctx = createTypingContext('Telugu');
+await ctx.ready;
+
+// 2.0
+const out = transliterate('namaste', 'Normal', 'Devanagari'); // `await` still works, but is no longer needed
+show(transliterate('rAma', 'Normal', 'Telugu')); // `.then` will not work (no promise returned)
+// preloadScriptData: remove the call
+const ctx = createTypingContext('Telugu'); // ready immediately; `ctx.ready` is not needed
+```
+
+- `await` on the now-synchronous functions still works, but `.then(...)` / `.catch(...)` will not (no promise is returned): use the return value directly and handle errors with `try` / `catch`
+- Remove calls to `preloadScriptData` and `preloadAllScriptData`
+- `await ctx.ready` can be removed or left in place (it is deprecated but still resolves)
+- The UMD build requires no network access, so a Content Security Policy no longer needs `connect-src https://cdn.jsdelivr.net` for it
+
+### Other changes
+
+- Pure JS transliteration takes less than half the time and typing too (mitata, vs. the start of 2.0 development after [#255](https://github.com/shubhattin/lipilekhika/pull/255)): all transliteration cases `40.9` → `14.7 ms` on Node.js and `39.8` → `13.9 ms` on Bun, typing emulation `343.9` → `123.8 ms` and `334.5` → `157.1 ms`. The usual characters of a script are read through one table with everything there is to know about each, the output is written to one reused UTF-16 array, and a typed key transliterates only the last part of the word. The core is one engine for everything (a general step and a loop for the usual characters), 2,000 lines instead of 2,800 ([#265](https://github.com/shubhattin/lipilekhika/pull/265))
+- Smaller JS bundle: UMD `66.5` → `43.0 KiB` raw, `23.0` → `16.8 KiB` gzip, with the data of all scripts
+- `lipilekhika.wasm` is much smaller and faster: `187.6` → `58.7 KiB` raw, `75.0` → `26.5 KiB` gzip (the embedded base64 module `251` → `79 KiB` raw), all transliteration cases `26.3` → `10.1 ms` on Node.js, first call `3.8` → `1.8 ms`. It embeds compact script data that is decoded per script on first use, and reads and writes the UTF-16 of the JS strings instead of converting them to UTF-8 and back
+- `lipilekhika/node`: transliteration `17.6` → `7.2 ms`, typing `142.7` → `86.9 ms` on Node.js (Bun: `21.0` → `10.2 ms`, `172` → `156 ms`), from the faster Rust core, UTF-16 without conversion, and a typing key that returns its result through one shared array
+- Fix: the option `brahmic_to_brahmic:replace_pancham_varga_varna_with_anusvAra` also applies right after a superscript of Tamil-Extended (Sinhala `ඛඦ`)
+- Fix: typing `AUM` inside a word into Harvard-Kyoto, ITRANS, IAST or SLP1 after a key like `l`, `Th` or `bh` no longer gives ॐ: `lAUM` -> `lAUM` / `lāūṃ` (was `lOM` / `loṃ`), as when transliterating ([#267](https://github.com/shubhattin/lipilekhika/issues/267))
+- Smaller WASM bundle and JS script data: `lipilekhika.wasm` reduced from `365 KB` → `188 KB` raw (`96.6 KB` → `74.0 KB` gzip, −48% raw / −23% gzip) via more compact script data and WASM code-size optimizations; compact JS script data schema with deduplicated shared typing maps (~62 KB raw total across all 24 scripts + 7 typing maps), with identical runtime performance
+- New `getScriptInputTexts(script)`: returns every input token a script recognizes, including alternate spellings (e.g., ITRANS `R^i` for `RRi`)
 - Faster pure JS transliteration (~4.2× on Node.js, 198 → 47.2 ms; ~2.7× on Bun, 130 → 48.9 ms) and typing (~5.0× on Node.js, 1715 → 343 ms; ~3.8× on Bun, 1254 → 328 ms) with 70–88% lower GC allocations, plus faster Rust-backed WASM (~1.5–1.9×) and N-API (~1.5×) bindings ([#247](https://github.com/shubhattin/lipilekhika/pull/247))
 - Faster `lipilekhika/node` (N-API) and `lipilekhika/wasm` bindings via UTF-16/Latin-1 stack-buffered N-API transcoding, integer script-ID dispatch, codepoint typing, reused WASM scratch buffers with `wasm-opt -O3`, and LLVM PGO release binaries: N-API Node transliteration `36.4 → 17.5 ms` (~2.1×), typing `326 → 166 ms` (~2.0×); WASM Node `35.0 → 26.0 ms` (~1.35×, ~4.8× less GC); N-API Bun `30.2 → 21.1 ms` translit / `350 → 194 ms` typing ([#249](https://github.com/shubhattin/lipilekhika/pull/249))
-- Fix: the native binaries of `lipilekhika/node` are found by file tracers again (`@vercel/nft`: Vercel, SvelteKit's `adapter-vercel`; Nitro / Nuxt, Netlify Functions), for `import` and, for the first time, `require`. Since 1.0.14 the path of `dist/native` was computed on first use, which they can not evaluate, so deployments had no binary and `transliterate_node` threw `Missing native Lipilekhika binary`. Each build now has it as a plain expression; importing either build still never throws, also when a bundler writes the ESM build as CommonJS or the CommonJS build as an ES module. Next.js needs `serverExternalPackages` + `outputFileTracingIncludes` (it bundles the package into its server code): see [Bundlers and Serverless](https://lipilekhika.in/getting-started/javascript/#bundlers-and-serverless)
-- Fix: `lipilekhika/node` bundled by webpack could not load the native binary, not even from `LIPILEKHIKA_NATIVE_LIBRARY_PATH` (webpack replaces its `createRequire` call): it is now loaded with `process.dlopen` there
-- New opt-in JS fallback for `transliterate_node` (`lipilekhika/node`): `setNativeFallback('js')` or `LIPILEKHIKA_NATIVE_FALLBACK=js` uses the pure JS engine (slower) when the native binary can not be loaded, with one short warning per process naming the binary and the fix; the default still throws. New `isNativeAvailable()`. The env vars are read only where `process.env` can be read (a runtime without it gets the normal error, not a `ReferenceError`). The load errors link to the new docs on deploying the native module: [Bundlers and Serverless](https://lipilekhika.in/getting-started/javascript/#bundlers-and-serverless) (Vercel, Next.js, Nitro, Netlify, bundlers, Cloudflare)
+- Fix: `lipilekhika/node` native binaries are detected by file tracers again (`@vercel/nft` for Vercel and SvelteKit's `adapter-vercel`, plus Nitro/Nuxt and Netlify Functions) for both `import` and, for the first time, `require`. Since 1.0.14, the `dist/native` path was computed lazily on first use, preventing tracers from statically evaluating it and causing deployments to fail with `Missing native Lipilekhika binary`. Both builds now express the path statically while still never throwing on import (even when a bundler converts ESM to CommonJS or vice versa). Next.js still requires `serverExternalPackages` + `outputFileTracingIncludes` because it bundles the package into server code—see [Bundlers and Serverless](https://lipilekhika.in/getting-started/javascript/#bundlers-and-serverless)
+- Fix: `lipilekhika/node` bundled with webpack could not load the native binary—even via `LIPILEKHIKA_NATIVE_LIBRARY_PATH`—because webpack replaces `createRequire`; it now falls back to `process.dlopen` in that environment
+- New opt-in JS fallback for `transliterate_node` (`lipilekhika/node`): `setNativeFallback('js')` or `LIPILEKHIKA_NATIVE_FALLBACK=js` falls back to the slower pure JS engine when the native binary cannot be loaded, logging one short warning per process with the binary name and fix (throwing remains the default). Also added `isNativeAvailable()`. Environment variables are read only when `process.env` is accessible (avoiding `ReferenceError` in runtimes without it), and load errors now link to [Bundlers and Serverless](https://lipilekhika.in/getting-started/javascript/#bundlers-and-serverless) (Vercel, Next.js, Nitro, Netlify, bundlers, Cloudflare)
 
 ## js-lib@1.1.0
 
