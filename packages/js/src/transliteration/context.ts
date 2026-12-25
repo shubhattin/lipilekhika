@@ -15,11 +15,12 @@ import {
   ends_with_vyanjana_matra,
   is_superscript,
   is_vedic_svara,
+  krama_text,
   push_item,
   KIND_MASK,
   MAX_PREV_ITEMS
 } from './helpers';
-import { ROOM, make_room, output, put_text } from './output_buffer';
+import { output, put_text } from './output_buffer';
 
 // How the items read before (`prev_items`) are used, from the types of the two scripts
 /** brahmic -> brahmic, or other -> other without typing: not at all */
@@ -116,17 +117,6 @@ export function clear_context(ctx: Ctx) {
   ctx.prev_count = 0;
 }
 
-/** The text of the krama `index`, nothing if there is none (`-1`) */
-export function put_krama({ krama_units, krama_lengths }: ScriptData, index: number) {
-  if (index < 0) return;
-  const length = krama_lengths[index];
-  if (output.pieces !== null && length > 0) output.pieces.push(output.at);
-  make_room(2 * ROOM);
-  const { units, at } = output;
-  for (let i = 0; i < length; i++) units[at + i] = krama_units[(index << 3) + i];
-  output.at = at + length;
-}
-
 /** The output ends with a Tamil-Extended superscript: a mAtrA, halant or Vedic svara written next
  * goes before it */
 export const is_after_superscript = (to: ScriptData): boolean =>
@@ -191,7 +181,7 @@ export function join(
     const after_vyanjana = (prev_items & KIND_MASK) === LIST_KIND_VYANJANA;
     is_written = after_vyanjana && (kind === LIST_KIND_MATRA || kind === LIST_KIND_SVARA);
     if (is_written) {
-      if (kind === LIST_KIND_SVARA) put_krama(to, matra);
+      if (kind === LIST_KIND_SVARA) put_text(krama_text(to, matra));
       else put_text(text);
     } else if (
       ctx.include_inherent_vowel

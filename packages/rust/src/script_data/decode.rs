@@ -37,10 +37,10 @@ fn items(text: &'static str, separator: char) -> impl Iterator<Item = &'static s
     text.split(separator).filter(move |_| !text.is_empty())
 }
 
-/// The first `N` fields of a record, a missing one is empty
-fn fields<const N: usize>(text: &'static str, separator: char) -> [&'static str; N] {
-    let mut fields = text.splitn(N, separator);
-    [(); N].map(|_| fields.next().unwrap_or_default())
+/// The fields of a record (at most 5), a missing one is empty
+fn fields(text: &'static str, separator: char) -> [&'static str; 5] {
+    let mut fields = text.split(separator);
+    [(); 5].map(|_| fields.next().unwrap_or_default())
 }
 
 /// The list of one krama, empty if there is none (`-1`)
@@ -156,7 +156,7 @@ fn has(entries: &Entries, text: &str) -> bool {
 /// Adds `text:krama/krama:kind:custom,...`, the parts after the text may be missing or empty
 fn read_entries(entries: &mut Entries, text: &'static str, block: u32) {
     for item in items(text, ',') {
-        let [text, krama, kind, custom] = fields(item, ':');
+        let [text, krama, kind, custom, _] = fields(item, ':');
         let entry = Entry {
             text: decode(text, block),
             krama: kramas(krama),
@@ -284,7 +284,7 @@ fn read_script(index: usize) -> ScriptData {
     for (i, &text) in krama_texts.iter().enumerate() {
         // (Tamil ரு is ர + ு, not the vocalic r)
         let is_read = matches!(flags, "0" | "1" | "2") || !KRAMA_VOCALIC.contains(&i);
-        if is_read && text.chars().count() > 1 && !has(&entries, text) {
+        if is_read && text.chars().nth(1).is_some() && !has(&entries, text) {
             add(&mut entries, text);
         }
     }
@@ -359,7 +359,7 @@ pub fn get_script_data(script: ScriptListEnum) -> &'static ScriptData {
 
 /// `parent entries customs`: the entries are the ones that differ from the typing map `parent`
 fn read_typing_entries(entries: &mut Entries, index: usize) {
-    let [parent, own, _] = fields(line(FIRST_TYPING_MAP + index), ' ');
+    let [parent, own, ..] = fields(line(FIRST_TYPING_MAP + index), ' ');
     if let Ok(parent) = parent.parse() {
         read_typing_entries(entries, parent);
     }
@@ -377,9 +377,9 @@ pub fn get_typing_map(script_data: &ScriptData) -> &'static TypingMap {
         let mut customs = Vec::new();
         if let Some(index) = index {
             read_typing_entries(&mut entries, index);
-            let [_, _, custom_chars] = fields(line(FIRST_TYPING_MAP + index), ' ');
+            let [_, _, custom_chars, ..] = fields(line(FIRST_TYPING_MAP + index), ' ');
             for item in items(custom_chars, ',') {
-                let [text, key, kind] = fields(item, ':');
+                let [text, key, kind, ..] = fields(item, ':');
                 customs.push(CustomChar {
                     text,
                     kind: kind_of(kind),
@@ -440,14 +440,14 @@ pub fn get_custom_options() -> &'static [CustomOptionInfo] {
     static OPTIONS: OnceBox<Vec<CustomOptionInfo>> = OnceBox::new();
     OPTIONS.get_or_init(|| {
         let options = (0..CustomOptions::KEYS.len()).map(|i| {
-            let [from, to, rules] = fields(line(FIRST_OPTION + i), ' ');
+            let [from, to, rules, ..] = fields(line(FIRST_OPTION + i), ' ');
             let rules = items(rules, ';').map(|rule| match fields(rule, ':') {
-                ["prev", prev, following, replace_with] => Rule::ReplacePrevKramaKeys {
+                ["prev", prev, following, replace_with, _] => Rule::ReplacePrevKramaKeys {
                     prev: kramas(prev),
                     following: kramas(following),
                     replace_with: kramas(replace_with),
                 },
-                [_, to_replace, replace_with, replace_text] => Rule::DirectReplace {
+                [_, to_replace, replace_with, replace_text, _] => Rule::DirectReplace {
                     to_replace: kramas(to_replace),
                     replace_with: kramas(replace_with),
                     replace_text,

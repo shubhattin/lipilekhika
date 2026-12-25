@@ -61,19 +61,19 @@ Benchmarks on the shared [`test_data`](./test_data) corpus. **Speed** is how man
 
 | Implementation          | Time (ms) |      Speed |
 | ----------------------- | --------: | ---------: |
-| **Rust**, multi-thread  |       1.4 | **11.47×** |
-| Go, multi-thread        |       2.6 |      6.18× |
-| **Rust**                |       5.2 |  **3.04×** |
-| N-API ¹², Node.js       |       7.2 |      2.20× |
-| Kotlin ¹, JVM/JNI       |       7.6 |      2.08× |
-| Go                      |       8.8 |      1.80× |
-| Python ¹²               |       9.0 |      1.77× |
-| Dart ¹, FFI             |       9.8 |      1.63× |
-| WebAssembly ¹, Node.js  |      10.1 |      1.57× |
-| N-API ¹², Bun           |      10.2 |      1.56× |
-| WebAssembly ¹, Bun      |      11.5 |      1.38× |
-| JavaScript, Bun         |      13.9 |      1.14× |
-| **JavaScript**, Node.js |      15.9 |      1.00× |
+| **Rust**, multi-thread  |       1.4 | **10.63×** |
+| Go, multi-thread        |       2.6 |      5.73× |
+| **Rust**                |       5.2 |  **2.83×** |
+| N-API ¹², Node.js       |       7.2 |      2.04× |
+| Kotlin ¹, JVM/JNI       |       7.6 |      1.93× |
+| Go                      |       8.8 |      1.67× |
+| Python ¹²               |       9.0 |      1.64× |
+| Dart ¹, FFI             |       9.8 |      1.51× |
+| WebAssembly ¹, Node.js  |      10.1 |      1.46× |
+| N-API ¹², Bun           |      10.2 |      1.44× |
+| WebAssembly ¹, Bun      |      11.5 |      1.28× |
+| JavaScript, Bun         |      13.9 |      1.06× |
+| **JavaScript**, Node.js |      14.7 |      1.00× |
 
 **Typing** (the 4,010 `Normal` cases, typed key by key)
 

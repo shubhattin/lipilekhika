@@ -3,7 +3,7 @@
 Benchmarks, latency distributions (`p75` / `p99`), memory, load time and package sizes, and how the engines work, for Lipi Lekhika's three independent core engines (**Rust**, **Go**, **JavaScript/TypeScript**) and the Rust-backed bindings (**Python**, **WASM**, **N-API**, **Kotlin**, **Dart**).
 
 > **Benchmark machine:** Intel Core i5-12450H (12 threads, up to 4.40 GHz, x86_64 Linux)  
-> **Corpus:** Shared [`test_data`](./../test_data) suite: **9,778** transliteration cases (~2.41 MB UTF-8 input, median 228 B/case), **4,010** `Normal → others` key-by-key typing cases (~750k keystrokes), and **77** targeted typing cases.  
+> **Corpus:** Shared [`test_data`](./../test_data) suite: **9,778** transliteration cases (~2.41 MB UTF-8 input, median 228 B/case), **4,010** `Normal → others` key-by-key typing cases (~539k keystrokes), and **77** targeted typing cases.  
 > **How to reproduce:** See [CONTRIBUTING.md#benchmarks](../CONTRIBUTING.md#benchmarks).  
 > **Measuring small differences:** Rust timings move by up to ~3% with code layout alone (where the linker happens to place the hot loops), so confirm a gap of a few percent with cycle counts on a fixed workload (`perf stat -e cycles:u`), and compare more than one build.
 
@@ -29,13 +29,13 @@ All rows are standard release builds. The shipped N-API and Python binaries are 
 | **N-API, Bun** *(Rust)* | **10.2 ms** | ~235 MB/s | mitata avg |
 | **WASM, Bun** *(Rust)* | **11.5 ms** | ~210 MB/s | mitata avg |
 | **JavaScript, Bun** | **13.9 ms** | ~173 MB/s | mitata avg |
-| **JavaScript, Node.js** | **15.9 ms** | ~152 MB/s | mitata avg |
+| **JavaScript, Node.js** | **14.7 ms** | ~164 MB/s | mitata avg |
 
-### Key-by-Key Typing (4,010 `Normal` cases, ~750k keystrokes)
+### Key-by-Key Typing (4,010 `Normal` cases, ~539k keystrokes)
 
 | Implementation | Time | Notes |
 |---|---:|---|
-| **Rust** | **21.6 ms** | Criterion mean (~29 ns/keystroke) |
+| **Rust** | **21.6 ms** | Criterion mean (~40 ns/keystroke) |
 | **Go** | **51.3 ms** | `testing.B` avg |
 | **Kotlin** *(Rust/JNI, JVM)* | **81.8 ms** | JUnit avg (10 passes, min `77.7 ms`) |
 | **N-API, Node.js** *(Rust)* | **86.9 ms** | mitata avg |
@@ -45,7 +45,7 @@ All rows are standard release builds. The shipped N-API and Python binaries are 
 | **N-API, Bun** *(Rust)* | **156.2 ms** | mitata avg |
 | **JavaScript, Bun** | **157.1 ms** | mitata avg |
 
-**Which JS engine to use:** pure JS is synchronous, has nothing to load and is the smallest, so it is the default choice, and at 150–170 MB/s fast enough for almost everything. For more, N-API is the fastest on Node.js (about 2.2× JS on transliteration, 1.4× on typing). WASM is about 1.6× JS on Node.js, and 1.2× on Bun and in browsers, where the strings are copied in a slower way (no `Buffer`).
+**Which JS engine to use:** pure JS is synchronous, has nothing to load and is the smallest, so it is the default choice, and at 165–175 MB/s fast enough for almost everything. For more, N-API is the fastest on Node.js (about 2× JS on transliteration, 1.4× on typing). WASM is about 1.5× JS on Node.js, and 1.2× on Bun and in browsers, where the strings are copied in a slower way (no `Buffer`).
 
 ---
 
@@ -65,7 +65,7 @@ All rows are standard release builds. The shipped N-API and Python binaries are 
 | N-API, Bun (mitata) | 10.2 ms | — | 10.48 ms | — | |
 | WASM, Bun (mitata) | 11.5 ms | — | 11.69 ms | — | |
 | JS, Bun (mitata) | 13.9 ms | — | 14.07 ms | — | |
-| JS, Node.js (mitata) | 15.9 ms | — | 15.95 ms | — | |
+| JS, Node.js (mitata) | 14.7 ms | — | 14.85 ms | — | |
 
 ### Typing (`typing_emulation_normal_to_others` & `typing_cases`)
 
@@ -89,12 +89,12 @@ The corpus by workload: the best pass of 60–100 per category, standard release
 
 | Category | Cases (UTF-8) | Rust | Go | JS Node | JS Bun | WASM Node | N-API Node |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **Brahmic → Brahmic** | 3,946 (1,279 KB) | **1.44 ms** (888 MB/s) | 2.10 ms | 4.05 ms | 3.30 ms | 3.13 ms | 2.20 ms |
-| **Other → Brahmic** | 3,601 (508 KB) | **2.51 ms** (202 MB/s) | 3.43 ms | 5.47 ms | 4.87 ms | 4.52 ms | 3.22 ms |
+| **Brahmic → Brahmic** | 3,946 (1,279 KB) | **1.44 ms** (888 MB/s) | 2.10 ms | 3.79 ms | 3.30 ms | 3.13 ms | 2.20 ms |
+| **Other → Brahmic** | 3,601 (508 KB) | **2.51 ms** (202 MB/s) | 3.43 ms | 5.39 ms | 4.87 ms | 4.52 ms | 3.22 ms |
 | **Brahmic → Other** | 1,526 (494 KB) | **0.70 ms** (706 MB/s) | 1.03 ms | 2.16 ms | 1.78 ms | 1.52 ms | 1.03 ms |
-| **Other → Other** | 226 (31 KB) | **0.12 ms** (250 MB/s) | 0.23 ms | 0.28 ms | 0.24 ms | 0.21 ms | 0.15 ms |
-| **Tamil-Extended** *(from or to)* | 448 (100 KB) | **0.47 ms** (211 MB/s) | 0.85 ms | 1.04 ms | 0.98 ms | 0.81 ms | 0.61 ms |
-| **Custom options** | 31 (0.8 KB) | **0.04 ms** (20 MB/s) | 0.06 ms | 0.18 ms | 0.17 ms | 0.04 ms | 0.05 ms |
+| **Other → Other** | 226 (31 KB) | **0.12 ms** (250 MB/s) | 0.23 ms | 0.26 ms | 0.24 ms | 0.21 ms | 0.15 ms |
+| **Tamil-Extended** *(from or to)* | 448 (100 KB) | **0.47 ms** (211 MB/s) | 0.85 ms | 1.08 ms | 0.98 ms | 0.81 ms | 0.61 ms |
+| **Custom options** | 31 (0.8 KB) | **0.04 ms** (20 MB/s) | 0.06 ms | 0.16 ms | 0.17 ms | 0.04 ms | 0.05 ms |
 
 - **WASM is ahead of pure JS in every category**, it does not convert the texts to UTF-8 and back. The same calls take 1.3–1.5× as long as through N-API, which also copies both strings.
 - **Tamil-Extended is not a slow case**, although a sign written after a superscript is moved in front of it.
@@ -135,10 +135,10 @@ Gzip is `gzip -9`, brotli `brotli -q 11`, the WASM built by `packages/js/wasm/ge
 | Artifact | Raw | Gzip | Brotli |
 |---|---:|---:|---:|
 | `script_data.txt` (embedded in Rust & Go builds) | **15 KB** | **6 KB** | **5 KB** |
-| **WASM** (`lipilekhika.wasm`) | **70 KB** | **31 KB** | **25 KB** |
-| ↳ code section | 52 KB | | |
+| **WASM** (`lipilekhika.wasm`) | **60 KB** | **27 KB** | **23 KB** |
+| ↳ code section | 42 KB | | |
 | ↳ data section (mostly `script_data.txt`) | 18 KB | | |
-| WASM as base64 in the npm package (`bind-*.js`) | **95 KB** | **42 KB** | **36 KB** |
+| WASM as base64 in the npm package (`bind-*.js`) | **81 KB** | **37 KB** | **32 KB** |
 | **UMD bundle** (`lipilekhika.umd.js`, with the data of all scripts) | **44 KB** | **17 KB** | **15 KB** |
 | ↳ JS script data (24 scripts + 7 shared typing maps) | 16 KB | 6 KB | 5 KB |
 | N-API `.node` (linux-x64, stripped) | **756 KB** | **308 KB** | 257 KB |
@@ -147,8 +147,8 @@ Gzip is `gzip -9`, brotli `brotli -q 11`, the WASM built by `packages/js/wasm/ge
 | Native Rust binary (stripped, minimal program) | 372 KB | | |
 | Native Go binary (stripped, minimal program) | **1.74 MB** | | |
 
-- **What keeps the WASM small:** the compact script data, `no_std` with a 1 KB allocator and a panic handler that traps (no formatting), and one entry that takes numbers (the texts go through two buffers). It is compiled with `opt-level = 2` + `wasm-opt -O3`: `"z"` is 51 KB (24 KB gzipped) and about 10% slower on V8, 5% on JavaScriptCore.
-- **Prefer the `.wasm` file to the base64 copy where you can.** It is 31 KB gzipped instead of 42 KB, cached on its own and compiled while it downloads. `lipilekhika/wasm` picks it automatically in browsers, Workers and Edge (see the WASM docs).
+- **What keeps the WASM small:** the compact script data, `no_std` with a 1 KB allocator and a panic handler that traps (no formatting), and one entry that takes numbers (the texts go through two buffers). It is compiled with `opt-level = 2` + `wasm-opt -O3`, and inlines less than the default of that level (`inline-threshold=100` in `gen_wasm.sh`: 7 KB smaller at the same speed). `"z"` is 51 KB (24 KB gzipped) and about 9% slower on V8 and JavaScriptCore.
+- **Prefer the `.wasm` file to the base64 copy where you can.** It is 27 KB gzipped instead of 37 KB, cached on its own and compiled while it downloads. `lipilekhika/wasm` picks it automatically in browsers, Workers and Edge (see the WASM docs).
 
 ---
 
@@ -177,6 +177,7 @@ What makes them fast (in brackets what each gave when it was added):
 - **Rust and Go:** in the loop the output is a pointer and a length in registers (a `&mut String` that is passed to a call has to live in memory). Room for the texts of a character is there at its start, each text is then one 8-byte store (16 bytes in UTF-16), of which only the length of the text is kept. A halant or inherent vowel that depends on the item before is always stored, only the length added for it depends on the condition: branch misses in Rust went down to 40% of what they were.
 - **JS:** the units are written to one `Uint16Array` that every call reuses, made into a string once at the end (`Buffer.toString('utf16le')` in Node.js / Bun / Deno, `TextDecoder`, or `String.fromCharCode` for short texts). `out += piece` makes a rope node per piece, and the engine walks all of them when the string is first read.
 - **JS, what V8 needs to keep the loop in registers:** the constants of the loop are literals or locals (a module variable that the bundler did not inline is a memory load, and makes the values computed with it tagged), and the array is a `const` of the loop, which grows outside of it.
+- **JS, what V8 needs to check an array only once:** in a loop it checks the type of a typed array and loads its address and length on every use, unless the array was used before the loop. The loop has few arrays (a longer text of the map has an item in the same table as the characters, a krama is one number of two units), and each is read once before it. That is 5–13% of the time on Node.js.
 - **JS, the kinds of strings of V8:** a string can be flat, a slice or a concatenation, of one or two bytes per unit, and `text.charCodeAt` is no longer inlined where it saw more than four of them. The loop takes the function from a literal (`''.charCodeAt.call(text, i)`), which was 25% of the time for texts that are slices of a file.
 
 ### UTF-8 and UTF-16 From One Source (Rust)
@@ -202,7 +203,7 @@ Typing used to transliterate the whole pending word again on every key, so a wor
 
 ### FFI & Binding Layer
 
-The Rust core takes only ~5.2 ms on the whole corpus (`0.53 µs` per text) and `29 ns` per key, so what a binding adds matters as much as the engine: it is still 2 ms (N-API on Node.js) to 4 ms (Python, Dart) of a pass, and most of the time of a key. Every binding works with the UTF-16 texts of the engine:
+The Rust core takes only ~5.2 ms on the whole corpus (`0.53 µs` per text) and `40 ns` per key, so what a binding adds matters as much as the engine: it is still 2 ms (N-API on Node.js) to 4 ms (Python, Dart) of a pass, and most of the time of a key. Every binding works with the UTF-16 texts of the engine:
 
 - **N-API (`lipilekhika/node`):** Passes integer script IDs instead of script strings, reads and writes the UTF-16 of the JS strings through a stack buffer (`napi_get_value_string_utf16`, `napi_create_string_utf16`, or `…_latin1` for an ASCII result) and batches array inputs in one native call (`transliterateManyById`). A typing key is a `u32` code point. The native side writes its diff (what to delete, and the added text, up to 8 units) to one `Uint32Array` shared by all contexts, and JS makes the string: that is faster than `napi_create_string`. A context is a number, not a class instance: unwrapping an instance (`napi_unwrap`) took longer than the key.
 - **WASM (`lipilekhika/wasm`):** One entry point that takes four numbers (length, script IDs, options). The two texts are UTF-16 buffers in the linear memory. In Node.js, Bun and Deno a `Buffer` over the memory copies the strings (`ucs2Write`, `ucs2Slice`), browsers write the units in a loop and read the result with a `TextDecoder('utf-16le')`. No string conversion of `wasm-bindgen` is used, an array is a call per item.
@@ -235,7 +236,9 @@ The middle one of 3 alternating rounds. Pinned to one core, Node.js has its garb
 - **PGO for WebAssembly:** Cross-target PGO grew `lipilekhika.wasm` by +6 KB raw / +1.5 KB gzip (`369.5 → 375.4 KB`, `98.0 → 99.5 KB`) and slightly slowed median runtime in V8 TurboFan: WASM's structured control flow cannot use hardware block-placement layout the way native x86_64/arm64 binaries do, while aggressive PGO inlining bloated hot functions.
 - **Explicit SIMD (SWAR / SSE2 `movemask`):** Prototyped and benchmarked across 5 variants on the full corpus. Every SIMD cursor variant was **6.5–9% slower** end-to-end: Indic text is 3-byte UTF-8 (so ASCII probes fail on almost every block), 87% of skip/digit characters stand alone, and 99.93% of trie checks have ≤2 targets (nothing to vectorize).
 - **Python:** a free list for `TypingDiff` objects, a cache of the diff strings, and `PyUnicode_DecodeUTF32` for the scripts outside the BMP: no measurable gain, or a slower usual case.
-- **JS: reading the input from a typed array** (`Buffer` / `TextEncoder`) instead of `charCodeAt`: faster on Node.js only for strings which V8 does not have as one piece (slices, concatenations), no gain for the others and on Bun, about 6% slower in browsers.
+- **JS: reading the input from a typed array** (`Buffer` / `TextEncoder`) instead of `charCodeAt`: faster on Node.js only for strings which V8 does not have as one piece (slices, concatenations), no gain for the others and on Bun, about 6% slower in browsers. (The same after the loop got faster.)
+- **Rust: one check for the kramas longer than 8 bytes and the superscripts** in the loop: UTF-8 2–4% faster, UTF-16 (all bindings) 2% slower. `-C target-cpu=native` changes nothing.
+- **WASM SIMD** (`+simd128`, a krama is one 16 byte store): 2% faster on V8, 3% slower on JavaScriptCore, 2 KB more.
 
 ---
 
@@ -255,5 +258,6 @@ The middle one of 3 alternating rounds. Pinned to one core, Node.js has its garb
 | Action tables, smaller WASM and JS bundle | **5.6 ms** *(5.5 PGO)* | **18.1 ms** | **12.0 ms** | One number per character for the usual loops, output in registers (Rust) / one reused UTF-16 array (JS), checkpointed typing in JS (`344 → 148 ms`), Tamil-Extended as a fast path target, WASM `192 → 67 KB` raw / `76 → 31 KB` gz and `26 → 16 ms`, UMD bundle `23.0 → 19.5 KB` gz |
 | UTF-16 engine, direct calls in the bindings, Go fast paths ([#264](https://github.com/shubhattin/lipilekhika/pull/264)) | **5.4 ms** *(5.1 PGO)* | 18.0 ms | **7.3 ms** *(7.0 PGO)* | No UTF-8 conversion for UTF-16 languages: N-API `12.2 → 7.3 ms`, WASM `16.4 → 10.1 ms`, Kotlin `12.6 → 7.9 ms`, Python `10.9 → 9.4 ms`. Dart calls C functions instead of `flutter_rust_bridge` (`38 → 9.8 ms`, typing `773 → 90 ms`), N-API typing `140 → 84 ms`. Go got the action tables and checkpoints: `24.1 → 8.6 ms`, typing `132 → 53 ms` |
 | One engine instead of two, one data format ([#265](https://github.com/shubhattin/lipilekhika/pull/265)) | **5.2 ms** | **15.9 ms** | **7.2 ms** | The core in 6.6k lines instead of 14.2k (Rust, Go, JS), at the same speed: the generic path and the fast paths are one engine (a step and a loop), `script_data.txt` replaces `lipi_data.bin`. Typing resumes after the last token (JS `142 → 124 ms`), UMD bundle `51 → 44 KB`, N-API binary `877 → 756 KB` |
+| Leaner JS loop, smaller WASM | **5.2 ms** | **14.7 ms** | **7.1 ms** | V8 checks the arrays of the JS loop once instead of per character, with fewer tables (`Brahmic → Brahmic` −13%). WASM `70 → 60 KB` raw / `31 → 27 KB` gz: less inlining, UTF-16 characters read without the iterators of `core` (Tamil-Extended also 17% faster in the UTF-16 engine) |
 
 *(Earlier corpus had 8,879 cases vs 9,778 today after adding IAST/ITRANS/HK/SLP1.)*

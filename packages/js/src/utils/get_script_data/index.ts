@@ -33,6 +33,9 @@ const KRAMA_VYANJANA_END = 100;
 /** The vocalic r and l, up to `KRAMA_SVARA_MATRA_END` */
 const KRAMA_VOCALIC_START = 37;
 
+/** In `krama_pairs`: a text of more than two units */
+export const LONG_TEXT = -1;
+
 /** The `LIST_KIND_*` of a krama in every brahmic script (a svara, then its mAtrA) */
 export const brahmic_krama_kind = (krama_index: number): number => {
   if (krama_index >= KRAMA_SVARA_MATRA_START && krama_index <= KRAMA_SVARA_MATRA_END)
@@ -103,11 +106,9 @@ export type ScriptData = {
   krama_texts: string[];
   /** krama text -> index (first index wins) */
   krama_by_text: Map<string, number>;
-  /** The UTF-16 units of the krama texts, 8 per krama (`krama_lengths` of them are used) */
-  krama_units: Uint16Array;
-  krama_lengths: Uint8Array;
-  /** The unit of the krama texts of one unit, `0` for the others */
-  single_units: Uint16Array;
+  /** The krama texts as numbers, the first unit in the low half and the second in the high one.
+   * `LONG_TEXT` for a longer text. */
+  krama_pairs: Int32Array;
   /** `LIST_KIND_*` of each krama (brahmic scripts) */
   krama_kinds: Uint8Array;
   /** The krama of the mAtrA of each svara, `-1` for the others */
@@ -222,16 +223,15 @@ const decode_script_data = (script_name: script_list_type): ScriptData => {
   const krama_texts = decodeBrahmicText(krama_data, base).split(',');
   const krama_by_text = index_by_text(krama_texts);
   const count = krama_texts.length;
-  const krama_units = new Uint16Array(count << 3);
-  const krama_lengths = Uint8Array.from(krama_texts, (text) => text.length);
-  const single_units = new Uint16Array(count);
+  const krama_pairs = Int32Array.from(krama_texts, (text) =>
+    // (the code of a missing unit is NaN, 0 here)
+    text.length > 2 ? LONG_TEXT : text.charCodeAt(0) | (text.charCodeAt(1) << 16)
+  );
   const krama_kinds = new Uint8Array(count);
   const krama_matra_idx = new Int16Array(count).fill(-1);
   const halant = is_brahmic ? krama_texts[KRAMA_HALANT_IDX] : '';
   const nuqta = (is_brahmic && krama_texts[KRAMA_NUQTA_IDX]) || null;
   krama_texts.forEach((text, i) => {
-    for (let j = 0; j < text.length; j++) krama_units[(i << 3) + j] = text.charCodeAt(j);
-    if (text.length === 1) single_units[i] = text.charCodeAt(0);
     if (!is_brahmic) return;
     krama_kinds[i] = brahmic_krama_kind(i);
     // In the canonical layout (`1..=44`), every svara sits at an odd index `i` with its mAtrA at
@@ -291,9 +291,7 @@ const decode_script_data = (script_name: script_list_type): ScriptData => {
       : -1,
     krama_texts,
     krama_by_text,
-    krama_units,
-    krama_lengths,
-    single_units,
+    krama_pairs,
     krama_kinds,
     krama_matra_idx,
     usual_chars: null

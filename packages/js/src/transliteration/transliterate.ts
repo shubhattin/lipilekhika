@@ -24,6 +24,7 @@ import {
   LIST_KIND_MATRA,
   LIST_KIND_NONE,
   LIST_KIND_VYANJANA,
+  LONG_TEXT,
   getScriptData
 } from '../utils/get_script_data';
 import { DIRECT_KRAMA_FLAG, SKIP_CHAR_TAG } from '../utils/get_script_data/char_table';
@@ -35,6 +36,7 @@ import {
   KRAMA_SHIFT,
   NEXT_1_SHIFT,
   NEXT_NO_INDEX,
+  NO_INDEX,
   SLOW,
   TAKES_JOINER,
   index_of,
@@ -49,7 +51,6 @@ import {
   is_after_superscript,
   join,
   move_before_superscript,
-  put_krama,
   MODE_BRAHMIC_TO_OTHER,
   MODE_NONE,
   MODE_OTHER_TO_BRAHMIC,
@@ -63,6 +64,7 @@ import {
   find_krama,
   is_latin_combining_mark,
   is_superscript,
+  krama_text,
   next_text,
   KIND_MASK,
   ZWJ,
@@ -159,14 +161,16 @@ function step(ctx: Ctx) {
     (from.is_tamil_ext && item_text.startsWith(from.halant));
   // To a brahmic script only the start of longer keys with a krama of its own keeps the context
   if (mode === MODE_OTHER_TO_BRAHMIC) has_next &&= has_krama;
-  const { krama_units, krama_lengths } = to;
+  // (only typing uses it)
   const ends_with_superscript =
-    to.is_tamil_ext && is_superscript(krama_units[(last << 3) + krama_lengths[last] - 1]);
+    ctx.typing_mode &&
+    to.is_tamil_ext &&
+    is_superscript(krama_text(to, last).slice(-1).charCodeAt(0));
   const matra = to.krama_matra_idx[first];
   if (!join(ctx, item_text, kind, is_halant, matra, has_next, ends_with_superscript)) {
     const item_start = output.at;
     for (let i = 0; i < krama.length; i++) {
-      put_krama(to, krama[i]);
+      put_text(krama_text(to, krama[i]));
       // The rules see every piece of a match, not only the last: Romanized sh (स्ह) -> ස්‍හ with
       // the Sinhala conjunct ZWJ, Sinhala ඟ (ङ्ग) -> nga, or -> ंग with the anusvAra option
       if (ctx.custom_rules !== null && i < krama.length - 1)
@@ -190,6 +194,9 @@ const needs_joiner = ({ mode, prev_items }: Ctx): boolean =>
  * Key V8 / JIT invariants kept deliberately here:
  * - `units` is a loop-invariant `const` TypedArray, so `make_room` is only called *outside* the
  *   inner `while` (otherwise V8 reloads `output.units` from memory on every iteration).
+ * - The usual way through the inner `while` calls no function of the module, and the numbers from
+ *   outside of it are made with `| 0`: V8 would check on every iteration that they are still the
+ *   same function / integers.
  * - `char_code_at = ''.charCodeAt` avoids megamorphic `text.charCodeAt` deopts when callers pass
  *   more than 4 internal V8 string representations (flat, sliced, cons, 1-byte, 2-byte).
  * - Only `after_vyanjana` is tracked inside the inner loop (richer states like `nuqta` have `SLOW`
@@ -197,14 +204,14 @@ const needs_joiner = ({ mode, prev_items }: Ctx): boolean =>
  */
 function transliterate_usual(ctx: Ctx) {
   const { text, from, to, mode, joiner } = ctx;
-  const { items, entries, entry_items, next_0, next_1, block_id } = usual_chars_of(from);
-  const { single_units, krama_units, krama_lengths, krama_matra_idx, is_tamil_ext } = to;
-  const slow_bits = ctx.use_native_numerals ? SLOW : SLOW | IS_ASCII_DIGIT;
+  const { items, targets, block_id } = usual_chars_of(from);
+  const { krama_pairs, krama_matra_idx, is_tamil_ext } = to;
+  const slow_bits = (ctx.use_native_numerals ? SLOW : SLOW | IS_ASCII_DIGIT) | 0;
   // (without a context no item is one that waits for its joiner)
-  const vyanjana_bit = mode === MODE_NONE ? 0 : IS_VYANJANA;
+  const vyanjana_bit = (mode === MODE_NONE ? 0 : IS_VYANJANA) | 0;
   // (a halant outside the BMP is two units)
-  const joiner_0 = joiner.charCodeAt(0);
-  const joiner_1 = joiner.length > 1 ? joiner.charCodeAt(1) : 0;
+  const joiner_0 = joiner.charCodeAt(0) | 0;
+  const joiner_1 = joiner.charCodeAt(1) | 0;
   const last = text.length - 1;
   const char_code_at = ''.charCodeAt;
 
@@ -214,61 +221,54 @@ function transliterate_usual(ctx: Ctx) {
       const limit = units.length - ROOM;
       let { at } = output;
       let { pos } = ctx;
+      let end = pos;
       let after_vyanjana = needs_joiner(ctx) ? vyanjana_bit : 0;
-      let unit = char_code_at.call(text, pos);
-      let index = index_of(unit, block_id);
-      while (pos <= last && at <= limit) {
-        let item = items[index];
-        let end = pos + 1;
-        // `0xffff` at EOF maps to `NO_INDEX` and is not a Latin combining mark (0x0300..0x036f)
-        let next = pos < last ? char_code_at.call(text, end) : 0xffff;
-        let next_index = index_of(next, block_id);
+      /** of the text `pos..end`: a character, or the entry of the map that it is */
+      let state = index_of(char_code_at.call(text, pos), block_id);
+      let item = items[state];
+      // V8 checks the type of an array and loads its address and length on every use in a loop, but
+      // not if it was used before the loop. (What is written here is not part of the output.)
+      units[at] = krama_pairs[0] + krama_matra_idx[0] + targets[0];
+      // (at the end of the text it is the one of `NO_INDEX`, which is `SLOW`)
+      while (at <= limit) {
+        end++;
+        const next = end <= last ? char_code_at.call(text, end) : 0xffff;
+        let next_index = NO_INDEX;
+        if (next < 0x80) next_index = next;
+        else if (next >> 7 === block_id) next_index = (next & 0x7f) | 0x80;
+        // (a combining mark can split the text before it, see `split_before_mark`)
+        else if (next >= 0x300 && next <= 0x36f) break;
         if (next_index === (item & 0xff) || next_index === ((item >> NEXT_1_SHIFT) & 0xff)) {
           // follow the map to the longest text
-          let entry = entries[index];
-          do {
-            if (next === 0) break; // (`0` is "no next character" in an item)
-            entry = next_index === (item & 0xff) ? next_0[entry] : next_1[entry];
-            item = entry_items[entry];
-            next = end < last ? char_code_at.call(text, end + 1) : 0xffff;
-            end++;
-            next_index = index_of(next, block_id);
-          } while (next_index === (item & 0xff) || next_index === ((item >> NEXT_1_SHIFT) & 0xff));
-          // Bail out to `step` on NUL or a following NFD combining mark (which may split the match
-          // via `split_before_mark`, e.g. `ka` + `i` + U+0304 -> `k a ī`).
-          if (next === 0 || (next >= 0x300 && next <= 0x36f)) break;
+          if (next === 0) break; // (`0` is "no next character" in an item)
+          state = targets[(state << 1) | (next_index === (item & 0xff) ? 0 : 1)];
+          item = items[state];
+          continue;
         }
         // Single-mask bailout: catches `SLOW`, `IS_ASCII_DIGIT`, and `NEXT_NO_INDEX` when
         // `next_index === NO_INDEX (256)` (`256 << 18 === NEXT_NO_INDEX`).
         if ((item & (slow_bits | ((next_index << 18) & NEXT_NO_INDEX))) !== 0) break;
         let krama_index = (item >> KRAMA_SHIFT) & 0xff;
-        if (after_vyanjana !== 0) {
-          if ((item & TAKES_JOINER) !== 0) {
-            units[at++] = joiner_0;
-            if (joiner_1 !== 0) units[at++] = joiner_1;
-          } else if ((item & IS_VOWEL_KEY) !== 0) {
-            krama_index = krama_matra_idx[krama_index];
-          }
+        if (after_vyanjana !== 0 && (item & IS_VOWEL_KEY) !== 0)
+          krama_index = krama_matra_idx[krama_index];
+        const written = (item & COPY) !== 0 ? state : krama_pairs[krama_index];
+        if (written === LONG_TEXT) break;
+        if (after_vyanjana !== 0 && (item & TAKES_JOINER) !== 0) {
+          units[at++] = joiner_0;
+          if (joiner_1 !== 0) units[at++] = joiner_1;
         }
         after_vyanjana = item & vyanjana_bit;
         pos = end;
-        if ((item & COPY) !== 0) {
-          units[at++] = unit;
-        } else {
-          const single = single_units[krama_index];
-          if (single !== 0) {
-            units[at++] = single;
-          } else {
-            const length = krama_lengths[krama_index];
-            for (let i = 0; i < length; i++) units[at + i] = krama_units[(krama_index << 3) + i];
-            at += length;
-            // A Tamil-Extended superscript was just emitted: break after advancing `pos` so the
-            // next char goes to `step` + `move_before_superscript` if it is a mAtrA/halant/svara.
-            if (is_tamil_ext && length > 1 && is_superscript(units[at - 1])) break;
-          }
+        if (written !== 0) units[at++] = written; // (the low half of it)
+        const second_unit = written >>> 16;
+        if (second_unit !== 0) {
+          units[at++] = second_unit;
+          // A Tamil-Extended superscript was just emitted: break after advancing `pos` so the
+          // next char goes to `step` + `move_before_superscript` if it is a mAtrA/halant/svara.
+          if (is_tamil_ext && is_superscript(second_unit)) break;
         }
-        unit = next;
-        index = next_index;
+        state = next_index;
+        item = items[state];
       }
       // Only overwrite `ctx.prev_items` if the inner loop actually consumed characters (otherwise
       // preserve whatever richer history, like `vyanjana + nuqta`, `step` left).
@@ -362,6 +362,15 @@ export const new_checkpoints = (): Checkpoints => ({
   is_open: false,
   last_entry: -1
 });
+
+/** Sets the checkpoints to the start of a text */
+export function reset_checkpoints(checkpoints: Checkpoints) {
+  const { before_last, end } = checkpoints;
+  before_last.in_pos = before_last.out_pos = before_last.prev_items = before_last.prev_count = 0;
+  end.in_pos = end.out_pos = end.prev_items = end.prev_count = 0;
+  checkpoints.is_open = false;
+  checkpoints.last_entry = -1;
+}
 
 /** The one for the key `cp`. The last token is only read again if the key continues it, or is a
  * combining mark (which can split it, see `split_before_mark`). */

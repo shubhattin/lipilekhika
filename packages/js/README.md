@@ -24,7 +24,7 @@
 
 ## ⚡ Performance
 
-The pure JS engine transliterates about 150 MB of text per second on Node.js (170 MB/s on Bun), so most apps need nothing else. For more throughput on Node.js use the native [N-API](https://lipilekhika.in/getting-started/javascript/#nodejs-native-module) binding (`transliterate_node`, about 2.2× faster). [WebAssembly](https://lipilekhika.in/getting-started/wasm/) (`transliterate_wasm`) is about 1.6× faster on Node.js and 1.2× on Bun and in browsers. Both run the Rust engine. [Compare all implementations →](https://github.com/shubhattin/lipilekhika#-performance)
+The pure JS engine transliterates about 160 MB of text per second on Node.js (170 MB/s on Bun), so most apps need nothing else. For more throughput on Node.js use the native [N-API](https://lipilekhika.in/getting-started/javascript/#nodejs-native-module) binding (`transliterate_node`, about 2× faster). [WebAssembly](https://lipilekhika.in/getting-started/wasm/) (`transliterate_wasm`) is about 1.6× faster on Node.js and 1.2× on Bun and in browsers. Both run the Rust engine. [Compare all implementations →](https://github.com/shubhattin/lipilekhika#-performance)
 
 ## 📦 Bundle Size
 
@@ -36,8 +36,8 @@ The pure JS engine bundles data for all 24 scripts (and their typing maps) in a 
 | `lipilekhika` (ESM, `transliterate`; excludes the WASM module)               |     45.9 KB |     16.8 KB |     14.1 KB |
 | `lipilekhika/typing` (ESM, typing + transliteration engine)                  |     51.1 KB |     18.7 KB |     15.8 KB |
 | `lipilekhika/wasm` in the browser: JS glue                                   |     13.8 KB |      4.9 KB |      4.4 KB |
-| + `lipilekhika.wasm` (Rust engine with all script data)                      |     68.6 KB |     29.9 KB |     24.5 KB |
-| **`lipilekhika/wasm` total**                                                 | **82.4 KB** | **34.8 KB** | **28.9 KB** |
+| + `lipilekhika.wasm` (Rust engine with all script data)                      |     58.7 KB |     26.5 KB |     22.2 KB |
+| **`lipilekhika/wasm` total**                                                 | **72.5 KB** | **31.4 KB** | **26.6 KB** |
 
 The ESM sizes include their static imports; an app that imports both `lipilekhika` and `lipilekhika/typing` loads the shared engine once. Measured on the built package (gzip level 9, brotli quality 11).
 
