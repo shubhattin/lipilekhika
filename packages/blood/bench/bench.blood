@@ -1,0 +1,185 @@
+/// The checks and timings of the port. Usage: `bench CORPUS MODE [PASSES]`, see `scripts/bench.ts`.
+namespace lipi_bench
+
+/// The first line of every mode is what the Rust program (`bench/rust`) prints for it too, so the two are
+/// compared as text: the number of cases and the FNV-1a hash of all outputs.
+struct Case {
+    from: lipi.Script
+    to: lipi.Script
+    options: u32
+    /// Typing with the options below, not a transliteration
+    is_typing: bool
+    use_native_numerals: bool
+    include_inherent_vowel: bool
+    has_expected: bool
+    input: str
+    input_utf16: Vec<u16>
+    expected: str
+}
+
+@derive(Copy)
+struct BadCorpus {}
+
+priv fn read_cases(data: [u8]) -> Vec<Case> fails { BadCorpus, std.Malformed } {
+    let r = std.bytes.Reader.new(data)
+    let count = r.u32_le() ?? 0
+    let cases = Vec.with_capacity<Case>(count.to_u64())
+    for _ in 0..count {
+        let from = lipi.Script.from_id((r.u8() ?? 0).to_u32())
+        let to = lipi.Script.from_id((r.u8() ?? 0).to_u32())
+        let flags = r.u16_le() ?? 0
+        let options = r.u32_le() ?? 0
+        let input = std.text.from_utf8_slice(r.take((r.u32_le() ?? 0).to_u64()) ?? b"")?
+        let expected = std.text.from_utf8_slice(r.take((r.u32_le() ?? 0).to_u64()) ?? b"")?
+        let .Some(from) = from else { fail BadCorpus {} }
+        let .Some(to) = to else { fail BadCorpus {} }
+        let units = Vec.filled<u16>(input.len(), 0)
+        let len = lipi.Encoding.write_text<u16>(mut units.view_of_mut(), 0, input)
+        units.truncate(len)
+        cases.push(Case {
+            from,
+            to,
+            options,
+            is_typing: flags & 1 != 0,
+            use_native_numerals: flags & 2 == 0,
+            include_inherent_vowel: flags & 4 != 0,
+            has_expected: flags & 8 != 0,
+            input,
+            input_utf16: move units,
+            expected,
+        })
+    }
+    cases
+}
+
+@overflow(wrap)
+priv fn hash_bytes(start: u64, bytes: [u8]) -> u64 {
+    let hash = start
+    for byte in bytes { hash = (hash ^ byte.to_u64()) * 0x100000001b3 }
+    (hash ^ 0xff) * 0x100000001b3
+}
+
+const HASH_START: u64 = 0xcbf29ce484222325
+
+@inline(never)
+priv fn pass_utf8(mut engine: lipi.Engine, cases: Vec<Case>) -> u64 {
+    let total: u64 = 0
+    for case in cases { total += engine.transliterate(case.input, case.from, case.to, case.options).len() }
+    total
+}
+
+/// Without a new output per call and without the check that it is UTF-8
+@inline(never)
+priv fn pass_utf8_reused(mut engine: lipi.Engine, cases: Vec<Case>, mut out: Vec<u8>) -> u64 {
+    let total: u64 = 0
+    for case in cases { total += engine.transliterate_to<u8>(case.input, case.from, case.to, case.options, mut out) }
+    total
+}
+
+@inline(never)
+priv fn pass_utf16(mut engine: lipi.Engine, cases: Vec<Case>) -> u64 {
+    let total: u64 = 0
+    for case in cases {
+        let out: Vec<u16> = []
+        total += engine.transliterate_to<u16>(case.input_utf16, case.from, case.to, case.options, mut out)
+    }
+    total
+}
+
+priv fn type_case(engine: lipi.Engine, case: Case) -> Vec<u8> {
+    let config = engine.typing_config(case.to)
+    config.use_native_numerals = case.use_native_numerals
+    config.include_inherent_vowel = case.include_inherent_vowel
+    let context = lipi.TypingContext.new()
+    context.type_all(config, case.input)
+}
+
+@inline(never)
+priv fn pass_typing(engine: lipi.Engine, cases: Vec<Case>) -> u64 {
+    let total: u64 = 0
+    for case in cases {
+        if case.from == lipi.NORMAL { total += type_case(engine, case).len() }
+    }
+    total
+}
+
+/// The time of the fastest pass and the median one, in ns
+priv fn report(name: str, mut times: Vec<u64>, total: u64) -> str {
+    times.sort()
+    "$name ${times[0]} ${times[times.len() / 2]} $total\n"
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, BadCorpus } {
+    let args = std.os.args()
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: bench CORPUS check|utf8|utf8-reused|utf16|typing|cold [PASSES]")
+        return 2
+    }
+    let mode = args[1]
+    let passes = if args.len() > 2 { std.num.parse_u64(args[2]) ?? 20 } else { 20 }
+    let data = std.sys.Fs.read(args[0])?
+    let engine = lipi.Engine.new()
+    let cases = read_cases(data)?
+    if mode == "check" { return check(mut engine, cases)? }
+    for case in cases {
+        if case.is_typing || case.from == lipi.NORMAL { engine.load_typing(case.to) }
+    }
+    let out: Vec<u8> = []
+    let times = Vec.with_capacity<u64>(passes)
+    let total: u64 = 0
+    // (one pass before that is not timed)
+    for i in 0..passes + 1 {
+        let start = std.perf.now_ns()
+        let len = if mode == "utf8" {
+            pass_utf8(mut engine, cases)
+        } else if mode == "utf8-reused" {
+            pass_utf8_reused(mut engine, cases, mut out)
+        } else if mode == "utf16" {
+            pass_utf16(mut engine, cases)
+        } else {
+            pass_typing(engine, cases)
+        }
+        let time = std.perf.now_ns() - start
+        if i > 0 { times.push(time) }
+        total = len.black_box()
+    }
+    std.sys.Stdio.write_out(report(mode, mut times, total))?
+    0
+}
+
+/// All outputs, in both encodings, against the expected ones
+priv fn check(mut engine: lipi.Engine, cases: Vec<Case>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let failed: u64 = 0
+    let hash = HASH_START
+    let differs_in_utf16: u64 = 0
+    for i in 0..cases.len() {
+        let case: view Case = cases[i]
+        let output: Vec<u8> = []
+        if case.is_typing {
+            engine.load_typing(case.to)
+            output = type_case(engine, case)
+        } else {
+            let len = engine.transliterate_to<u8>(case.input, case.from, case.to, case.options, mut output)
+            output.truncate(len)
+            let utf16: Vec<u16> = []
+            let len_utf16 = engine.transliterate_to<u16>(case.input_utf16, case.from, case.to, case.options, mut utf16)
+            if !lipi.Encoding.is_text<u16>(utf16.view_of()[..len_utf16], output) { differs_in_utf16 += 1 }
+        }
+        hash = hash_bytes(hash, output)
+        if case.has_expected && !std.slice.eq<u8>(output, case.expected) {
+            failed += 1
+            if failed <= 5 {
+                let shown = std.text.from_utf8_lossy(output)
+                std.sys.Stdio.eprintln("case $i ${case.from.name()} -> ${case.to.name()} options ${case.options}\n  in  ${case.input}\n  got $shown\n  not ${case.expected}")
+            }
+        }
+    }
+    let shown_hash = ""
+    shown_hash.push_hex_u64(hash, 16)
+    std.sys.Stdio.write_out("${cases.len()} cases, hash $shown_hash\n")?
+    if failed + differs_in_utf16 > 0 {
+        std.sys.Stdio.eprintln("$failed are not as expected, $differs_in_utf16 differ in UTF-16")
+        return 1
+    }
+    0
+}

@@ -1,0 +1,53 @@
+namespace lipi
+
+const BLOCK_BITS: u32 = 7
+
+/// Not present in a `CharIndexTable`
+pub const EMPTY: u16 = 0xffff
+/// A blank space or punctuation, copied as it is
+pub const SKIP_CHAR_TAG: u16 = 0xfffe
+/// Tag bit (of a value below `SKIP_CHAR_TAG`): the low 15 bits are the index of a krama text and
+/// not of an entry of the map
+pub const DIRECT_KRAMA_FLAG: u16 = 0x8000
+
+@derive(Copy)
+pub struct CharIndex { c: u32, value: u16 }
+
+/// Dense `char -> u16` lookup: a table each for ASCII and the block of the script (128 code
+/// points), the few other characters are searched.
+pub struct CharIndexTable {
+    ascii: [u16; 128]
+    block: [u16; 128]
+    /// `code point >> 7` of the block, `0` if the script has none
+    block_id: u32
+    others: Vec<CharIndex>
+}
+
+/// `block`: the first code point of the block of the script
+pub fn CharIndexTable.new(block: u32) -> CharIndexTable {
+    CharIndexTable { ascii: [EMPTY; 128], block: [EMPTY; 128], block_id: block >> BLOCK_BITS, others: [] }
+}
+
+/// Sets the value of `c`, the first one set is kept
+pub fn CharIndexTable.add(mut t: CharIndexTable, c: u32, value: u16) {
+    if t.get(c) != EMPTY { return }
+    let place = (c & 0x7f).to_u64()
+    if c < 0x80 {
+        t.ascii[place] = value
+    } else if c >> BLOCK_BITS == t.block_id {
+        t.block[place] = value
+    } else {
+        t.others.push(CharIndex { c, value })
+    }
+}
+
+@inline
+pub fn CharIndexTable.get(t: CharIndexTable, c: u32) -> u16 {
+    let place = (c & 0x7f).to_u64()
+    if c < 0x80 { return t.ascii[place] }
+    if c >> BLOCK_BITS == t.block_id { return t.block[place] }
+    for other in t.others {
+        if other.c == c { return other.value }
+    }
+    EMPTY
+}

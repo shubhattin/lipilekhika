@@ -1,0 +1,64 @@
+/// A few cases of each part. All of the test data, and random texts against the Rust core, are compared by
+/// `bun scripts/bench.ts check`.
+namespace lipi
+
+priv fn convert(text: str, from: str, to: str, options: u32) -> str {
+    let engine = Engine.new()
+    engine.transliterate(text, Script.from_name(from) ?? NORMAL, Script.from_name(to) ?? NORMAL, options)
+}
+
+priv fn type_text_into(text: str, to: str) -> str {
+    let engine = Engine.new()
+    let script = Script.from_name(to) ?? NORMAL
+    engine.load_typing(script)
+    let context = TypingContext.new()
+    str_of(context.type_all(engine.typing_config(script), text))
+}
+
+test "every script has all of its kramas" {
+    let lines = read_lines()
+    let alphabet = read_alphabet(lines)
+    for i in 0..SCRIPT_COUNT {
+        assert read_script(lines, alphabet, Script.at(i)).krama_texts.len() == KRAMAS
+    }
+}
+
+test "from and to brahmic scripts" {
+    assert convert("namaste", "Normal", "Devanagari", 0) == "नमस्ते"
+    assert convert("नमस्ते", "Devanagari", "Telugu", 0) == "నమస్తే"
+    assert convert("नमस्ते", "Devanagari", "Normal", 0) == "namastE"
+    assert convert("logoṃ", "IAST", "Devanagari", 0) == "लोगों"
+}
+
+test "the superscripts of Tamil-Extended are after the signs" {
+    assert convert("घि", "Devanagari", "Tamil-Extended", 0) == "கி⁴"
+    assert convert("கி⁴", "Tamil-Extended", "Devanagari", 0) == "घि"
+}
+
+test "custom options" {
+    assert convert("रञ्जितरङ्ग ज्ञित", "Devanagari", "Normal", REPLACE_PANCHAM_WITH_N) == "ranjitaranga jnita"
+    assert convert("रञ्जितरङ्ग", "Devanagari", "Telugu", REPLACE_PANCHAM_WITH_ANUSVARA) == "రంజితరంగ"
+}
+
+test "an output that is longer than its first allocation" {
+    let text = std.text.repeat("kSha ", 5000)
+    assert convert(text, "Normal", "Devanagari", 0) == std.text.repeat("क्ष ", 5000)
+}
+
+test "a surrogate that is alone is U+FFFD" {
+    let engine = Engine.new()
+    let text: Vec<u16> = ['k', 0xd801, 'a']
+    let out: Vec<u16> = []
+    let len = engine.transliterate_to<u16>(text, NORMAL, Script.from_name("Devanagari") ?? NORMAL, 0, mut out)
+    assert Encoding.is_text<u16>(out.view_of()[..len], "क्\u{fffd}अ")
+}
+
+test "typing" {
+    assert type_text_into("kaa kii kee koo kuu viwEka", "Devanagari") == "का की की कू कू विवेक"
+    assert type_text_into("xAtrabala", "Devanagari") == "क्षात्रबल"
+    assert type_text_into("tamizh", "Tamil") == "தமிழ்"
+}
+
+test "typing a word that is longer than the kept context" {
+    assert type_text_into(std.text.repeat("ka", 200), "Devanagari") == std.text.repeat("क", 200)
+}

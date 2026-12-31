@@ -1,0 +1,133 @@
+/// From Tamil-Extended: an aspirated / voiced consonant is the Tamil consonant + a superscript number
+/// (க² is ख), and the writer puts the halant, the mAtrA and the Vedic svaras **before** the superscript
+/// (க்² is ख्, கி⁴ is घि). So the superscript is read with the consonant before these. (Going to it these
+/// are written before the superscript, see `move_before_superscript`.)
+namespace lipi
+
+/// Moves `pos` after the Vedic svaras there, returns the superscript at it (or `NO_CHAR`)
+priv fn superscript_after_svaras<U: Encoding + Copy + Storable>(text: [U], mut pos: u64) -> u32 {
+    let char = Encoding.char_at<U>(text, pos)
+    while is_vedic_svara(char) {
+        pos += Encoding.char_len<U>(char)
+        char = Encoding.char_at<U>(text, pos)
+    }
+    if is_superscript(char) { char } else { NO_CHAR }
+}
+
+/// Looks past a halant / mAtrA and Vedic svaras for a superscript which belongs to the match `index` (that
+/// ends at `pos`): `[halant | mAtrA | mAtrA mAtrA]? svara* superscript`
+///
+/// Examples: க்² (ख्), கி⁴ (घि), கொ⁴ (घो as ெ + ா), க॒॑⁴ (घ॒॑), க்॒² (ख्॒), கி॒⁴ (घि॒), ரு॒॑² (ऋ॒॑).
+///
+/// `pos` is not moved past the signs: only where the superscript is is kept (`skipped_superscript`), the
+/// signs are read next, and it is skipped when it is reached.
+///
+/// Returns the index in the map of the match with the superscript.
+priv fn match_with_later_superscript<U: Encoding + Copy + Storable>(mut run: Run<U>, c: Config<U>, index: u64) -> u64 {
+    let pos = run.pos
+    let char = Encoding.char_at<U>(run.text, pos)
+    if char == NO_CHAR { return NO_ENTRY }
+    if c.from.is_halant(char) {
+        pos += Encoding.char_len<U>(char)
+    } else {
+        // Up to 2 mAtrA characters for vowel signs of two parts (கொ⁴ = க + ெ + ா + ⁴)
+        for _ in 0..2u64 {
+            if c.from.krama_kind(c.from.krama_of_char(char)) != .Matra { break }
+            pos += Encoding.char_len<U>(char)
+            char = Encoding.char_at<U>(run.text, pos)
+        }
+    }
+    let has_sign = pos > run.pos
+    let superscript = superscript_after_svaras(run.text, mut pos)
+    if superscript == NO_CHAR { return NO_ENTRY }
+    // (one that is behind `pos` was already stepped over inside of this match: க்²ரு॑² is खृ॑)
+    let skipped = run.skipped_superscript
+    let can_skip = skipped == NOWHERE || !has_sign && skipped < run.pos
+    if pos == run.pos || !can_skip { return NO_ENTRY }
+    let with_superscript = c.from.map.entries[index].next_of(superscript)
+    if with_superscript != NO_ENTRY { run.skipped_superscript = pos }
+    with_superscript
+}
+
+/// The match `index` ends with a halant, or a halant + a letter, that cannot be continued (ல் and ல்ர are the
+/// start of ல்ரி² ல்ரீ² (ऌ ॡ)), but the halant starts a mAtrA ending in a superscript (்ரு² ்ரூ² ்ல்ரி²
+/// ்ல்ரீ²): stop the match before the halant, so ல்ரு² is read as ல + ்ரு² (लृ) and ல்ல்ரி² as ல + ்ல்ரி²
+/// (लॢ, like க்ல்ரி² कॢ)
+///
+/// Returns the index in the map of the text before the halant, `pos` is then moved there
+priv fn split_before_halant_matra<U: Encoding + Copy + Storable>(mut run: Run<U>, c: Config<U>, index: u64) -> u64 {
+    let map: view Map = c.from.map
+    let text: [u8] = map.entries[index].text
+    // the halant is the last character of the match, or the one before it
+    let tail_start = text.len()
+    let has_halant = false
+    for _ in 0..2u64 {
+        let char = Encoding.char_before<u8>(text, tail_start)
+        if char == NO_CHAR { return NO_ENTRY }
+        tail_start -= utf8_len(char)
+        if c.from.is_halant(char) {
+            has_halant = true
+            break
+        }
+    }
+    if !has_halant || tail_start == 0 { return NO_ENTRY }
+    // (the text can have a skipped superscript in between)
+    let tail = text[tail_start..]
+    let tail_len = Encoding.text_len<U>(tail)
+    if run.pos < tail_len || !Encoding.is_text<U>(run.text[run.pos - tail_len..run.pos], tail) { return NO_ENTRY }
+    // the longest text from the halant up to the superscript (after Vedic svaras)
+    let tail_text = str_of(tail)
+    let pos = run.pos
+    loop {
+        let char = Encoding.char_at<U>(run.text, pos)
+        if char == NO_CHAR || is_superscript(char) { break }
+        let longer = tail_text.clone()
+        longer.push_scalar(char)
+        if map.index_of(longer) == NO_ENTRY { break }
+        tail_text = move longer
+        pos += Encoding.char_len<U>(char)
+    }
+    let superscript = superscript_after_svaras(run.text, mut pos)
+    if superscript == NO_CHAR { return NO_ENTRY }
+    tail_text.push_scalar(superscript)
+    let matra = map.index_of(tail_text)
+    if matra == NO_ENTRY { return NO_ENTRY }
+    let kramas = map.entries[matra].kramas
+    if kramas.count != 1 || c.from.krama_kind(kramas.first()) != .Matra { return NO_ENTRY }
+    let head = map.index_of(text[..tail_start])
+    if head != NO_ENTRY { run.pos -= tail_len }
+    head
+}
+
+/// Follows the map from its text `index` to the longest text, and moves `pos` with it.
+///
+/// A superscript that was already read with the token before (`skipped_superscript`) is skipped, so that signs
+/// written across it still match: in `க்⁴ரு²` (`ghR`), `க⁴` took `⁴`, and this reads `்` + `ரு²` as the mAtrA
+/// `்ரு²` (`ृ`).
+priv fn ta_ext_walk<U: Encoding + Copy + Storable>(mut run: Run<U>, c: Config<U>, first_index: u64) -> u64 {
+    let map: view Map = c.map
+    let index = first_index
+    loop {
+        let next = Encoding.char_at<U>(run.text, run.pos)
+        if run.skipped_superscript != NOWHERE && is_superscript(next) {
+            // (another one, the end of `்ரு²`, is read)
+            if run.skipped_superscript != run.pos {
+                index = map.entries[index].next_of(next)
+                if index == NO_ENTRY { return NO_ENTRY }
+            }
+            run.pos += Encoding.char_len<U>(next)
+            next = Encoding.char_at<U>(run.text, run.pos)
+        }
+        if map.entries[index].next.is_empty() { return index }
+        let with_superscript = match_with_later_superscript(mut run, c, index)
+        if with_superscript != NO_ENTRY { return with_superscript }
+        if next == NO_CHAR { return index }
+        let longer = map.entries[index].next_of(next)
+        if longer == NO_ENTRY {
+            let head = split_before_halant_matra(mut run, c, index)
+            return if head != NO_ENTRY { head } else { index }
+        }
+        index = longer
+        run.pos += Encoding.char_len<U>(next)
+    }
+}

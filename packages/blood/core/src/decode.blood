@@ -1,0 +1,492 @@
+/// Reading the script data (`embedded_data.blood`), written by `bun run make-script-data` in the
+/// encoding that the JS, Rust and Go packages embed too.
+///
+/// A script is decoded and its lookup tables are built on its first use. There are no mutable
+/// globals, so what is built is kept in an `Engine`. The lines are, in this order: the alphabet and
+/// its two lists of offsets, a script each, a typing map each and a custom option each.
+namespace lipi
+
+const FIRST_SCRIPT: u64 = 3
+const FIRST_TYPING_MAP: u64 = 27
+const FIRST_OPTION: u64 = 34
+
+@derive(Copy)
+pub struct Line { start: u64, end: u64 }
+
+/// The offset in its block that a character of the alphabet stands for, on its own and after `~`
+/// (`NO_OFFSET`: not in the alphabet)
+pub struct Alphabet { common: [u8; 128], others: [u8; 128] }
+
+const NO_OFFSET: u8 = 0xff
+
+/// The part of `text` from `at` up to `separator` (or the end), `at` is moved after it
+pub fn take_part(text: [u8], mut at: u64, separator: u8) -> [u8] from { text } {
+    let start = std.num.min(at, text.len())
+    let end = std.bytes.find_byte(text, start, text.len(), separator)
+    at = end + 1
+    text[start..end]
+}
+
+/// Whether `take_part` has a part left at `at`. (An empty text has none.)
+pub fn has_part(text: [u8], at: u64) -> bool { text.len() > 0 && at <= text.len() }
+
+/// A number, `-1` if it is not one of digits
+pub fn read_number(text: [u8]) -> i64 {
+    if text.len() == 0 { return -1 }
+    let number: i64 = 0
+    for digit in text {
+        if digit < '0' || digit > '9' { return -1 }
+        number = number * 10 + (digit - '0').to_i64()
+    }
+    number
+}
+
+@cold
+pub fn read_lines() -> Vec<Line> {
+    let data: [u8] = DATA
+    let lines: Vec<Line> = []
+    let at: u64 = 0
+    while at <= data.len() {
+        let start = at
+        let line = take_part(data, mut at, '\n')
+        lines.push(Line { start, end: start + line.len() })
+    }
+    lines
+}
+
+@cold
+pub fn read_alphabet(lines: [Line]) -> Alphabet {
+    let data: [u8] = DATA
+    let chars = data[lines[0].start..lines[0].end]
+    let result = Alphabet { common: [NO_OFFSET; 128], others: [NO_OFFSET; 128] }
+    for i in 0..2u64 {
+        let list = data[lines[i + 1].start..lines[i + 1].end]
+        let at: u64 = 0
+        for c in chars {
+            if !has_part(list, at) { break }
+            let offset = read_number(take_part(list, mut at, ',')).to_u8()
+            if i == 0 { result.common[(c & 0x7f).to_u64()] = offset } else { result.others[(c & 0x7f).to_u64()] = offset }
+        }
+    }
+    result
+}
+
+/// A text of a script whose block starts at `block` (`0`: it is not encoded): a character of the
+/// block is one of the alphabet, or `~` and one, and `` ` `` is before a character which is not
+@cold
+priv fn decode(text: [u8], block: u32, alphabet: Alphabet) -> str {
+    let decoded = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let c = Encoding.char_at<u8>(text, at)
+        at += utf8_len(c)
+        let is_other = block != 0 && c == '~'
+        if (is_other || block != 0 && c == '`') && at < text.len() {
+            let escaped = c == '`'
+            c = Encoding.char_at<u8>(text, at)
+            at += utf8_len(c)
+            if escaped {
+                decoded.push_scalar(c)
+                continue
+            }
+        }
+        if block != 0 && c < 0x80 {
+            let place = c.to_u64()
+            let offset = if is_other { alphabet.others[place] } else { alphabet.common[place] }
+            if offset != NO_OFFSET { c = block + offset.to_u32() }
+        }
+        decoded.push_scalar(c)
+    }
+    decoded
+}
+
+priv fn kind_of(text: [u8]) -> ListKind {
+    match read_number(text) {
+        1 => .Anya
+        2 => .Vyanjana
+        3 => .Matra
+        4 => .Svara
+        _ => .Nothing
+    }
+}
+
+/// A list of kramas
+@cold
+priv fn read_kramas(text: [u8]) -> Kramas {
+    let result = NO_KRAMAS
+    let at: u64 = 0
+    while has_part(text, at) {
+        assert result.count < 5
+        result.items[result.len()] = read_number(take_part(text, mut at, '/')).to_i16()
+        result.count += 1
+    }
+    result
+}
+
+/// The same for the lists of a rule, which have more
+@cold
+priv fn read_krama_list(text: [u8]) -> Vec<i16> {
+    let result: Vec<i16> = []
+    let at: u64 = 0
+    while has_part(text, at) { result.push(read_number(take_part(text, mut at, '/')).to_i16()) }
+    result
+}
+
+/// The kind of a text which is read as `kramas`
+priv fn kind_of_kramas(kramas: Kramas) -> ListKind {
+    let first: ListKind = .Nothing
+    let last: ListKind = .Nothing
+    let count: u64 = 0
+    let has_matra = false
+    let has_vyanjana = false
+    let has_nothing = false
+    for i in 0..kramas.len() {
+        if kramas.items[i] == -1 { continue }
+        last = ListKind.of_krama(kramas.items[i])
+        if count == 0 { first = last }
+        count += 1
+        match last {
+            .Matra => { has_matra = true }
+            .Vyanjana => { has_vyanjana = true }
+            .Nothing => { has_nothing = true }
+            _ => ()
+        }
+    }
+    if has_matra && has_vyanjana { .Anya } else if has_nothing { last } else { first }
+}
+
+/// The character that `text` is, `NO_CHAR` if it is not a single one
+pub fn single_char(text: [u8]) -> u32 {
+    let c = Encoding.char_at<u8>(text, 0)
+    if c != NO_CHAR && utf8_len(c) == text.len() { c } else { NO_CHAR }
+}
+
+/// Adds an entry, it takes the place of one with the same text
+priv fn insert(mut entries: Vec<Entry>, move entry: Entry) {
+    let (is_found, at) = find_entry(entries, entry.text)
+    if is_found { entries[at] = move entry } else { entries.insert(at, move entry) ?? () }
+}
+
+/// Adds `text:krama/krama:kind:custom,...`, the parts after the text may be missing or empty
+@cold
+priv fn read_entries(mut entries: Vec<Entry>, text: [u8], block: u32, alphabet: Alphabet) {
+    let at: u64 = 0
+    while has_part(text, at) {
+        let item = take_part(text, mut at, ',')
+        let from: u64 = 0
+        let name = take_part(item, mut from, ':')
+        let kramas = take_part(item, mut from, ':')
+        let kind = take_part(item, mut from, ':')
+        let custom = read_number(take_part(item, mut from, ':'))
+        insert(mut entries, Entry {
+            text: decode(name, block, alphabet),
+            kramas: read_kramas(kramas),
+            has_krama: kramas.len() > 0,
+            kind: kind_of(kind),
+            custom: if custom < 0 { .None } else { .Some(custom.to_u8()) },
+            next: [],
+        })
+    }
+}
+
+/// The kramas of a script in the order of their texts (only the first one of a text)
+struct KramaIndex { sorted: Vec<u16> }
+
+priv fn find_krama(sorted: [u16], krama_texts: [str], text: [u8]) -> (bool, u64) {
+    let low: u64 = 0
+    let high = sorted.len()
+    while low < high {
+        let middle = (low + high) / 2
+        match order_of(krama_texts[sorted[middle].to_u64()], text) {
+            .Less => { low = middle + 1 }
+            .Greater => { high = middle }
+            .Equal => return (true, middle)
+        }
+    }
+    (false, low)
+}
+
+@cold
+priv fn index_kramas(krama_texts: [str]) -> KramaIndex {
+    let sorted = Vec.with_capacity<u16>(krama_texts.len())
+    for i in 0..krama_texts.len() {
+        let (is_found, at) = find_krama(sorted, krama_texts, krama_texts[i])
+        if !is_found { sorted.insert(at, i.to_u16()) ?? () }
+    }
+    KramaIndex { sorted }
+}
+
+/// The first krama with this text, `-1` if none
+priv fn krama_with_text(index: KramaIndex, krama_texts: [str], text: [u8]) -> i16 {
+    let (is_found, at) = find_krama(index.sorted, krama_texts, text)
+    if is_found { index.sorted[at].to_i16() } else { -1 }
+}
+
+/// `text` without its last character
+priv fn head_len(text: [u8]) -> u64 { text.len() - utf8_len(Encoding.char_before<u8>(text, text.len())) }
+
+/// - `krama_texts`: of the script the texts are in (`Normal` for the keys of a typing map)
+@cold
+priv fn build_map(move entries: Vec<Entry>, krama_texts: [str], block: u32) -> Map {
+    let krama_index = index_kramas(krama_texts)
+    let chars = CharIndexTable.new(block)
+    // blank spaces and punctuation
+    for c in b" \n\r\t,!@?%" { chars.add(c.to_u32(), SKIP_CHAR_TAG) }
+    // An entry goes to `next` of the one with its text without the last character. In the order of
+    // the texts a start comes before all of its longer texts: `path` has the open ones.
+    let path: Vec<u64> = []
+    for i in 0..entries.len() {
+        if entries[i].text.is_empty() { continue }
+        let last = Encoding.char_before<u8>(entries[i].text, entries[i].text.len())
+        let head = head_len(entries[i].text)
+        if !entries[i].has_krama {
+            let krama = krama_with_text(krama_index, krama_texts, entries[i].text)
+            entries[i].kramas = Kramas.one(krama)
+        }
+        if entries[i].kind == .Nothing {
+            let kind = kind_of_kramas(entries[i].kramas)
+            entries[i].kind = kind
+        }
+        if head == 0 { chars.add(last, i.to_u16()) }
+        while path.len() > 0 {
+            let parent = path[path.len() - 1]
+            if is_start(entries, parent, i, head) {
+                entries[parent].next.push(NextEntry { c: last, index: i.to_u16() })
+                break
+            }
+            path.truncate(path.len() - 1)
+        }
+        path.push(i)
+    }
+    for i in 0..krama_texts.len() {
+        let c = single_char(krama_texts[i])
+        if c != NO_CHAR { chars.add(c, i.to_u16() | DIRECT_KRAMA_FLAG) }
+    }
+    // (a letter in some romanization schemes)
+    chars.add('~', SKIP_CHAR_TAG)
+    Map { entries, chars }
+}
+
+/// The text of the entry `parent` is the first `head` bytes of the one of `i`
+priv fn is_start(entries: [Entry], parent: u64, i: u64, head: u64) -> bool {
+    let text: [u8] = entries[i].text
+    std.slice.eq<u8>(entries[parent].text, text[..head])
+}
+
+/// The block of the characters of a script without one of its own: Latin Extended Additional, of the
+/// romanizations (ṛ ṭ ḍ ṇ ṣ ...)
+const DEFAULT_BLOCK: u32 = 0x1e00
+
+/// `flags block typing_map kramas entries` (flags: `0` not a brahmic script, `1`, `2` with the schwa
+/// property, `3` and `4` the same without letters for the vocalic r and l)
+@cold
+pub fn read_script(lines: [Line], alphabet: Alphabet, script: Script) -> ScriptData {
+    let line = lines[FIRST_SCRIPT + script.index()]
+    let data: [u8] = DATA
+    let text = data[line.start..line.end]
+    let at: u64 = 0
+    let flags = read_number(take_part(text, mut at, ' '))
+    let block: u32 = 0
+    for digit in take_part(text, mut at, ' ') {
+        block = block * 16 + if digit <= '9' { digit - '0' } else { digit - 'a' + 10 }.to_u32()
+    }
+    let typing_map = read_number(take_part(text, mut at, ' '))
+    let krama_list = take_part(text, mut at, ' ')
+    let own_entries = take_part(text, mut at, ' ')
+    let is_brahmic = flags != 0
+
+    let krama_texts = Vec.with_capacity<str>(KRAMAS)
+    let krama_at: u64 = 0
+    while krama_at <= krama_list.len() {
+        krama_texts.push(decode(take_part(krama_list, mut krama_at, ','), block, alphabet))
+    }
+    assert krama_texts.len() == KRAMAS
+
+    let entries: Vec<Entry> = []
+    read_entries(mut entries, own_entries, block, alphabet)
+    add_missing_entries(mut entries, krama_texts, flags >= 3)
+
+    let block = if block == 0 { DEFAULT_BLOCK } else { block }
+    let krama_chars = CharIndexTable.new(block)
+    for i in 0..KRAMAS {
+        let c = single_char(krama_texts[i])
+        if c != NO_CHAR { krama_chars.add(c, i.to_u16()) }
+    }
+    let map = build_map(move entries, krama_texts, block)
+    // (`read_usual` does not check the krama indexes)
+    for entry in map.entries {
+        for i in 0..entry.kramas.len() { assert entry.kramas.items[i] < KRAMAS.to_i16() }
+    }
+    let halant = if is_brahmic { krama_texts[KRAMA_HALANT.to_u64()].clone() } else { "" }
+    ScriptData {
+        script,
+        is_brahmic,
+        nuqta: if is_brahmic { krama_texts[KRAMA_NUQTA.to_u64()].clone() } else { "" },
+        joiner: if is_brahmic { halant.clone() } else { krama_texts[KRAMA_SCHWA.to_u64()].clone() },
+        dead_consonant_sign: if is_brahmic { find_dead_consonant_sign(map, halant, krama_chars) } else { NO_ENTRY },
+        halant,
+        map,
+        krama_texts,
+        krama_chars,
+        typing_map: if typing_map < 0 { NO_TYPING_MAP } else { typing_map.to_u64() },
+        usual_chars: [],
+        utf8_kramas: [],
+        utf16_kramas: [],
+    }
+}
+
+/// The generator leaves out the entries that can be made here:
+/// 1. The krama texts of several characters (`kh`, `ai`), which are their own krama. (Not the vocalic
+///    r and l of a script without letters for them: Tamil ரு is ர + ு.)
+/// 2. The starts of longer texts (`kS` of `kSh`), by which the longer one is reached
+@cold
+priv fn add_missing_entries(mut entries: Vec<Entry>, krama_texts: [str], has_no_vocalics: bool) {
+    let krama_index = index_kramas(krama_texts)
+    for i in 0..krama_texts.len() {
+        if has_no_vocalics && i >= 37 && i <= 44 { continue }
+        let text: [u8] = krama_texts[i]
+        if text.len() > 0 && single_char(text) == NO_CHAR {
+            add_entry(mut entries, text, krama_index, krama_texts)
+        }
+    }
+    let texts = Vec.with_capacity<str>(entries.len())
+    for entry in entries { texts.push(entry.text.clone()) }
+    for text in texts {
+        let bytes: [u8] = text
+        let end = head_len_or_0(bytes)
+        while end > 0 {
+            if !add_entry(mut entries, bytes[..end], krama_index, krama_texts) { break }
+            end = head_len(bytes[..end])
+        }
+    }
+}
+
+priv fn head_len_or_0(text: [u8]) -> u64 { if text.len() == 0 { 0 } else { head_len(text) } }
+
+/// Adds the entry of a text which is a krama (or only a start), `false` if it is there already
+@cold
+priv fn add_entry(mut entries: Vec<Entry>, text: [u8], krama_index: KramaIndex, krama_texts: [str]) -> bool {
+    let (is_found, at) = find_entry(entries, text)
+    if is_found { return false }
+    let krama = krama_with_text(krama_index, krama_texts, text)
+    let entry = Entry {
+        text: str_of(text),
+        kramas: Kramas.one(krama),
+        has_krama: krama >= 0,
+        kind: .Nothing,
+        custom: .None,
+        next: [],
+    }
+    entries.insert(at, move entry) ?? ()
+    true
+}
+
+priv fn find_dead_consonant_sign(map: Map, halant: str, krama_chars: CharIndexTable) -> u64 {
+    for i in 0..map.entries.len() {
+        let entry: view Entry = map.entries[i]
+        if !entry.has_krama || entry.kramas.count != 1 { continue }
+        if ListKind.of_krama(entry.kramas.first()) == .Vyanjana || !entry.text.ends_with(halant) { continue }
+        let text: [u8] = entry.text
+        let consonant = single_char(text[..text.len() - halant.len()])
+        if consonant == NO_CHAR { continue }
+        if ListKind.of_krama(krama_chars.get(consonant).to_i16()) == .Vyanjana { return i }
+    }
+    NO_ENTRY
+}
+
+/// `parent entries customs`: the entries are the ones that differ from the typing map `parent`
+priv fn read_typing_entries(mut entries: Vec<Entry>, lines: [Line], alphabet: Alphabet, index: u64) {
+    let line = lines[FIRST_TYPING_MAP + index]
+    let data: [u8] = DATA
+    let text = data[line.start..line.end]
+    let at: u64 = 0
+    let parent = read_number(take_part(text, mut at, ' '))
+    if parent >= 0 { read_typing_entries(mut entries, lines, alphabet, parent.to_u64()) }
+    read_entries(mut entries, take_part(text, mut at, ' '), 0, alphabet)
+}
+
+/// The typing map of a line (with no keys for `Normal`)
+/// - `krama_texts`: of `Normal`
+@cold
+pub fn read_typing_map(lines: [Line], alphabet: Alphabet, index: u64, krama_texts: [str]) -> TypingMap {
+    let entries: Vec<Entry> = []
+    let customs: Vec<CustomChar> = []
+    if index != NO_TYPING_MAP {
+        read_typing_entries(mut entries, lines, alphabet, index)
+        let line = lines[FIRST_TYPING_MAP + index]
+        let data: [u8] = DATA
+        let text = data[line.start..line.end]
+        let at: u64 = 0
+        let _ = take_part(text, mut at, ' ')
+        let _ = take_part(text, mut at, ' ')
+        let list = take_part(text, mut at, ' ')
+        let list_at: u64 = 0
+        while has_part(list, list_at) {
+            let item = take_part(list, mut list_at, ',')
+            let from: u64 = 0
+            let name = str_of(take_part(item, mut from, ':'))
+            let key = read_number(take_part(item, mut from, ':'))
+            customs.push(CustomChar {
+                text: name,
+                kind: kind_of(take_part(item, mut from, ':')),
+                key: if key < 0 { .None } else { .Some(key.to_u64()) },
+            })
+        }
+    }
+    TypingMap { map: build_map(move entries, krama_texts, DEFAULT_BLOCK), customs }
+}
+
+/// A rule of a custom option, on kramas
+pub enum Rule {
+    /// Checked in the input: `prev` that comes before any one of `following`
+    ReplacePrev { prev: Vec<i16>, following: Vec<i16>, replace_with: Vec<i16> }
+    /// Checked in the output, after every krama that is written: any one of `to_replace`.
+    /// `replace_text` (if it is not empty) is written instead of `replace_with`.
+    Replace { to_replace: Vec<i16>, replace_with: Vec<i16>, replace_text: str }
+}
+
+/// A custom option: the scripts it applies to and its rules
+pub struct CustomOption { from: str, to: str, rules: Vec<Rule> }
+
+pub fn CustomOption.is_for(o: CustomOption, from: ScriptData, to: ScriptData) -> bool {
+    is_for_script(o.from, from) && is_for_script(o.to, to)
+}
+
+/// `list`: script names and types, separated by `/`
+priv fn is_for_script(list: [u8], script_data: ScriptData) -> bool {
+    let kind = if script_data.is_brahmic { "brahmic" } else { "other" }
+    let at: u64 = 0
+    while has_part(list, at) {
+        let name = take_part(list, mut at, '/')
+        if name.eq(script_data.script.name()) || name.eq(kind) || name.eq("all") { return true }
+    }
+    false
+}
+
+/// `from to rules`
+@cold
+pub fn read_option(lines: [Line], index: u64) -> CustomOption {
+    let line = lines[FIRST_OPTION + index]
+    let data: [u8] = DATA
+    let text = data[line.start..line.end]
+    let at: u64 = 0
+    let from = str_of(take_part(text, mut at, ' '))
+    let to = str_of(take_part(text, mut at, ' '))
+    let list = take_part(text, mut at, ' ')
+    let rules: Vec<Rule> = []
+    let list_at: u64 = 0
+    while has_part(list, list_at) {
+        let rule = take_part(list, mut list_at, ';')
+        let part: u64 = 0
+        let is_prev = take_part(rule, mut part, ':').eq("prev")
+        let first = read_krama_list(take_part(rule, mut part, ':'))
+        let second = read_krama_list(take_part(rule, mut part, ':'))
+        let third = take_part(rule, mut part, ':')
+        rules.push(if is_prev {
+            Rule.ReplacePrev { prev: first, following: second, replace_with: read_krama_list(third) }
+        } else {
+            Rule.Replace { to_replace: first, replace_with: second, replace_text: str_of(third) }
+        })
+    }
+    CustomOption { from, to, rules }
+}

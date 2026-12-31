@@ -1,0 +1,8 @@
+/// The WASM module: the counterpart of `packages/js/wasm`.
+Package {
+    name: "lipilekhika_wasm"
+    src: "."
+    deps: [Dep { name: "lipilekhika", caps: [] }]
+    caps: []
+    ffi: Ffi { symbols: ["lipi_*"] }
+}

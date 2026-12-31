@@ -1,0 +1,198 @@
+/// Per-key typing emulation: a stateful `TypingContext`, the same as `typing.rs` (without the idle timer,
+/// which is behind a feature there, and the lists of typing data).
+namespace lipi
+
+/// Typing keeps the input of the current context. It is cleared at a space or punctuation, but a long run
+/// of letters would keep growing: once it is `CONTEXT_TRIM_LENGTH` keys long, its start is committed,
+/// keeping about the last `CONTEXT_KEEP_LENGTH`.
+const CONTEXT_TRIM_LENGTH: u64 = 64
+const CONTEXT_KEEP_LENGTH: u64 = 32
+/// Number of split points tried for one commit
+const CONTEXT_TRIM_TRIES: u64 = 4
+
+/// The state of typing. (The script and options are the `Config` that every call takes: it borrows the
+/// script data of the `Engine`, so it cannot be kept in here.)
+pub struct TypingContext {
+    input: Vec<u8>
+    output: Vec<u8>
+    /// The key before `input` is a letter of the same word
+    starts_in_word: bool
+    /// context length returned for the last key (0 after a clear)
+    context_len: u64
+    /// `input` length (in keys) at which `commit_context_start` is tried next
+    next_trim_len: u64
+    /// `input` length in keys
+    key_count: u64
+    /// Where the transliteration of the next key resumes
+    points: Checkpoints
+    /// The output of the last key from its checkpoint on (the first `last_len` bytes, the rest is room). Its
+    /// allocation is reused by the next key.
+    last_output: Vec<u8>
+    last_len: u64
+    /// where the diff text of the last key starts in `last_output`
+    diff_start: u64
+}
+
+/// The result of a key: how many characters to delete before the text of `TypingContext.last_diff` is added
+@derive(Copy)
+pub struct TypingDiff { deleted: u64, context_len: u64 }
+
+pub fn TypingContext.new() -> TypingContext {
+    TypingContext {
+        input: [],
+        output: [],
+        starts_in_word: false,
+        context_len: 0,
+        next_trim_len: CONTEXT_TRIM_LENGTH,
+        key_count: 0,
+        points: NO_CHECKPOINTS,
+        last_output: [],
+        last_len: 0,
+        diff_start: 0,
+    }
+}
+
+/// To call after an option of the config was changed: the settled output was for the other one
+pub fn TypingContext.options_changed(mut t: TypingContext) { t.points = NO_CHECKPOINTS }
+
+pub fn TypingContext.clear(mut t: TypingContext) {
+    t.input.clear()
+    t.output.clear()
+    t.starts_in_word = false
+    t.context_len = 0
+    t.next_trim_len = CONTEXT_TRIM_LENGTH
+    t.key_count = 0
+    t.points = NO_CHECKPOINTS
+}
+
+/// Whether what is typed after `input` goes on in a word (`false` if ॐ is read anywhere)
+priv fn ends_in_word(config: Config<u8>, input: [u8]) -> bool {
+    if !is_om_only_at_word_start(config.from, config.to) { return false }
+    let last = Encoding.char_before<u8>(input, input.len())
+    last != NO_CHAR && is_in_word(last)
+}
+
+/// Commits the start of a long context, so that a long run of letters does not make each key slower. The
+/// input is split into a head and about the last `CONTEXT_KEEP_LENGTH` of it, the split is only used when it
+/// does not change anything: the head and the tail transliterated on their own give the current output, and
+/// the tail keeps the whole context.
+@cold
+priv fn commit_context_start(mut t: TypingContext, config: Config<u8>) {
+    let split = t.input.len()
+    for _ in 1..CONTEXT_KEEP_LENGTH { split -= utf8_len(Encoding.char_before<u8>(t.input, split)) }
+    let keys = t.key_count
+    for tries in 0..CONTEXT_TRIM_TRIES {
+        split -= utf8_len(Encoding.char_before<u8>(t.input, split))
+        if split == 0 { break }
+        let tail_in_word = ends_in_word(config, t.input.view_of()[..split])
+        let tail_points = NO_CHECKPOINTS
+        let tail_output: Vec<u8> = []
+        let tail = type_utf8(config, t.input.view_of()[split..], tail_in_word, mut tail_points, mut tail_output)
+        tail_output.truncate(tail.len)
+        if tail.len == 0 || tail.context_len != t.context_len || !t.output.view_of().ends_with(tail_output) { continue }
+        // The inherent vowel option is only for the last vyanjana of the text, not for the one of the head
+        // (`kkk` is क्क्क, its head `kk` on its own would be क्क)
+        let head_config = Config.new<u8>(config.from, config.to, config.typed, true)
+        head_config.use_native_numerals = config.use_native_numerals
+        let head_points = NO_CHECKPOINTS
+        let head_output: Vec<u8> = []
+        let head = type_utf8(head_config, t.input.view_of()[..split], t.starts_in_word, mut head_points, mut head_output)
+        head_output.truncate(head.len)
+        let settled = t.output.len() - tail.len
+        if !std.slice.eq<u8>(head_output, t.output.view_of()[..settled]) { continue }
+        t.input.consume(split)
+        t.key_count = CONTEXT_KEEP_LENGTH + tries
+        t.output = move tail_output
+        t.starts_in_word = tail_in_word
+        t.next_trim_len = CONTEXT_TRIM_LENGTH
+        // the input and output were cut: start over (once) from the tail
+        t.points = NO_CHECKPOINTS
+        return
+    }
+    // no split point found, try again after some more keys
+    t.next_trim_len = keys + CONTEXT_KEEP_LENGTH
+}
+
+/// The text to add for the last key (until the context is given another one)
+@inline
+pub fn TypingContext.last_diff(t: TypingContext) -> [u8] { t.last_output.view_of()[t.diff_start..t.last_len] }
+
+/// What a key is typed as: the keys of the Vedic svaras in Tamil-Extended, and `x` (क्ष) of `Normal`, which
+/// has no typing data
+priv fn push_key(mut input: Vec<u8>, key: u32, to: Script) {
+    if to == TAMIL_EXTENDED && key == '_' {
+        input.push_str("↓")
+    } else if to == TAMIL_EXTENDED && key == '\'' {
+        input.push_str("↑")
+    } else if to == NORMAL && key == 'x' {
+        input.push_str("kSh")
+    } else if key < 0x80 {
+        input.push(key.to_u8())
+    } else {
+        let _ = input.push_scalar(key)
+    }
+}
+
+/// Processes one character of typing input. The text to add is `last_diff`.
+///
+/// - `config`: of `Engine.typing_config`, the same one for every key
+pub fn TypingContext.take_key(mut t: TypingContext, config: Config<u8>, key: u32) -> TypingDiff {
+    push_key(mut t.input, key, config.to.script)
+    t.key_count += 1
+    let new_output = std.mem.take(mut t.last_output)
+    let points = t.points
+    let typed = type_utf8(config, t.input, t.starts_in_word, mut points, mut new_output)
+    t.points = points
+
+    // the output before `settled` is the same, diff the rest (up to the start of a character, two characters
+    // can share leading bytes)
+    let common = common_len(t.output.view_of()[typed.settled..], new_output.view_of()[..typed.len])
+    let deleted = char_count(t.output.view_of()[typed.settled + common..])
+    if typed.context_len > 0 {
+        t.output.truncate(typed.settled + common)
+        t.output.push_bytes(new_output.view_of()[common..typed.len])
+        t.context_len = typed.context_len
+        if t.key_count >= t.next_trim_len { commit_context_start(mut t, config) }
+    } else {
+        let starts_in_word = ends_in_word(config, t.input)
+        t.clear()
+        t.starts_in_word = starts_in_word
+    }
+    t.last_output = move new_output
+    t.last_len = typed.len
+    t.diff_start = common
+    TypingDiff { deleted, context_len: typed.context_len }
+}
+
+/// The length of the common start of two texts, in whole characters
+priv fn common_len(prev: [u8], new: [u8]) -> u64 {
+    let common = std.bytes.common_prefix_len(prev, new)
+    while common > 0 && common < prev.len() && prev[common] & 0xc0 == 0x80 { common -= 1 }
+    common
+}
+
+priv fn char_count(text: [u8]) -> u64 {
+    let count: u64 = 0
+    for byte in text {
+        if byte & 0xc0 != 0x80 { count += 1 }
+    }
+    count
+}
+
+/// Types `text` key by key and gives the text that it makes
+pub fn TypingContext.type_all(mut t: TypingContext, config: Config<u8>, text: str) -> Vec<u8> {
+    let result = Vec.with_capacity<u8>(text.len() * 3)
+    let keys: [u8] = text
+    let at: u64 = 0
+    while at < keys.len() {
+        let key = Encoding.char_at<u8>(keys, at)
+        at += utf8_len(key)
+        let diff = t.take_key(config, key)
+        for _ in 0..diff.deleted {
+            let last = Encoding.char_before<u8>(result, result.len())
+            result.truncate(result.len() - utf8_len(last))
+        }
+        result.push_bytes(t.last_diff())
+    }
+    result
+}

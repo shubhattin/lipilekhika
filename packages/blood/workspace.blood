@@ -1,0 +1,5 @@
+/// The Blood port of the core (an experiment, see README.md), its WASM binding and its benchmark.
+Workspace {
+    members: ["core", "wasm", "bench"]
+    toolchain: "0.0.28"
+}

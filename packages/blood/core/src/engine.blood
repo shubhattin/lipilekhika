@@ -1,0 +1,698 @@
+/// The transliteration engine, the same as `engine.rs`. The input is read once, from the start to the
+/// end, by two functions:
+///
+/// - `step` reads the text at a position, whatever it is:
+///   1. A character that is copied as it is, or a preserved custom character.
+///   2. Step 1 (`matcher.blood`): the longest text of the text to krama map at this position.
+///   3. Step 2: a character without a match is the krama with the same text. An unknown character is
+///      copied.
+///
+///   Before an item is written `join` looks at the last ones: between a brahmic and an `other` script
+///   the inherent vowel, the halant and the mAtrA form of a vowel depend on what came before. After
+///   it the custom rules of the enabled options are applied (`custom_rules.blood`).
+/// - `read_usual` is a loop for the usual characters, the ones that are read on their own (or as a
+///   text of them) and written as one krama. Everything else is left to `step`.
+///
+/// Tamil-Extended has its own handling in Step 1 (`tamil_ext.blood`) and when writing.
+namespace lipi
+
+/// How the items read before are used, from the types of the two scripts
+@derive(Copy, Eq)
+pub enum Mode {
+    /// brahmic -> brahmic, or other -> other without typing: not at all
+    Plain
+    /// the inherent vowel (schwa) is written after a vyanjana
+    BrahmicToOther
+    /// a vowel after a vyanjana is its mAtrA, a vyanjana without a vowel takes the halant
+    OtherToBrahmic
+    /// typing (`Normal`) into an `other` script: only the length of the context is used
+    TypingToOther
+}
+
+/// What a transliteration works with: the data of the two scripts, and the options resolved once
+pub struct Config<U> {
+    from: view ScriptData
+    to: view ScriptData
+    /// The brahmic script of the two (`to` if there is none), whose krama kinds are used
+    brahmic: view ScriptData
+    mode: Mode
+    is_to_tamil_ext: bool
+    /// The map that is read: the keys of the target script (in typing mode, or with the
+    /// `normal_to_all:use_typing_chars` option), else the one of the source script
+    map: view Map
+    /// The typing map of the target script, if its keys are read
+    typed: Option<view TypingMap>
+    /// What joins the items: the halant (to a brahmic script), else the inherent vowel
+    joiner: Krama<U>
+    kramas: view KramaTable<U>
+    typing_mode: bool
+    use_native_numerals: bool
+    include_inherent_vowel: bool
+    /// The rules of the enabled custom options
+    rules: Vec<view Rule>
+    /// the `all_to_normal:preserve_specific_chars` option: the typing map of the source script, whose
+    /// keys are written for its custom characters
+    preserved: Option<view TypingMap>
+}
+
+/// Without custom options.
+/// - `typed`: the typing map of `to`, if its keys are read
+pub fn Config.new<U: Encoding + Copy + Storable>(from: ScriptData, to: ScriptData, move typed: Option<view TypingMap>, typing_mode: bool) -> Config<U> {
+    let mode: Mode = if from.is_brahmic && !to.is_brahmic {
+        .BrahmicToOther
+    } else if !from.is_brahmic && to.is_brahmic {
+        .OtherToBrahmic
+    } else if typing_mode {
+        .TypingToOther
+    } else {
+        .Plain
+    }
+    let kramas = Encoding.kramas<U>(to)
+    let joiner = kramas.items[if to.is_brahmic { KRAMA_HALANT.to_u64() } else { KRAMA_SCHWA.to_u64() }]
+    // (it is written like a krama of at most `TEXT_UNITS`, without a check for it)
+    assert joiner.len.to_u64() <= TEXT_UNITS
+    Config<U> {
+        from,
+        to,
+        brahmic: if mode == .BrahmicToOther { from } else { to },
+        mode,
+        is_to_tamil_ext: to.script == TAMIL_EXTENDED,
+        map: if typed is .Some(typing_map) { typing_map.map } else { from.map },
+        typed,
+        joiner,
+        kramas,
+        typing_mode,
+        use_native_numerals: true,
+        include_inherent_vowel: false,
+        rules: [],
+        preserved: .None,
+    }
+}
+
+/// The `all_to_sinhala:use_conjunct_enabling_halant` option
+pub fn Config.join_with_zwj<U: Encoding + Copy + Storable>(mut c: Config<U>) {
+    let text = c.to.halant.clone()
+    text.push_scalar(ZWJ)
+    c.joiner = krama_of_text<U>(text)
+    assert c.joiner.len.to_u64() <= TEXT_UNITS
+}
+
+/// Whether `read_usual` can read the text
+priv fn has_usual_loop<U>(c: Config<U>) -> bool {
+    c.rules.is_empty()
+        && c.preserved.is_none()
+        && c.typed.is_none()
+        && c.from.script != TAMIL_EXTENDED
+        && !(c.mode == .OtherToBrahmic && c.include_inherent_vowel)
+}
+
+/// A text that is read or written: where it is, so that an item is a few numbers and borrows nothing
+@derive(Copy)
+pub enum Text {
+    Empty
+    /// A character that has no entry
+    Char(u32)
+    /// Of the entry of the map that is read
+    Entry(u64)
+    /// Of the custom character of the target script
+    Custom(u64)
+    /// Of the custom character of the source script, and of its key
+    Preserved(u64)
+    PreservedKey(u64)
+}
+
+/// The text, empty for a `Char`
+priv fn text_of<U>(c: Config<U>, text: Text) -> view str {
+    match text {
+        .Entry(i) => c.map.entries[i].text
+        .Custom(i) => if c.typed is .Some(typed) { typed.customs[i].text } else { "" }
+        .Preserved(i) => if c.preserved is .Some(preserved) { preserved.customs[i].text } else { "" }
+        .PreservedKey(i) => if c.preserved is .Some(preserved) { preserved.map.entries[i].text } else { "" }
+        _ => ""
+    }
+}
+
+priv fn is_text<U>(c: Config<U>, text: Text, other: str) -> bool {
+    if other.is_empty() { return false }
+    match text {
+        .Empty => false
+        .Char(char) => single_char(other) == char
+        _ => text_of(c, text) == other
+    }
+}
+
+/// What is read at a position: a krama, or a text that is copied
+@derive(Copy)
+pub struct Item {
+    /// The text read
+    text: Text
+    /// Its kind in the brahmic script of the pair
+    kind: ListKind = .Nothing
+    is_halant: bool = false
+    /// Typing: longer keys start with this one, the context is kept while they can follow
+    has_next: bool = false
+    /// Nothing before it matters for what comes after it
+    ends_context: bool = false
+    /// What is written for it: the text, if it has no kramas
+    output: Text = Text.Empty
+    kramas: Kramas = NO_KRAMAS
+}
+
+/// Where typing can resume: a place between two tokens of the input
+@derive(Copy)
+pub struct Checkpoint {
+    /// position in the input
+    in_pos: u64
+    /// length of the output for the input before it, which is settled
+    out_len: u64
+    /// the context there
+    prev: PrevItems
+}
+
+/// The two places where the next key can resume, see `Checkpoints` in `engine.rs`
+@derive(Copy)
+pub struct Checkpoints {
+    /// before the last token
+    before_last: Checkpoint
+    /// after it, or the same as `before_last` if every key can change it
+    end: Checkpoint
+    /// The entry of the map of the last token
+    last_entry: u64
+}
+
+const START: Checkpoint = Checkpoint { in_pos: 0, out_len: 0, prev: NO_ITEMS }
+pub const NO_CHECKPOINTS: Checkpoints = Checkpoints { before_last: START, end: START, last_entry: NO_ENTRY }
+
+/// The one for `text`, which goes on after `end`. The last token is only read again if the next
+/// character continues it, or is a combining mark (which can split it, see `split_before_mark`).
+priv fn resume_at<U: Encoding + Copy + Storable>(points: Checkpoints, c: Config<U>, text: [U]) -> Checkpoint {
+    let key = Encoding.char_at<U>(text, points.end.in_pos)
+    if key == NO_CHAR || is_latin_combining_mark(key) { return points.before_last }
+    if points.last_entry != NO_ENTRY && c.map.entries[points.last_entry].next_of(key) != NO_ENTRY {
+        return points.before_last
+    }
+    points.end
+}
+
+/// No superscript, see `Run.skipped_superscript`
+pub const NOWHERE: u64 = 0xffff_ffff_ffff_ffff
+
+/// A pass over an input
+pub struct Run<U> {
+    text: [U]
+    /// The unit of `text` that is read next
+    pos: u64
+    /// The first `len` units are the output, the rest is room for more
+    out: Vec<U>
+    len: u64
+    /// Where each text written starts, only kept when there are custom rules (which replace the last
+    /// ones)
+    pieces: Vec<u64>
+    /// The last items read. The kinds are the ones of the brahmic script of the pair (in both
+    /// directions), the texts were the ones of the input.
+    prev: PrevItems
+    /// The entry of the map that was read last, `NO_ENTRY` for a character without one
+    last_entry: u64
+    /// Typing: the text starts inside a word, whose start is not in the context any more
+    starts_in_word: bool
+    /// Typing: ॐ at the end of the text was split (`split_om`)
+    is_om_split_at_end: bool
+    /// From Tamil-Extended: the superscript that was read with the match before it (the halant, mAtrA
+    /// or Vedic svaras in between are read next), it is skipped
+    skipped_superscript: u64
+}
+
+/// `out`: what is in it is overwritten
+priv fn new_run<U>(text: [U], move out: Vec<U>) -> Run<U> {
+    Run<U> {
+        text,
+        pos: 0,
+        out,
+        len: 0,
+        pieces: [],
+        prev: NO_ITEMS,
+        last_entry: NO_ENTRY,
+        starts_in_word: false,
+        is_om_split_at_end: false,
+        skipped_superscript: NOWHERE,
+    }
+}
+
+/// Writes the transliteration to the start of `out` (which is made longer if it is too short) and
+/// returns its length
+pub fn transliterate_to<U: Encoding + Copy + Storable>(c: Config<U>, text: [U], mut out: Vec<U>) -> u64 {
+    let run = new_run(text, std.mem.take(mut out))
+    let has_loop = has_usual_loop(c)
+    while run.pos < text.len() {
+        if has_loop && !is_after_superscript(run, c) {
+            if c.mode == .Plain { read_usual_plain(mut run, c) } else { read_usual_joined(mut run, c) }
+        }
+        step(mut run, c)
+    }
+    finish(mut run, c)
+    out = std.mem.take(mut run.out)
+    run.len
+}
+
+/// The result of `type_text`: the length of the output before what is new (it did not change), of the
+/// new output, and of the context (`0` if it can be cleared)
+@derive(Copy)
+pub struct Typed { settled: u64, len: u64, context_len: u64 }
+
+/// Typing (`Normal`) into a script: all of `text`, which goes on after the text of `points`. They are
+/// set to where the next key can resume. Only what is new is written, to the start of `out`.
+///
+/// `starts_in_word`: the character typed before `text` belongs to the same word.
+pub fn type_text<U: Encoding + Copy + Storable>(c: Config<U>, text: [U], starts_in_word: bool, mut points: Checkpoints, mut out: Vec<U>) -> Typed {
+    let start = resume_at(points, c, text)
+    let run = new_run(text, std.mem.take(mut out))
+    run.starts_in_word = starts_in_word
+    run.pos = start.in_pos
+    run.prev = start.prev
+    points.before_last = start
+    while run.pos < text.len() {
+        if has_checkpoint(run, c) { points.before_last = checkpoint(run, start.out_len) }
+        step(mut run, c)
+    }
+    points.end = if has_checkpoint(run, c) { checkpoint(run, start.out_len) } else { points.before_last }
+    points.last_entry = run.last_entry
+    run.prev.clear_if_syllable()
+    finish(mut run, c)
+    out = std.mem.take(mut run.out)
+    Typed { settled: start.out_len, len: run.len, context_len: run.prev.count() }
+}
+
+/// `type_text` of UTF-8. (Its types tell the caller that `out` borrows nothing, a generic unit could.)
+pub fn type_utf8(c: Config<u8>, text: [u8], starts_in_word: bool, mut points: Checkpoints, mut out: Vec<u8>) -> Typed {
+    type_text<u8>(c, text, starts_in_word, mut points, mut out)
+}
+
+/// Whether there is a checkpoint at `pos`. A token is read only from the text from its start, so the
+/// next key changes only the last one. There is none where that is not so:
+/// - ॐ inside a word is split after the longest match, which can change when the next key extends it:
+///   after one at the end of the text.
+/// - Tamil-Extended: a mAtrA goes before a superscript that is already written: after one.
+@inline
+priv fn has_checkpoint<U: Encoding + Copy + Storable>(run: Run<U>, c: Config<U>) -> bool {
+    !run.is_om_split_at_end && !is_after_superscript(run, c)
+}
+
+@inline
+priv fn checkpoint<U>(run: Run<U>, settled_len: u64) -> Checkpoint {
+    Checkpoint { in_pos: run.pos, out_len: settled_len + run.len, prev: run.prev }
+}
+
+/// Makes room for `units` more
+@inline
+priv fn reserve<U: Encoding + Copy + Storable>(mut run: Run<U>, units: u64) {
+    if run.out.len() - run.len < units { grow(mut run.out, units) }
+}
+
+@cold
+priv fn grow<U: Encoding + Copy + Storable>(mut out: Vec<U>, units: u64) {
+    out.append_move(Encoding.zeros<U>(out.len() + units))
+}
+
+@inline
+priv fn start_piece<U>(mut run: Run<U>, c: Config<U>) {
+    if !c.rules.is_empty() { run.pieces.push(run.len) }
+}
+
+pub fn put_text<U: Encoding + Copy + Storable>(mut run: Run<U>, c: Config<U>, text: [u8]) {
+    if text.len() == 0 { return }
+    start_piece(mut run, c)
+    reserve(mut run, text.len())
+    run.len += Encoding.write_text<U>(mut run.out.view_of_mut(), run.len, text)
+}
+
+priv fn put_item_text<U: Encoding + Copy + Storable>(mut run: Run<U>, c: Config<U>, text: Text) {
+    if text is .Char(char) {
+        let utf8 = ""
+        utf8.push_scalar(char)
+        put_text(mut run, c, utf8)
+    } else {
+        put_text(mut run, c, text_of(c, text))
+    }
+}
+
+@inline
+priv fn put<U: Encoding + Copy + Storable>(mut run: Run<U>, c: Config<U>, krama: Krama<U>) {
+    if krama.len > 0 { start_piece(mut run, c) }
+    reserve(mut run, TEXT_UNITS)
+    Encoding.write_units<U>(mut run.out.view_of_mut(), run.len, krama.units)
+    run.len += krama.len.to_u64()
+}
+
+/// The text of the krama `index` of the target script, nothing if there is none (`-1`)
+@inline
+pub fn put_krama<U: Encoding + Copy + Storable>(mut run: Run<U>, c: Config<U>, index: i16) {
+    if index < 0 { return }
+    let krama: view Krama<U> = c.kramas.items[(index & 0x7f).to_u64()]
+    if krama.len.to_u64() <= TEXT_UNITS {
+        put(mut run, c, krama)
+    } else {
+        put_text(mut run, c, c.to.krama_text(index))
+    }
+}
+
+/// The output ends with a Tamil-Extended superscript: a mAtrA, halant or Vedic svara written next goes
+/// before it
+@inline
+priv fn is_after_superscript<U: Encoding + Copy + Storable>(run: Run<U>, c: Config<U>) -> bool {
+    c.is_to_tamil_ext && is_superscript(Encoding.char_before<U>(run.out, run.len))
+}
+
+/// To Tamil-Extended, after an item was written from `start` on: if a superscript is before it, a
+/// mAtrA / halant or a Vedic svara goes before the superscript, and of a mAtrA which starts with the
+/// halant (்ரு²) only that.
+@inline(never)
+priv fn move_before_superscript<U: Encoding + Copy + Storable>(mut run: Run<U>, c: Config<U>, start: u64, kind: ListKind) {
+    let superscript = Encoding.char_before<U>(run.out, start)
+    if !is_superscript(superscript) { return }
+    let superscript_at = start - Encoding.char_len<U>(superscript)
+    let len = run.len - start
+    let halant_len = c.joiner.len.to_u64()
+    let is_matra = kind == .Matra
+    let starts_with_halant = len >= halant_len && Encoding.is_text<U>(run.out.view_of()[start..start + halant_len], c.to.halant)
+    let moved = if starts_with_halant && (is_matra || len == halant_len) {
+        halant_len
+    } else if is_matra || len > 0 && is_vedic_svara(Encoding.char_before<U>(run.out, run.len)) {
+        len
+    } else {
+        0
+    }
+    std.slice.rotate<U>(mut run.out.view_of_mut(), superscript_at, start, start + moved)
+}
+
+/// Whether the last item is a vyanjana that still needs the inherent vowel or halant
+@inline
+priv fn needs_joiner<U>(run: Run<U>, c: Config<U>) -> bool {
+    match c.mode {
+        .BrahmicToOther => run.prev.ends_with_vyanjana()
+        .OtherToBrahmic => run.prev.last_is_vyanjana()
+        _ => false
+    }
+}
+
+/// Called before an item is written: writes what the vyanjana before it still needs (the inherent
+/// vowel, the halant, or the item itself as its mAtrA), then adds the item to the context.
+///
+/// Returns `true` when the item itself was already written here (to a brahmic script, a vowel after a
+/// vyanjana is written as its mAtrA).
+@inline
+priv fn join<U: Encoding + Copy + Storable>(mut run: Run<U>, c: Config<U>, item: Item) -> bool {
+    if c.mode == .Plain { return false }
+    let kind: ListKind = if c.mode == .TypingToOther { .Nothing } else { item.kind }
+    // the syllable is complete, an `anya` after it starts with an empty context
+    if kind == .Anya { run.prev.clear_if_syllable() }
+    let is_nuqta = is_text(c, item.text, c.brahmic.nuqta)
+    let is_written = false
+    if c.mode == .BrahmicToOther {
+        if kind != .Matra && !item.is_halant && !is_nuqta && needs_joiner(run, c) { put(mut run, c, c.joiner) }
+    } else if c.mode == .OtherToBrahmic {
+        let start = run.len
+        let after_vyanjana = run.prev.last_is_vyanjana()
+        let owes_halant = if c.include_inherent_vowel {
+            // the skipped halant is added when a vyanjana follows
+            kind == .Vyanjana && run.prev.ends_with_vyanjana()
+        } else {
+            // default transliteration behavior (without schwa deletion)
+            after_vyanjana && !item.is_halant
+        }
+        is_written = after_vyanjana && kind.is_vowel()
+        if is_written && kind == .Svara {
+            let svara = item.kramas.first()
+            if svara >= 0 { put_krama(mut run, c, c.kramas.items[(svara & 0x7f).to_u64()].after_vyanjana.to_i16()) }
+        } else if is_written {
+            put_item_text(mut run, c, item.text)
+        } else if owes_halant {
+            put(mut run, c, c.joiner)
+        }
+        if c.is_to_tamil_ext { move_before_superscript(mut run, c, start, .Matra) }
+    }
+    // Typing: the context is also kept after a superscript, so that a Vedic svara typed next goes
+    // before it (eg `RR` -> `ரூ²`)
+    let last = item.kramas.last()
+    let ends_with_superscript = last >= 0 && c.kramas.items[(last & 0x7f).to_u64()].ends_with_superscript
+    if c.typing_mode && !item.has_next && kind != .Vyanjana && !ends_with_superscript && !is_after_superscript(run, c) {
+        run.prev = NO_ITEMS
+    } else {
+        run.prev.push(kind, is_nuqta)
+    }
+    is_written
+}
+
+/// Writes an item, which was read from `start` on
+priv fn write<U: Encoding + Copy + Storable>(mut run: Run<U>, c: Config<U>, item: Item, start: u64) {
+    let has_rules = !c.rules.is_empty()
+    if !join(mut run, c, item) {
+        let item_start = run.len
+        put_item_text(mut run, c, item.output)
+        for i in 0..item.kramas.len() {
+            put_krama(mut run, c, item.kramas.items[i])
+            // The rules see every piece of a match, not only the last: Romanized sh (स्ह) -> ස්‍හ with
+            // the Sinhala conjunct ZWJ
+            if has_rules && i + 1 < item.kramas.len() {
+                apply_custom_rules(mut run, c, start, item.kramas, i + 1)
+            }
+        }
+        if c.is_to_tamil_ext && item.kramas.len() > 0 {
+            move_before_superscript(mut run, c, item_start, c.to.krama_kind(item.kramas.last()))
+        }
+    }
+    if item.ends_context { run.prev = NO_ITEMS }
+    if has_rules && item.kramas.len() > 0 { apply_custom_rules(mut run, c, start, item.kramas, item.kramas.len()) }
+}
+
+/// The key of `char`, if that is a custom character of the source script whose key is written (unless
+/// it starts a longer text, the Sinhala ZWJ + al-lakuna `‍්` is a halant)
+priv fn preserved_char<U: Encoding + Copy + Storable>(run: Run<U>, c: Config<U>, preserved: TypingMap, char: u32) -> Option<Item> {
+    let i = preserved.customs.len()
+    while i > 0 {
+        i -= 1
+        if single_char(preserved.customs[i].text) == char {
+            if is_only_read_in_longer_text(run, c, char) { return .None }
+            let output: Text = if preserved.customs[i].key is .Some(key) { .PreservedKey(key) } else { .Empty }
+            return .Some(Item { text: .Preserved(i), kind: preserved.customs[i].kind, output })
+        }
+    }
+    .None
+}
+
+/// Reads the text at `pos`: one character or the longest text of the map there
+priv fn step<U: Encoding + Copy + Storable>(mut run: Run<U>, c: Config<U>) {
+    let start = run.pos
+    if read(mut run, c) is .Some(item) { write(mut run, c, item, start) }
+}
+
+/// The item at `pos`, `None` if nothing is written for it
+@inline
+priv fn read<U: Encoding + Copy + Storable>(mut run: Run<U>, c: Config<U>) -> Option<Item> {
+    let start = run.pos
+    let char = Encoding.char_at<U>(run.text, start)
+    if char == NO_CHAR { return .None }
+    run.pos += Encoding.char_len<U>(char)
+    if run.skipped_superscript != NOWHERE && start >= run.skipped_superscript {
+        // a Tamil-Extended superscript that was read with a match before it (and is not inside
+        // another)
+        let is_skipped = start == run.skipped_superscript
+        run.skipped_superscript = NOWHERE
+        if is_skipped { return .None }
+    }
+    if c.preserved is .Some(preserved) {
+        let item = preserved_char(run, c, preserved, char)
+        if item.is_some() { return item }
+    }
+
+    // Step 1: Search for the character in the text to krama map
+    let first = c.map.chars.get(char)
+    let is_kept_digit = !c.use_native_numerals && char >= '0' && char <= '9'
+    let is_entry = first < DIRECT_KRAMA_FLAG
+    let index = if is_entry && !is_kept_digit { match_text_to_krama(mut run, c, first.to_u64(), start) } else { NO_ENTRY }
+    run.last_entry = index
+    let item = Item { text: .Char(char) }
+    if index != NO_ENTRY {
+        let entry: view Entry = c.map.entries[index]
+        let has_next = !entry.next.is_empty()
+        item.text = .Entry(index)
+        if c.typed is .Some(typed) && entry.custom is .Some(custom) {
+            // A key that is a custom script character of the target script
+            item.kind = typed.customs[custom.to_u64()].kind
+            item.has_next = has_next
+            item.output = .Custom(custom.to_u64())
+            return .Some(item)
+        }
+        item.kind = entry.kind
+        // (a Tamil-Extended mAtrA can start with the halant: ்ரு²)
+        item.is_halant = entry.kramas.is_only(KRAMA_HALANT)
+            || c.from.script == TAMIL_EXTENDED && entry.text.starts_with(c.from.halant)
+        // (to a brahmic script only one with a krama of its own keeps the context)
+        item.has_next = has_next && (entry.has_krama || c.mode != .OtherToBrahmic)
+        item.kramas = entry.kramas
+    } else {
+        // Step 2: Search for it in the krama texts
+        let krama: i16 = if is_kept_digit || first >= SKIP_CHAR_TAG {
+            -1
+        } else if is_entry {
+            c.from.krama_of_char(char)
+        } else {
+            (first & 0x7fff).to_i16()
+        }
+        item.kind = ListKind.of_krama(krama)
+        item.is_halant = krama == KRAMA_HALANT
+        item.kramas = Kramas.one(krama)
+    }
+    if item.kramas.has_output() { return .Some(item) }
+
+    // Not read as any krama: written as it is. A ZWJ / ZWNJ only changes how a Brahmic text is shown (a
+    // conjunct, half form or the eyelash ra र‍्), it is not written in Normal / Romanized and does not
+    // end the syllable: क्‍ष and क‍्ष are kSha
+    if c.mode == .BrahmicToOther && (char == ZWJ || char == ZWNJ) { return .None }
+    // (the start of longer keys keeps the context in typing, like `c` of `ch`)
+    let is_prefix = item.kramas.len() > 0
+    .Some(Item {
+        text: item.text,
+        is_halant: is_text(c, item.text, c.brahmic.halant),
+        has_next: item.has_next && is_prefix,
+        ends_context: !(is_kept_digit || is_prefix && c.typing_mode),
+        output: item.text,
+    })
+}
+
+/// The inherent vowel / halant that a last vyanjana still needs
+priv fn finish<U: Encoding + Copy + Storable>(mut run: Run<U>, c: Config<U>) {
+    let is_kept = c.mode == .OtherToBrahmic && c.include_inherent_vowel
+    if needs_joiner(run, c) && !is_kept {
+        let start = run.len
+        put(mut run, c, c.joiner)
+        if c.is_to_tamil_ext { move_before_superscript(mut run, c, start, .Matra) }
+    }
+}
+
+@derive(Copy)
+struct Longest { item: u32, end: u64 }
+
+/// A text of several usual characters: follows the map from the character of the index `first` (which
+/// ends at `end`), which `next` continues, to the longest one. `None` if it is left to `step`.
+@cold
+priv fn follow_usual<U: Encoding + Copy + Storable>(table: UsualChars, text: [U], end: u64, first: u64, next: UsualChar) -> Option<Longest> {
+    let end = end
+    let next = next
+    let item = table.items[first]
+    let entry = table.entries[first].to_u64()
+    while continues(item, next.index) {
+        // (`0` is "no next character" in an item)
+        if next.index == 0 { return .None }
+        let from = table.entry_items[entry]
+        entry = if next.index == (item & 0xff).to_u64() { from.next_0 } else { from.next_1 }.to_u64()
+        item = table.entry_items[entry].item
+        end += next.len
+        next = Encoding.usual_char<U>(text, end, table.block)
+    }
+    // (one without an index can be a combining mark, see `split_before_mark`)
+    if next.index != NO_INDEX || end == text.len() { .Some(Longest { item, end }) } else { .None }
+}
+
+/// Units that are free in the output at the start of a step of `read_usual`
+const ROOM: u64 = 32
+
+/// The state of the loop of `read_usual`, in registers
+@derive(Copy)
+struct Cursor { pos: u64, len: u64, after_vyanjana: bool, is_out_full: bool }
+
+/// Reads the usual characters from `pos` on, up to one that is left to `step`
+@inline(always)
+priv fn read_usual<U: Encoding + Copy + Storable>(mut run: Run<U>, c: Config<U>, has_context: bool) {
+    let at = Cursor { pos: run.pos, len: run.len, after_vyanjana: needs_joiner(run, c), is_out_full: true }
+    while at.is_out_full {
+        reserve(mut run, ROOM)
+        at = usual_loop(run.text, mut run.out.view_of_mut(), c, c.from.usual_chars[0], at, has_context)
+        run.len = at.len
+    }
+    // (if nothing was read, `prev` can be more than the loop knows: a vyanjana + nuqta)
+    if at.pos != run.pos {
+        run.pos = at.pos
+        run.prev = NO_ITEMS
+        if at.after_vyanjana { run.prev.push(.Vyanjana, false) }
+    }
+}
+
+@inline(never)
+priv fn read_usual_plain<U: Encoding + Copy + Storable>(mut run: Run<U>, c: Config<U>) { read_usual(mut run, c, false) }
+
+@inline(never)
+priv fn read_usual_joined<U: Encoding + Copy + Storable>(mut run: Run<U>, c: Config<U>) { read_usual(mut run, c, true) }
+
+/// Why this is fast, without anything unsafe:
+/// - One check per step tells that `ROOM` units are free. What a step writes is at most two texts of
+///   `TEXT_UNITS`, each one store. In UTF-8 the compiler drops the bounds checks of both, in UTF-16 it keeps
+///   one for each store.
+/// - The tables have a length that is known, and the indexes into them a known number of bits.
+/// - The slice of the output is a parameter, and the state a value: both stay in registers.
+@inline(always)
+@overflow(wrap)
+priv fn usual_loop<U: Encoding + Copy + Storable>(text: [U], mut out: [U], c: Config<U>, table: UsualChars, start: Cursor, has_context: bool) -> Cursor from {} {
+    let pos = start.pos
+    let len = start.len
+    let after_vyanjana = start.after_vyanjana
+    let is_out_full = false
+    let kramas = c.kramas
+    let joiner = c.joiner
+    let joiner_len = (joiner.len & 0xf).to_u64()
+    let block = table.block
+    let slow_bits = if c.use_native_numerals { SLOW } else { SLOW | IS_ASCII_DIGIT }
+    if out.len() < ROOM { return Cursor { pos, len, after_vyanjana, is_out_full: true } }
+    // (`usual_char` of UTF-8 reads 4 bytes, it needs no check for a text that short)
+    if text.len() < 4 { return Cursor { pos, len, after_vyanjana, is_out_full: false } }
+    let limit = out.len() - ROOM
+    let char = Encoding.usual_char<U>(text, pos, block)
+    loop {
+        let item = table.items[char.index]
+        let end = pos + char.len
+        let next = Encoding.usual_char<U>(text, end, block)
+        if continues(item, next.index) {
+            match follow_usual(table, text, end, char.index, next) {
+                .Some(longest) => {
+                    item = longest.item
+                    end = longest.end
+                }
+                .None => break
+            }
+            next = Encoding.usual_char<U>(text, end, block)
+        }
+        let krama_index = item >> KRAMA_SHIFT & 0x7f
+        if has_context && after_vyanjana && item & IS_VOWEL_KEY != 0 {
+            krama_index = kramas.items[krama_index.to_u64()].after_vyanjana.to_u32() & 0x7f
+        }
+        let krama: view Krama<U> = kramas.items[krama_index.to_u64()]
+        let next_bits = next.index.to_u32() << 18 & NEXT_NO_INDEX
+        if item & (slow_bits | next_bits) != 0 { break }
+        if Encoding.has_long_kramas<U>() && krama.len.to_u64() > TEXT_UNITS { break }
+        if len > limit {
+            is_out_full = true
+            break
+        }
+        if has_context {
+            // (always written, only its length depends on whether it is there: no branch)
+            Encoding.write_units<U>(mut out, len, joiner.units)
+            len += if after_vyanjana && item & TAKES_JOINER != 0 { joiner_len } else { 0 }
+            after_vyanjana = item & IS_VYANJANA != 0
+        }
+        if item & COPY != 0 {
+            // (only ASCII characters are copied here)
+            out[len] = Encoding.of_ascii<U>(char.index)
+            len += 1
+        } else {
+            Encoding.write_units<U>(mut out, len, krama.units)
+            len += krama.len.to_u64()
+            // (a halant, mAtrA or Vedic svara that comes next goes before it)
+            if krama.ends_with_superscript {
+                pos = end
+                break
+            }
+        }
+        pos = end
+        char = next
+    }
+    Cursor { pos, len, after_vyanjana, is_out_full }
+}

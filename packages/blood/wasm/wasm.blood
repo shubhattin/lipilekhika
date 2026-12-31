@@ -1,0 +1,46 @@
+/// The WASM binding, the counterpart of `packages/js/wasm/src/lib.rs`: numbers and UTF-16 buffers in the
+/// linear memory, nothing is converted.
+///
+/// Two things differ from it, as Blood has no mutable globals and no pointer to a slice for user code:
+/// - The script data lives in a box whose handle JS keeps and passes to every call.
+/// - The output is copied to a buffer of the caller. (One more copy, but no allocation per call.)
+namespace lipi_wasm
+
+pub struct State {
+    engine: lipi.Engine
+    /// The first units are the last output. It is kept for the next call.
+    output: Vec<u16>
+    len: u64
+}
+
+/// Makes the state, its handle is the first argument of the other functions
+@export("lipi_new")
+pub fn lipi_new() -> u64 {
+    std.hot.box_new(State { engine: lipi.Engine.new(), output: [], len: 0 })
+}
+
+/// Transliterates `text` and returns the length of the output. It is in `out` if it fits, else
+/// `lipi_output` gives it.
+@export("lipi_transliterate")
+pub fn lipi_transliterate(state: u64, text: [u16], from_id: u32, to_id: u32, options: u32, mut out: [u16]) -> u32 {
+    let from = lipi.Script.from_id(from_id)
+    let to = lipi.Script.from_id(to_id)
+    // (`core.ts` checks the arguments)
+    assert from.is_some() && to.is_some()
+    let from = from ?? lipi.NORMAL
+    let to = to ?? lipi.NORMAL
+    let s = std.hot.box_take<State>(state)
+    s.len = s.engine.transliterate_to<u16>(text, from, to, options, mut s.output)
+    if s.len <= out.len() { let _ = out.copy_from(s.output.view_of()[..s.len]) }
+    let len = s.len.to_u32()
+    std.hot.box_put(state, move s)
+    len
+}
+
+/// Copies the last output, which was longer than the buffer of its call
+@export("lipi_output")
+pub fn lipi_output(state: u64, mut out: [u16]) {
+    let s = std.hot.box_take<State>(state)
+    let _ = out.copy_from(s.output.view_of()[..s.len])
+    std.hot.box_put(state, move s)
+}

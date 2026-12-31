@@ -1,0 +1,7 @@
+/// The transliteration and typing engine. No capabilities and no `ffi`: the compiler refuses raw
+/// pointers (`std.Unsafe`), C and host calls in here.
+Package {
+    name: "lipilekhika"
+    src: "src"
+    caps: []
+}

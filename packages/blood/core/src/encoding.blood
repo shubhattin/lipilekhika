@@ -1,0 +1,308 @@
+/// The two encodings that the engine reads and writes: UTF-8 (units are `u8`) and UTF-16 (`u16`),
+/// for the languages whose strings are UTF-16 (JavaScript, Java). There are no associated types, so
+/// the unit is the type which has the trait.
+namespace lipi
+
+/// A character of the input of the loop of the usual ones: its index in `UsualChars.items` and its
+/// length
+@derive(Copy)
+pub struct UsualChar { index: u64, len: u64 }
+
+/// The end of the text. (The length is not used, one that every character can have is faster.)
+const USUAL_END: UsualChar = UsualChar { index: 256, len: 1 }
+
+pub trait Encoding {
+    fn zero() -> Self from {};
+    fn of_ascii(c: u64) -> Self from {};
+    fn copy_of(text: [Self]) -> Vec<Self> from {};
+    /// `count` empty units
+    fn zeros(count: u64) -> Vec<Self>;
+    /// A krama can have more than `TEXT_UNITS` units (`make_kramas` checks it if not)
+    fn has_long_kramas() -> bool;
+    /// Units to allocate for the output of an input of `len` units, so that it rarely has to grow
+    fn capacity_for(len: u64, from: ScriptData, to: ScriptData) -> u64;
+    /// The character at `pos`, `NO_CHAR` at the end of the text
+    fn char_at(text: [Self], pos: u64) -> u32;
+    /// The character before `end`, `NO_CHAR` at the start of the text
+    fn char_before(text: [Self], end: u64) -> u32;
+    fn char_len(c: u32) -> u64;
+    /// The length of a UTF-8 text in this encoding
+    fn text_len(text: [u8]) -> u64;
+    /// Writes a UTF-8 text, there is room for as many units as it has bytes. Returns its length.
+    fn write_text(mut out: [Self], at: u64, text: [u8]) -> u64;
+    /// Whether `units` are a UTF-8 text in this encoding
+    fn is_text(units: [Self], text: [u8]) -> bool;
+    /// The character at `pos` for the loop of the usual ones, `USUAL_END` at the end
+    fn usual_char(text: [Self], pos: u64, block: Block) -> UsualChar;
+    /// Writes all of the units (which is faster than how many there are)
+    fn write_units(mut out: [Self], at: u64, units: [Self; 8]);
+    /// Makes the kramas of a script in this encoding, if they are not yet
+    fn load_kramas(mut d: ScriptData);
+    /// The kramas that `load_kramas` made
+    fn kramas(d: ScriptData) -> view KramaTable<Self>;
+}
+
+/// `text` as a krama, which is not a svara
+@cold
+pub fn krama_of_text<U: Encoding + Copy + Storable>(text: [u8]) -> Krama<U> {
+    let long = Encoding.zeros<U>(text.len() + TEXT_UNITS)
+    let len = Encoding.write_text<U>(mut long.view_of_mut(), 0, text)
+    let units: [U; 8] = [Encoding.zero<U>(); 8]
+    if len <= TEXT_UNITS {
+        for i in 0..len { units[i] = long[i].clone() }
+    }
+    Krama {
+        units,
+        len: std.num.min(len, 255).to_u8(),
+        after_vyanjana: 0,
+        ends_with_superscript: is_superscript(Encoding.char_before<u8>(text, text.len())),
+    }
+}
+
+/// `text`, which is UTF-8, as a `str`. (`std.text.from_utf8_lossy` checks it, that is 8 KB in the WASM
+/// module.)
+@cold
+pub fn str_of(text: [u8]) -> str {
+    let result = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let c = Encoding.char_at<u8>(text, at)
+        result.push_scalar(c)
+        at += utf8_len(c)
+    }
+    result
+}
+
+/// The order of two short texts. (`std.bytes.cmp` is made for long ones.)
+pub fn order_of(a: [u8], b: [u8]) -> Ordering {
+    let shorter = std.num.min(a.len(), b.len())
+    for i in 0..shorter {
+        if a[i] != b[i] { return if a[i] < b[i] { .Less } else { .Greater } }
+    }
+    if a.len() == b.len() { .Equal } else if a.len() < b.len() { .Less } else { .Greater }
+}
+
+@inline
+pub fn utf8_len(c: u32) -> u64 {
+    if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+}
+
+impl Encoding for u8 {
+    fn zero() -> u8 { 0 }
+
+    @inline(always)
+    fn of_ascii(c: u64) -> u8 { c.to_u8() }
+
+    fn copy_of(text: [u8]) -> Vec<u8> { text.to_vec() }
+
+    fn zeros(count: u64) -> Vec<u8> { Vec.zeroed_u8(count) }
+
+    @inline(always)
+    fn has_long_kramas() -> bool { true }
+
+    fn capacity_for(len: u64, from: ScriptData, to: ScriptData) -> u64 {
+        // ASCII to 3 bytes, or 3 to 4 bytes (or to a letter and its inherent vowel)
+        if !from.is_brahmic && to.is_brahmic { len * 3 } else { len + len / 2 }
+    }
+
+    @inline
+    fn char_at(text: [u8], pos: u64) -> u32 {
+        if pos >= text.len() { return NO_CHAR }
+        let first = text[pos].to_u32()
+        if first < 0x80 { return first }
+        let second = text[pos + 1].to_u32() & 0x3f
+        if first < 0xe0 { return (first & 0x1f) << 6 | second }
+        let third = text[pos + 2].to_u32() & 0x3f
+        if first < 0xf0 { return (first & 0xf) << 12 | second << 6 | third }
+        (first & 7) << 18 | second << 12 | third << 6 | text[pos + 3].to_u32() & 0x3f
+    }
+
+    @inline
+    fn char_before(text: [u8], end: u64) -> u32 {
+        if end == 0 { return NO_CHAR }
+        let start = end - 1
+        while start > 0 && text[start] & 0xc0 == 0x80 { start -= 1 }
+        Encoding.char_at<u8>(text, start)
+    }
+
+    @inline
+    fn char_len(c: u32) -> u64 { utf8_len(c) }
+
+    fn text_len(text: [u8]) -> u64 { text.len() }
+
+    @inline
+    fn write_text(mut out: [u8], at: u64, text: [u8]) -> u64 {
+        for i in 0..text.len() { out[at + i] = text[i] }
+        text.len()
+    }
+
+    fn is_text(units: [u8], text: [u8]) -> bool { std.slice.eq(units, text) }
+
+    /// Reads 4 bytes as one number, see `usual_char_of`
+    @inline(always)
+    fn usual_char(text: [u8], pos: u64, block: Block) -> UsualChar {
+        let n = text.len()
+        // (written like this the bounds check of the load is the same comparison)
+        if n < 4 || pos > n - 4 { return last_usual_char(text, pos, block) }
+        usual_char_of(std.bytes.load_u32_le(text, pos), block)
+    }
+
+    @inline(always)
+    fn write_units(mut out: [u8], at: u64, units: [u8; 8]) {
+        std.bytes.store_u64_le_slice(mut out, at, std.bytes.load_u64_le(units, 0))
+    }
+
+    fn load_kramas(mut d: ScriptData) {
+        if d.utf8_kramas.is_empty() {
+            let kramas = make_kramas<u8>(d)
+            d.utf8_kramas.push(move kramas)
+        }
+    }
+
+    @inline(always)
+    fn kramas(d: ScriptData) -> view KramaTable<u8> { d.utf8_kramas[0] }
+}
+
+/// The character that starts in the lowest of 4 bytes: an ASCII one or one of the block of the script (3
+/// bytes), told without the branches of UTF-8 (see `BLOCK_KEY_MASK` for the bits).
+///
+/// The branch is wanted: it is predicted well, and with a conditional move instead the next character can
+/// only be loaded when the length of this one is known (6% slower).
+@inline(always)
+priv fn usual_char_of(units: u32, block: Block) -> UsualChar {
+    if units & BLOCK_KEY_MASK == block.key {
+        // bit 6 of the character is bit 0 of the 2nd byte, the bits below are the ones of the 3rd
+        let place = units >> 2 & 0x40 | units >> 16 & 0x3f
+        return UsualChar { index: (0x80 | place).to_u64(), len: 3 }
+    }
+    let first = units & 0xff
+    UsualChar { index: if first < 0x80 { first } else { 256 }.to_u64(), len: 1 }
+}
+
+/// The same for less than 4 bytes at the end of the text
+@cold
+priv fn last_usual_char(text: [u8], pos: u64, block: Block) -> UsualChar {
+    if pos >= text.len() { return USUAL_END }
+    let units: u32 = 0
+    for i in 0..text.len() - pos { units |= text[pos + i].to_u32() << (8 * i).to_u32() }
+    usual_char_of(units, block)
+}
+
+/// The character of two units, U+FFFD if they are not a surrogate pair
+@inline(never)
+priv fn char_of_pair(high: u32, low: u32) -> u32 {
+    if high >= 0xd800 && high < 0xdc00 && low >= 0xdc00 && low < 0xe000 {
+        0x10000 + ((high & 0x3ff) << 10 | low & 0x3ff)
+    } else {
+        0xfffd
+    }
+}
+
+/// UTF-16 as the languages with such strings have it: a surrogate without its other half is read
+/// (and written) as U+FFFD.
+impl Encoding for u16 {
+    fn zero() -> u16 { 0 }
+
+    @inline(always)
+    fn of_ascii(c: u64) -> u16 { c.to_u16() }
+
+    fn copy_of(text: [u16]) -> Vec<u16> { text.to_vec() }
+
+    fn zeros(count: u64) -> Vec<u16> { Vec.filled(count, 0) }
+
+    @inline(always)
+    fn has_long_kramas() -> bool { false }
+
+    fn capacity_for(len: u64, _from: ScriptData, to: ScriptData) -> u64 {
+        // a character of a script outside the BMP (its halant too) is two units
+        let is_in_bmp = Encoding.text_len<u16>(to.joiner) == 1
+        // (a very long text can still grow: the memory of a WASM module is 4 GB)
+        len + if is_in_bmp { std.num.min(len / 4, 1 << 20) } else { len }
+    }
+
+    @inline
+    fn char_at(text: [u16], pos: u64) -> u32 {
+        if pos >= text.len() { return NO_CHAR }
+        let unit = text[pos].to_u32()
+        if unit & 0xf800 != 0xd800 { return unit }
+        char_of_pair(unit, if pos + 1 < text.len() { text[pos + 1].to_u32() } else { 0 })
+    }
+
+    @inline
+    fn char_before(text: [u16], end: u64) -> u32 {
+        if end == 0 { return NO_CHAR }
+        let unit = text[end - 1].to_u32()
+        if unit & 0xf800 != 0xd800 { return unit }
+        char_of_pair(if end > 1 { text[end - 2].to_u32() } else { 0 }, unit)
+    }
+
+    @inline
+    fn char_len(c: u32) -> u64 { if c < 0x10000 { 1 } else { 2 } }
+
+    fn text_len(text: [u8]) -> u64 {
+        let len: u64 = 0
+        for byte in text {
+            // (a character of 4 bytes is two units)
+            if byte & 0xc0 != 0x80 { len += if byte >= 0xf0 { 2 } else { 1 } }
+        }
+        len
+    }
+
+    @inline
+    fn write_text(mut out: [u16], at: u64, text: [u8]) -> u64 {
+        let end = at
+        let pos: u64 = 0
+        while pos < text.len() {
+            let c = Encoding.char_at<u8>(text, pos)
+            pos += utf8_len(c)
+            if c < 0x10000 {
+                out[end] = c.to_u16()
+                end += 1
+            } else {
+                out[end] = (0xd800 + ((c - 0x10000) >> 10)).to_u16()
+                out[end + 1] = (0xdc00 | c & 0x3ff).to_u16()
+                end += 2
+            }
+        }
+        end - at
+    }
+
+    fn is_text(units: [u16], text: [u8]) -> bool {
+        let at: u64 = 0
+        let pos: u64 = 0
+        while pos < text.len() {
+            let c = Encoding.char_at<u8>(text, pos)
+            if Encoding.char_at<u16>(units, at) != c { return false }
+            pos += utf8_len(c)
+            at += Encoding.char_len<u16>(c)
+        }
+        at == units.len()
+    }
+
+    @inline(always)
+    fn usual_char(text: [u16], pos: u64, block: Block) -> UsualChar {
+        if pos >= text.len() { return USUAL_END }
+        let unit = text[pos].to_u32()
+        let in_block = 0x80 | unit & 0x7f
+        let other = if unit < 0x80 { unit } else { 256 }
+        UsualChar { index: if unit >> 7 == block.id { in_block } else { other }.to_u64(), len: 1 }
+    }
+
+    /// (One check for all 8. If each unit has its own, the compiler adds a second copy of the loop for when
+    /// one fails: 6% slower in WASM on V8.)
+    @inline(always)
+    fn write_units(mut out: [u16], at: u64, units: [u16; 8]) {
+        assert at <= out.len() && out.len() - at >= 8
+        for i in 0..8u64 { out[at + i] = units[i] }
+    }
+
+    fn load_kramas(mut d: ScriptData) {
+        if d.utf16_kramas.is_empty() {
+            let kramas = make_kramas<u16>(d)
+            d.utf16_kramas.push(move kramas)
+        }
+    }
+
+    @inline(always)
+    fn kramas(d: ScriptData) -> view KramaTable<u16> { d.utf16_kramas[0] }
+}

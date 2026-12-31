@@ -1,0 +1,8 @@
+/// Checks the port against the shared corpus and times it (see `scripts/bench.ts`).
+Package {
+    name: "lipilekhika_bench"
+    src: "."
+    entry: "lipi_bench.main"
+    deps: [Dep { name: "lipilekhika", caps: [] }]
+    caps: [.Env, .Fs, .Stdio]
+}

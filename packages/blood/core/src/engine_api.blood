@@ -1,0 +1,137 @@
+namespace lipi
+
+/// The custom options, a bit each (the order of `CustomOptions` in Rust)
+pub const OPTION_COUNT: u64 = 9
+pub const REPLACE_PANCHAM_WITH_N: u32 = 1 << 0
+pub const REPLACE_PANCHAM_WITH_ANUSVARA: u32 = 1 << 1
+pub const SINHALA_CONJUNCT_HALANT: u32 = 1 << 2
+pub const REMOVE_VIRAMA: u32 = 1 << 3
+pub const REPLACE_AVAGRAHA_WITH_A: u32 = 1 << 4
+pub const USE_TYPING_CHARS: u32 = 1 << 5
+pub const PRESERVE_SPECIFIC_CHARS: u32 = 1 << 6
+pub const INCLUDE_INHERENT_VOWEL: u32 = 1 << 7
+pub const KEEP_ASCII_NUMERALS: u32 = 1 << 8
+
+/// The data of the scripts, each decoded on its first use. (Rust and Go keep it in statics. Blood has
+/// no mutable globals, so the caller has it.)
+pub struct Engine {
+    priv lines: Vec<Line>
+    priv alphabet: Alphabet
+    /// (one or none, by `Script.index`)
+    priv scripts: Vec<Vec<ScriptData>>
+    priv typing_maps: Vec<Vec<TypingMap>>
+    priv options: Vec<CustomOption>
+    /// The output of `transliterate` before it is copied to a text of its length. It is kept: Blood can only
+    /// write to memory that has a value, so a new one would be filled with zeros every time.
+    priv scratch: Vec<u8>
+}
+
+@cold
+pub fn Engine.new() -> Engine {
+    let lines = read_lines()
+    let alphabet = read_alphabet(lines)
+    let scripts: Vec<Vec<ScriptData>> = []
+    for _ in 0..SCRIPT_COUNT { scripts.push([]) }
+    let typing_maps: Vec<Vec<TypingMap>> = []
+    for _ in 0..NO_TYPING_MAP + 1 { typing_maps.push([]) }
+    Engine { lines, alphabet, scripts, typing_maps, options: [], scratch: [] }
+}
+
+/// Decodes a script, if it is not yet
+@cold
+priv fn load_script(mut e: Engine, script: Script) {
+    if e.scripts[script.index()].is_empty() {
+        let data = read_script(e.lines, e.alphabet, script)
+        e.scripts[script.index()].push(move data)
+    }
+}
+
+/// Makes what is needed to read `from` and to write `to` in the encoding of `U`
+priv fn load_pair<U: Encoding + Copy + Storable>(mut e: Engine, from: Script, to: Script) {
+    load_script(mut e, from)
+    load_script(mut e, to)
+    if e.scripts[from.index()][0].usual_chars.is_empty() {
+        let usual_chars = UsualChars.of(e.scripts[from.index()][0])
+        e.scripts[from.index()][0].usual_chars.push(move usual_chars)
+    }
+    Encoding.load_kramas<U>(mut e.scripts[to.index()][0])
+}
+
+/// Makes the typing map of a script, if it is not yet
+@cold
+priv fn load_typing_map(mut e: Engine, script: Script) {
+    let index = e.scripts[script.index()][0].typing_map
+    if !e.typing_maps[index].is_empty() { return }
+    load_script(mut e, NORMAL)
+    let map = read_typing_map(e.lines, e.alphabet, index, e.scripts[NORMAL.index()][0].krama_texts)
+    e.typing_maps[index].push(move map)
+}
+
+/// Makes the typing context of a script possible (see `Engine.typing`)
+pub fn Engine.load_typing(mut e: Engine, script: Script) {
+    load_pair<u8>(mut e, NORMAL, script)
+    load_typing_map(mut e, script)
+}
+
+/// The configuration of a typing context, `load_typing` was called before
+pub fn Engine.typing_config(e: Engine, script: Script) -> Config<u8> from { e } {
+    let to: view ScriptData = e.scripts[script.index()][0]
+    Config.new<u8>(e.scripts[NORMAL.index()][0], to, .Some(e.typing_maps[to.typing_map][0]), true)
+}
+
+/// Transliterates `text` to the start of `out` (which is made longer if it is too short, what was in it is
+/// overwritten) and returns the length of the result. The units are UTF-8 (`u8`) or UTF-16 (`u16`).
+///
+/// - `options`: the bits of the custom options
+pub fn Engine.transliterate_to<U: Encoding + Copy + Storable>(mut e: Engine, text: [U], from: Script, to: Script, options: u32, mut out: Vec<U>) -> u64 {
+    if from == to {
+        out = Encoding.copy_of<U>(text)
+        return text.len()
+    }
+    load_pair<U>(mut e, from, to)
+    if options != 0 {
+        if e.options.is_empty() {
+            for i in 0..OPTION_COUNT { e.options.push(read_option(e.lines, i)) }
+        }
+        load_typing_map(mut e, from)
+        load_typing_map(mut e, to)
+    }
+    let from: view ScriptData = e.scripts[from.index()][0]
+    let to: view ScriptData = e.scripts[to.index()][0]
+    let capacity = Encoding.capacity_for<U>(text.len(), from, to) + ROOM
+    if out.len() < capacity { out = Encoding.zeros<U>(capacity) }
+    if options == 0 {
+        return transliterate_to(Config.new<U>(from, to, .None, false), text, mut out)
+    }
+    // Only the options which are for this script pair, and their rules in one list
+    let active: u32 = 0
+    let rules: Vec<view Rule> = []
+    for i in 0..OPTION_COUNT {
+        let bit: u32 = 1 << i.to_u32()
+        if options & bit != 0 && e.options[i].is_for(from, to) {
+            active |= bit
+            for j in 0..e.options[i].rules.len() {
+                let rule: view Rule = e.options[i].rules[j]
+                rules.push(rule)
+            }
+        }
+    }
+    let typed: Option<view TypingMap> = if active & USE_TYPING_CHARS != 0 { .Some(e.typing_maps[to.typing_map][0]) } else { .None }
+    let config = Config.new<U>(from, to, move typed, false)
+    config.rules = rules
+    config.use_native_numerals = active & KEEP_ASCII_NUMERALS == 0
+    config.include_inherent_vowel = active & INCLUDE_INHERENT_VOWEL != 0
+    if active & PRESERVE_SPECIFIC_CHARS != 0 { config.preserved = .Some(e.typing_maps[from.typing_map][0]) }
+    if active & SINHALA_CONJUNCT_HALANT != 0 { config.join_with_zwj() }
+    transliterate_to(config, text, mut out)
+}
+
+/// Transliterates a text
+pub fn Engine.transliterate(mut e: Engine, text: str, from: Script, to: Script, options: u32) -> str {
+    let out = std.mem.take(mut e.scratch)
+    let len = e.transliterate_to<u8>(text, from, to, options, mut out)
+    // (the engine writes whole characters. There is no way to say so: it is checked again.)
+    let result = std.text.from_utf8_slice(out.view_of()[..len]) ?? ""
+    e.scratch = move out
+    result
+}

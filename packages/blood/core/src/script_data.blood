@@ -1,0 +1,238 @@
+namespace lipi
+
+/// What an item is. A krama has a kind in the brahmic scripts only.
+@derive(Copy, Eq)
+pub enum ListKind { Nothing, Anya, Vyanjana, Matra, Svara }
+
+@inline
+pub fn ListKind.code(k: ListKind) -> u32 {
+    match k {
+        .Nothing => 0
+        .Anya => 1
+        .Vyanjana => 2
+        .Matra => 3
+        .Svara => 4
+    }
+}
+
+// The krama indexes with a meaning of their own, the same in every script
+pub const KRAMA_SCHWA: i16 = 1
+pub const KRAMA_HALANT: i16 = 49
+pub const KRAMA_NUQTA: i16 = 50
+/// The number of kramas of every script
+pub const KRAMAS: u64 = 117
+
+/// The kind of a krama in every brahmic script, `Nothing` if there is none (`-1`)
+@inline
+pub fn ListKind.of_krama(krama: i16) -> ListKind {
+    if krama >= 1 && krama <= 44 {
+        // (a svara, then its mAtrA)
+        if krama & 1 == 1 { .Svara } else { .Matra }
+    } else if krama >= 52 && krama <= 100 {
+        .Vyanjana
+    } else {
+        .Nothing
+    }
+}
+
+@inline
+pub fn ListKind.is_vowel(k: ListKind) -> bool { k == .Svara || k == .Matra }
+
+/// The kramas of a text, at most 5 (`read_kramas` checks it). `-1` in it: only the start of longer
+/// texts.
+@derive(Copy)
+pub struct Kramas { items: [i16; 5], count: u8 }
+
+pub const NO_KRAMAS: Kramas = Kramas { items: [-1; 5], count: 0 }
+
+/// The one of a krama, none for `-1`
+@inline
+pub fn Kramas.one(krama: i16) -> Kramas {
+    if krama < 0 { NO_KRAMAS } else { Kramas { items: [krama, -1, -1, -1, -1], count: 1 } }
+}
+
+@inline
+pub fn Kramas.len(k: Kramas) -> u64 { k.count.to_u64() }
+
+@inline
+pub fn Kramas.first(k: Kramas) -> i16 { k.items[0] }
+
+/// `-1` if there is none
+@inline
+pub fn Kramas.last(k: Kramas) -> i16 { if k.count == 0 { -1 } else { k.items[k.len() - 1] } }
+
+@inline
+pub fn Kramas.is_only(k: Kramas, krama: i16) -> bool { k.count == 1 && k.items[0] == krama }
+
+/// It is read as some krama, and is not only the start of longer texts (`c` of `ch`)
+@inline
+pub fn Kramas.has_output(k: Kramas) -> bool { k.count > 1 || k.items[0] != -1 }
+
+@derive(Copy)
+pub struct NextEntry { c: u32, index: u16 }
+
+/// No entry of a map
+pub const NO_ENTRY: u64 = 0xffff_ffff
+
+/// A text of a `Map` and what it is read as
+pub struct Entry {
+    text: str
+    kramas: Kramas
+    /// `kramas` is of this text. Else it is the krama with the same text, or empty if there is none.
+    has_krama: bool
+    /// The kind of the text: the one of its kramas, if the data has no other one
+    kind: ListKind
+    /// In a typing map: the index in `customs` of the character only this script has
+    custom: Option<u8>
+    /// The characters that continue the text to a longer one, and the index of that one
+    next: Vec<NextEntry>
+}
+
+/// Like `has_output`, and no part of it is only the start of a longer text
+pub fn Entry.is_fully_read(e: Entry) -> bool {
+    if !e.has_krama || e.kramas.count == 0 { return false }
+    for i in 0..e.kramas.len() {
+        if e.kramas.items[i] == -1 { return false }
+    }
+    true
+}
+
+/// The entry that `c` continues this one to, or `NO_ENTRY`
+@inline
+pub fn Entry.next_of(e: Entry, c: u32) -> u64 {
+    for next in e.next {
+        if next.c == c { return next.index.to_u64() }
+    }
+    NO_ENTRY
+}
+
+/// Texts and the krama they are read as: the texts of a script which are not a krama text of one
+/// character, or the keys of a typing map. The longest text is found from the first character on
+/// by following `next`.
+pub struct Map {
+    /// In the order of their texts
+    entries: Vec<Entry>
+    /// What a character starts: an entry, a krama text of one character (`DIRECT_KRAMA_FLAG`), or it
+    /// is copied
+    chars: CharIndexTable
+}
+
+/// Where `text` is in the entries, or where it would be
+pub fn find_entry(entries: [Entry], text: [u8]) -> (bool, u64) {
+    let low: u64 = 0
+    let high = entries.len()
+    while low < high {
+        let middle = (low + high) / 2
+        match order_of(entries[middle].text, text) {
+            .Less => { low = middle + 1 }
+            .Greater => { high = middle }
+            .Equal => return (true, middle)
+        }
+    }
+    (false, low)
+}
+
+pub fn Map.index_of(m: Map, text: [u8]) -> u64 {
+    let (is_found, at) = find_entry(m.entries, text)
+    if is_found { at } else { NO_ENTRY }
+}
+
+/// A character that only one script has, or that is typed with a key of its own
+pub struct CustomChar {
+    text: str
+    kind: ListKind
+    /// The index of its key in the map
+    key: Option<u64>
+}
+
+/// The keys of typing. Shared by the scripts with the same ones.
+pub struct TypingMap { map: Map, customs: Vec<CustomChar> }
+
+/// The units of a text that are stored in place (and written with one store)
+pub const TEXT_UNITS: u64 = 8
+
+/// A krama as it is written, in UTF-8 (`U` is `u8`) or UTF-16 (`u16`). (Also the text that joins the
+/// items.)
+@align(8)
+@derive(Copy)
+pub struct Krama<U> {
+    /// The text, then zeros
+    units: [U; 8]
+    /// The length of the text, more than `TEXT_UNITS` if it is not in `units`
+    len: u8
+    /// The krama that is written after a vyanjana (to a brahmic script): of a svara its mAtrA
+    after_vyanjana: u8
+    /// The text ends with a Tamil-Extended superscript
+    ends_with_superscript: bool
+}
+
+/// The kramas of a script in one encoding. More than `KRAMAS`, so that an index `& 0x7f` needs no
+/// bounds check (the rest are empty).
+pub struct KramaTable<U> { items: [Krama<U>; 128] }
+
+/// The data of a script, with the tables used to look things up in it
+pub struct ScriptData {
+    script: Script
+    is_brahmic: bool
+    /// Empty if it is not a brahmic script (or has no nuqta)
+    halant: str
+    nuqta: str
+    /// What joins the items when writing this script: the halant (brahmic), else the inherent vowel
+    joiner: str
+    map: Map
+    /// Index in `map` of a sign written as a consonant + halant (the Tamil anusvAra ம்). Where the
+    /// sign cannot be it is that consonant + halant.
+    dead_consonant_sign: u64
+    /// The text of each krama. The same index is the same letter in every script.
+    krama_texts: Vec<str>
+    /// The first krama with a text of one character
+    krama_chars: CharIndexTable
+    /// The line of its typing map, `NO_TYPING_MAP` for `Normal`
+    typing_map: u64
+    /// (one, or none until the script is read)
+    usual_chars: Vec<UsualChars>
+    /// The kramas as the engine writes them, per encoding (empty until it is used)
+    utf8_kramas: Vec<KramaTable<u8>>
+    utf16_kramas: Vec<KramaTable<u16>>
+}
+
+pub const NO_TYPING_MAP: u64 = 7
+
+/// The text of a krama, empty if there is none (`-1`)
+pub fn ScriptData.krama_text(d: ScriptData, index: i16) -> view str {
+    if index < 0 || index.to_u64() >= d.krama_texts.len() { return "" }
+    d.krama_texts[index.to_u64()]
+}
+
+/// The kind of a krama, `Nothing` if there is none (`-1`) or this is not a brahmic script
+@inline
+pub fn ScriptData.krama_kind(d: ScriptData, index: i16) -> ListKind {
+    if d.is_brahmic { ListKind.of_krama(index) } else { .Nothing }
+}
+
+/// The first krama with the text `c`, `-1` if none
+@inline
+pub fn ScriptData.krama_of_char(d: ScriptData, c: u32) -> i16 {
+    // (`EMPTY` is -1 as well)
+    d.krama_chars.get(c).to_i16()
+}
+
+@inline
+pub fn ScriptData.is_halant(d: ScriptData, c: u32) -> bool { d.krama_of_char(c) == KRAMA_HALANT }
+
+/// Every svara is at an odd index and its mAtrA after it. When a script writes a short and a long
+/// vowel the same (the short `e` / `o` in Devanagari), they have the mAtrA of the first one.
+@cold
+pub fn make_kramas<U: Encoding + Copy + Storable>(d: ScriptData) -> KramaTable<U> {
+    let table = KramaTable<U> { items: [krama_of_text<U>(""); 128] }
+    for i in 0..KRAMAS {
+        let krama = krama_of_text<U>(d.krama_texts[i])
+        // (`read_usual` does not check it)
+        assert Encoding.has_long_kramas<U>() || krama.len.to_u64() <= TEXT_UNITS
+        let is_svara = d.krama_kind(i.to_i16()) == .Svara
+        let is_same = i >= 3 && d.krama_texts[i] == d.krama_texts[i - 2]
+        krama.after_vyanjana = if !is_svara { i.to_u8() } else if is_same { (i - 1).to_u8() } else { (i + 1).to_u8() }
+        table.items[i] = krama
+    }
+    table
+}

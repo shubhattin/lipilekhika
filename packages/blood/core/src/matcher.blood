@@ -1,0 +1,181 @@
+/// Step 1 of the transliteration: the entry of the text to krama map to read at a position.
+///
+/// Every entry has the characters that can continue it, `match_text_to_krama` follows them to the
+/// longest text. It does not back out of a longer text, the few cases where the longest text is not the
+/// one to read are handled here by name.
+namespace lipi
+
+/// Decomposed (NFD) text: a letter is its base + combining marks (ī is i + U+0304), and the base can
+/// continue the letter before it (a + i is ai, k + h is kh). When the match `text` cannot take the
+/// `mark` after it but its last letter can, the match stops before that letter: kaī is k a ī (कई), not
+/// kai + U+0304
+///
+/// Returns the index in the map of the match without its last letter
+priv fn split_before_mark(map: Map, text: [u8], mark: u32) -> u64 {
+    let last = Encoding.char_before<u8>(text, text.len())
+    if last == NO_CHAR { return NO_ENTRY }
+    let head = map.index_of(text[..text.len() - utf8_len(last)])
+    if head == NO_ENTRY || !map.entries[head].is_fully_read() { return NO_ENTRY }
+    let letter = ""
+    letter.push_scalar(last)
+    letter.push_scalar(mark)
+    if map.index_of(letter) == NO_ENTRY { NO_ENTRY } else { head }
+}
+
+/// ॐ inside a word (after a letter) is read as the letters of its text, the longest part of it which is
+/// read: IAST logoṃ is लोगों, SLP1 jAUM जाऊं
+priv fn split_om(map: Map, om: [u8]) -> u64 {
+    let end = om.len()
+    while end > 0 {
+        end -= utf8_len(Encoding.char_before<u8>(om, end))
+        let part = map.index_of(om[..end])
+        if part != NO_ENTRY && map.entries[part].is_fully_read() { return part }
+    }
+    NO_ENTRY
+}
+
+/// Whether the text before `start` is a syllable that a sign written as a dead consonant (the Tamil
+/// anusvAra ம், see `dead_consonant_sign`) can go with: a vyanjana (with its inherent vowel), a svara or
+/// a mAtrA, looking past Vedic svaras. Else (the start of a word, after a halant, a digit or a sign) it is
+/// the consonant + halant (ஸாத்ம்ய -> सात्म्य, not सात्ंय).
+priv fn sign_has_base<U: Encoding + Copy + Storable>(run: Run<U>, c: Config<U>, start: u64) -> bool {
+    let end = start
+    let prev = Encoding.char_before<U>(run.text, end)
+    while is_vedic_svara(prev) {
+        end -= Encoding.char_len<U>(prev)
+        prev = Encoding.char_before<U>(run.text, end)
+    }
+    if prev == NO_CHAR { return false }
+    let krama = c.from.krama_of_char(prev)
+    if krama == -1 {
+        let first = Encoding.char_before<U>(run.text, end - Encoding.char_len<U>(prev))
+        if first != NO_CHAR {
+            // a vowel sign or vowel written as its parts (ௌ as ெ + ௗ): the text of the last two
+            let text = ""
+            text.push_scalar(first)
+            text.push_scalar(prev)
+            let parts = c.from.map.index_of(text)
+            if parts != NO_ENTRY { krama = c.from.map.entries[parts].kramas.last() }
+        }
+    }
+    let kind = c.from.krama_kind(krama)
+    kind != .Nothing && kind != .Anya
+}
+
+/// After a vyanjana, a match that starts with a vowel and then becomes something else (`kAUM`: `A` `AU`
+/// `AUM` = ॐ) is read only up to that vowel.
+///
+/// Only for a match without a single krama, or ॐ (`0`): no other one is past a vowel and something else
+/// (a test of the Rust package checks that).
+///
+/// - `text`: of the match
+priv fn retract_to_vowel<U>(c: Config<U>, text: [u8]) -> u64 {
+    let map: view Map = c.map
+    let char = Encoding.char_at<u8>(text, 0)
+    let at = utf8_len(char)
+    let index = map.chars.get(char).to_u64()
+    let vowel = NO_ENTRY
+    while index < map.entries.len() {
+        let entry: view Entry = map.entries[index]
+        if entry.has_krama {
+            if entry.kramas.count == 1 && c.to.krama_kind(entry.kramas.first()).is_vowel() {
+                vowel = index
+            } else if vowel != NO_ENTRY {
+                return vowel
+            }
+        }
+        if at >= text.len() { break }
+        char = Encoding.char_at<u8>(text, at)
+        at += utf8_len(char)
+        index = entry.next_of(char)
+    }
+    NO_ENTRY
+}
+
+/// From an `other` script: the entry to read when the longest match `index` from `start` on, of several
+/// characters, is not the one
+priv fn shorten_match<U: Encoding + Copy + Storable>(mut run: Run<U>, c: Config<U>, index: u64, start: u64) -> u64 {
+    let map: view Map = c.map
+    let entry: view Entry = map.entries[index]
+    let is_om = entry.has_krama && entry.kramas.is_only(OM_KRAMA_INDEX)
+    let has_single_krama = entry.has_krama && entry.kramas.count == 1 && entry.kramas.first() > 0
+    if !has_single_krama && c.mode == .OtherToBrahmic && run.prev.ends_with_vyanjana() {
+        let vowel = retract_to_vowel(c, entry.text)
+        if vowel != NO_ENTRY { return vowel }
+    }
+    let next = Encoding.char_at<U>(run.text, run.pos)
+    if is_latin_combining_mark(next) {
+        let head = split_before_mark(map, entry.text, next)
+        if head != NO_ENTRY { return head }
+    }
+    if is_om && is_om_only_at_word_start(c.from, c.to) {
+        let prev = Encoding.char_before<U>(run.text, start)
+        if if prev == NO_CHAR { run.starts_in_word } else { is_in_word(prev) } {
+            // (the next key can change where it is split, see `type_text`)
+            run.is_om_split_at_end = next == NO_CHAR
+            return split_om(map, entry.text)
+        }
+    }
+    NO_ENTRY
+}
+
+/// Step 1: the entry of the map to read, `pos` is moved to the end of its text.
+///
+/// - `first_index`: the entry of the first character, which starts at `start` (`pos` is after it)
+///
+/// Returns `NO_ENTRY` if only the first character is read (in Step 2)
+priv fn match_text_to_krama<U: Encoding + Copy + Storable>(mut run: Run<U>, c: Config<U>, first_index: u64, start: u64) -> u64 {
+    let map: view Map = c.map
+    let first_end = run.pos
+    let index = first_index
+    if c.from.script == TAMIL_EXTENDED {
+        index = ta_ext_walk(mut run, c, first_index)
+    } else {
+        while !map.entries[index].next.is_empty() {
+            let char = Encoding.char_at<U>(run.text, run.pos)
+            if char == NO_CHAR { break }
+            let next = map.entries[index].next_of(char)
+            if next == NO_ENTRY { break }
+            index = next
+            run.pos += Encoding.char_len<U>(char)
+        }
+    }
+    if c.from.is_brahmic {
+        // (a sign written as a dead consonant (Tamil anusvAra ம்) with no syllable to go with, at the
+        // start of a word or after a halant: only the consonant is read, the halant next)
+        let is_sign = index == c.from.dead_consonant_sign
+        if index == NO_ENTRY || is_sign && !sign_has_base(run, c, start) {
+            run.pos = first_end
+            return NO_ENTRY
+        }
+    } else if run.pos != first_end {
+        let shorter = shorten_match(mut run, c, index, start)
+        if shorter != NO_ENTRY {
+            run.pos = start + Encoding.text_len<U>(map.entries[shorter].text)
+            return shorter
+        }
+    }
+    index
+}
+
+/// Whether the character `char`, which was just read, is not read by itself but starts a longer text that
+/// is. The Sinhala ZWJ + al-lakuna `‍්` is a halant, while the ZWJ by itself is a custom script character.
+priv fn is_only_read_in_longer_text<U: Encoding + Copy + Storable>(run: Run<U>, c: Config<U>, char: u32) -> bool {
+    if c.from.krama_of_char(char) != -1 { return false }
+    let map: view Map = c.from.map
+    let text = ""
+    text.push_scalar(char)
+    let index = map.index_of(text)
+    let pos = run.pos
+    let is_first = true
+    while index != NO_ENTRY {
+        let entry: view Entry = map.entries[index]
+        if entry.has_krama && entry.kramas.has_output() { return !is_first }
+        is_first = false
+        let next = Encoding.char_at<U>(run.text, pos)
+        if next == NO_CHAR { return false }
+        index = entry.next_of(next)
+        pos += Encoding.char_len<U>(next)
+    }
+    false
+}

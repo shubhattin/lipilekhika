@@ -1,0 +1,88 @@
+namespace lipi
+
+/// Applies the custom rules after a match (`count` is all of `kramas`), or between two pieces of one
+/// match.
+///
+/// - `match_start`: the first character of the match in the input, `pos` is after it
+/// - `kramas`: of the match, the first `count` are read so far
+priv fn apply_custom_rules<U: Encoding + Copy + Storable>(mut run: Run<U>, c: Config<U>, match_start: u64, kramas: Kramas, count: u64) {
+    let is_inside = count < kramas.len()
+    let next_char = if is_inside { NO_CHAR } else { Encoding.char_at<U>(run.text, run.pos) }
+    let has_next = is_inside || next_char != NO_CHAR
+    let next_krama = if is_inside { kramas.items[count] } else { c.from.krama_of_char(next_char) }
+    for rule in c.rules {
+        match rule {
+            // `prev` was read before, a `following` comes next
+            .ReplacePrev { prev, following, replace_with } => {
+                if has_next && following.contains(next_krama) && was_read(run, c, prev, kramas, count, match_start) {
+                    replace_last_pieces(mut run, c, prev.len(), replace_with)
+                }
+            }
+            .Replace { to_replace, replace_with, replace_text } => {
+                // a joiner is not added next to one already in the text (the Sinhala conjunct ZWJ before
+                // a ZWJ, or before a ZWNJ asking for no conjunct)
+                let adds_zwj = Encoding.char_before<u8>(replace_text, replace_text.len()) == ZWJ
+                if adds_zwj && (next_char == ZWJ || next_char == ZWNJ) { continue }
+                let is_last = false
+                for krama in to_replace {
+                    if last_piece_is(run, c, krama) { is_last = true }
+                }
+                if is_last {
+                    replace_last_pieces(mut run, c, 1, replace_with)
+                    // (a text is not krama specific for a certain script)
+                    put_text(mut run, c, replace_text)
+                }
+            }
+        }
+    }
+}
+
+/// Whether the text that was written last is `krama`, the first one with its text (a script can write
+/// several kramas the same)
+priv fn last_piece_is<U: Encoding + Copy + Storable>(run: Run<U>, c: Config<U>, krama: i16) -> bool {
+    let text: view str = c.to.krama_text(krama)
+    if text.is_empty() || run.pieces.is_empty() { return false }
+    let start = run.pieces[run.pieces.len() - 1]
+    if !Encoding.is_text<U>(run.out.view_of()[start..run.len], text) { return false }
+    for i in 0..krama.to_u64() {
+        if c.to.krama_texts[i] == text { return false }
+    }
+    true
+}
+
+/// Removes the last `count` pieces of the output and writes `kramas` in their place
+priv fn replace_last_pieces<U: Encoding + Copy + Storable>(mut run: Run<U>, c: Config<U>, count: u64, kramas: [i16]) {
+    let kept = if run.pieces.len() > count { run.pieces.len() - count } else { 0 }
+    if kept < run.pieces.len() {
+        run.len = run.pieces[kept]
+        run.pieces.truncate(kept)
+    }
+    for krama in kramas { put_krama(mut run, c, krama) }
+}
+
+/// Whether `prev` (krama indexes) is what was read before the end of the match.
+///
+/// The letters read, not the input characters: the end of `prev` is compared with the kramas of this
+/// match (a Tamil-Extended ்ரு² (ृ) starts with the halant character but is no halant, a Sinhala ඟ is
+/// ङ्ग), the rest with the characters before the match
+priv fn was_read<U: Encoding + Copy + Storable>(run: Run<U>, c: Config<U>, prev: [i16], kramas: Kramas, count: u64, match_start: u64) -> bool {
+    let of_match = count
+    let end = match_start
+    let i = prev.len()
+    while i > 0 {
+        i -= 1
+        while of_match > 0 && kramas.items[of_match - 1] < 0 { of_match -= 1 }
+        let krama: i16 = -1
+        if of_match > 0 {
+            of_match -= 1
+            krama = kramas.items[of_match]
+        } else {
+            let char = Encoding.char_before<U>(run.text, end)
+            if char == NO_CHAR { return false }
+            end -= Encoding.char_len<U>(char)
+            krama = c.from.krama_of_char(char)
+        }
+        if krama != prev[i] { return false }
+    }
+    true
+}

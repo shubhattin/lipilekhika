@@ -1,0 +1,17 @@
+# The Rust side of the comparison. A workspace of its own: it is only built by `scripts/bench.ts`.
+[workspace]
+
+[package]
+name = "lipi-bench-rust"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+lipilekhika = { path = "../../../rust" }
+
+# The release profile of the repo root
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = 3
