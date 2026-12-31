@@ -1,5 +1,6 @@
 //! The Rust side of `../bench.blood`, with the same modes and output. And `random OUT`: writes
-//! random texts for all script pairs, with what Rust makes of them as the expected output.
+//! random texts for all script pairs, with what Rust makes of them as the expected output. `plain OUT`:
+//! writes the cases that `packages/bend` has: no typing, no custom options, Rust's output as the expected one.
 
 use lipilekhika::typing::{TypingContextOptions, emulate_typing};
 use lipilekhika::{
@@ -139,9 +140,23 @@ fn check(cases: &[Case]) -> bool {
     failed == 0
 }
 
+/// With the output of Rust as the expected one
+fn write_cases(path: &str, cases: &[Case]) {
+    let mut data = (cases.len() as u32).to_le_bytes().to_vec();
+    for case in cases {
+        data.extend([case.from_id, case.to_id]);
+        data.extend((case.flags | HAS_EXPECTED).to_le_bytes());
+        data.extend(case.options.to_le_bytes());
+        for text in [&case.input, &run_case(case)] {
+            data.extend((text.len() as u32).to_le_bytes());
+            data.extend(text.as_bytes());
+        }
+    }
+    std::fs::write(path, data).unwrap();
+}
+
 /// All script pairs with random options, and typing into every script
-fn write_random(path: &str) {
-    let mut seed: u64 = 0xD1B5_4A32_D192_ED03;
+fn write_random(path: &str, mut seed: u64) {
     let mut random = |below: usize| {
         seed ^= seed << 13;
         seed ^= seed >> 7;
@@ -223,30 +238,27 @@ fn write_random(path: &str) {
             });
         }
     }
-    let mut data = (cases.len() as u32).to_le_bytes().to_vec();
-    for case in &cases {
-        data.extend([case.from_id, case.to_id]);
-        data.extend(case.flags.to_le_bytes());
-        data.extend(case.options.to_le_bytes());
-        for text in [&case.input, &run_case(case)] {
-            data.extend((text.len() as u32).to_le_bytes());
-            data.extend(text.as_bytes());
-        }
-    }
-    std::fs::write(path, data).unwrap();
+    write_cases(path, &cases);
     println!("{} random cases", cases.len());
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [path, mode, ..] = args.as_slice() else {
-        eprintln!("usage: CORPUS check|utf8|utf16|typing [PASSES], or OUT random");
+        eprintln!(
+            "usage: CORPUS check|utf8|utf16|typing [PASSES], CORPUS plain OUT, or OUT random [SEED]"
+        );
         std::process::exit(2);
     };
     if mode == "random" {
-        return write_random(path);
+        let seed = args.get(2).map(|seed| seed.parse().unwrap());
+        return write_random(path, seed.unwrap_or(0xD1B5_4A32_D192_ED03));
     }
-    let cases = read_cases(&std::fs::read(path).unwrap());
+    let mut cases = read_cases(&std::fs::read(path).unwrap());
+    if mode == "plain" {
+        cases.retain(|c| c.flags & TYPING == 0 && c.options == 0 && c.from_id != c.to_id);
+        return write_cases(&args[2], &cases);
+    }
     if mode == "check" {
         std::process::exit(i32::from(!check(&cases)));
     }

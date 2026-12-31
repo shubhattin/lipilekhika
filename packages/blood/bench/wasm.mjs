@@ -1,10 +1,10 @@
 // Runs one WASM module of either language on the corpus, in Node.js or Bun:
-//   node bench/wasm.mjs MODULE.wasm check|time|load [PASSES]
+//   node bench/wasm.mjs MODULE.wasm check|time|load [PASSES] [CASES, from `out/`]
 // The strings are copied like in `packages/js/wasm/core.ts`: UTF-16 through a `Buffer` over the memory.
 // Prints one line of JSON.
 import { readFileSync } from 'node:fs';
 
-const [path, mode, passes = '60'] = process.argv.slice(2);
+const [path, mode, passes = '60', corpus = 'corpus.bin'] = process.argv.slice(2);
 const here = new URL('..', import.meta.url).pathname;
 const now = () => performance.now();
 
@@ -149,7 +149,7 @@ if (mode === 'load') {
   console.log(JSON.stringify({ count, failed, surrogates: (hash >>> 0).toString(16) }));
   process.exitCode = failed ? 1 : 0;
 } else {
-  const cases = read_cases('corpus.bin');
+  const cases = read_cases(corpus);
   const pass = () => {
     let total = 0;
     for (const { from, to, options, input } of cases)
