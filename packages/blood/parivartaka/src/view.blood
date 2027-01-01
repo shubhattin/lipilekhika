@@ -1,0 +1,405 @@
+/// What the window shows: the layout of `render` in `parivartaka/mod.rs`, with the same sizes
+namespace parivartaka
+
+/// Side by side from this width on, else one below the other
+const WIDE: f32 = 900.0
+const SELECT_WIDTH: f32 = 250.0
+
+pub fn State.draw(s: State, mut v: ui.View<Msg>, logo: ui.ImageId) {
+    let p = Palette.of(s.is_dark())
+    let root = v.style(ui.Style { bg: .Some(p.background), color: .Some(p.foreground) })
+    v.stack("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        v.key(.Char { ch: 's' }, ui.Mods { cmd: true }, .Save(true))
+        v.key(.Char { ch: 'x' }, ui.Mods { opt: true }, .ToggleTyping)
+        if s.menu != .Closed { v.key(.Escape, ui.Mods {}, .Close) }
+        if s.menu != .Closed {
+            // (a click next to the menu closes it)
+            v.rect("outside", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: .Some(ui.Color.clear()) }) })
+            v.on_click(.Close)
+            v.decorative()
+        }
+        let is_wide = v.vp().w >= WIDE
+        v.col("content", ui.Box { h: .Fill, gap: 20.0, pad: ui.Insets { left: 24.0, top: 20.0, right: 24.0, bottom: 20.0 } }) { mut v =>
+            header(s, mut v, p, logo)
+            if is_wide {
+                v.row("columns", ui.Box { h: .Fill, gap: 16.0 }) { mut v =>
+                    source_section(s, mut v, p)
+                    v.col("middle", ui.Box { w: .Hug, pad: ui.Insets { top: 22.0 } }) { mut v => swap_button(mut v, p) }
+                    output_section(s, mut v, p)
+                }
+            } else {
+                v.col("columns", ui.Box { h: .Fill, gap: 16.0 }) { mut v =>
+                    source_section(s, mut v, p)
+                    v.row("middle", ui.Box { justify: .Center }) { mut v => swap_button(mut v, p) }
+                    output_section(s, mut v, p)
+                }
+            }
+            options_section(s, mut v, p)
+        }
+        // (the options are at the bottom of the window: while they are closed their menu is above them)
+        if s.menu == .Preset && !s.options_open {
+            v.col("above", ui.Box { h: .Fill, pad: ui.Insets { right: 40.0, bottom: 58.0 }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+                v.spacer("top", .Fill, .Fill)
+                v.row("line", ui.Box {}) { mut v =>
+                    v.space()
+                    v.col("panel", ui.Box { w: .Fixed(220.0), style: v.style(panel_style(p, 4.0)) }) { mut v => preset_items(s, mut v, p) }
+                }
+            }
+        }
+    }
+}
+
+priv fn preset_items(s: State, mut v: ui.View<Msg>, p: Palette) {
+    menu_item(mut v, p, "none", PRESET_NAMES[0], !s.settings.tsc_preset, .PickPreset(false))
+    menu_item(mut v, p, "tsc", PRESET_NAMES[1], s.settings.tsc_preset, .PickPreset(true))
+}
+
+priv fn swap_button(mut v: ui.View<Msg>, p: Palette) {
+    push_button(mut v, p, "swap", ButtonLook {
+        kind: .Outline, icon: .Some(.ArrowLeftRight), ink: .Some(p.emerald), height: 32.0, round: true, tip: "Swap scripts and text"
+    }, .Swap)
+}
+
+priv fn header(s: State, mut v: ui.View<Msg>, p: Palette, logo: ui.ImageId) {
+    v.row("header", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+        v.image("logo", ui.Size { w: 30.0, h: 30.0 }, logo)
+        v.col("titles", ui.Box { w: .Hug }) { mut v =>
+            words(mut v, "title", "Lipi Parivartaka", 18.0, ui.FACE_SEMIBOLD, p.foreground)
+            words(mut v, "about", "Transliterate text between Indian scripts", 12.0, ui.FACE_REGULAR, p.muted_foreground)
+        }
+        v.space()
+        let choice = s.settings.theme_choice()
+        v.stack("theme", ui.Box { w: .Hug, h: .Fixed(24.0) }) { mut v =>
+            push_button(mut v, p, "button", ButtonLook {
+                icon: .Some(if s.is_dark() { .Moon } else { .Sun }), tip: if s.menu == .Theme { "" } else { "Theme" }
+            }, .Open(.Theme))
+            if s.menu == .Theme {
+                menu_layer(mut v, p, 28.0, 24.0, 140.0, true) { mut v =>
+                    menu_item(mut v, p, "system", "System", choice == .System, .PickTheme(.System))
+                    menu_item(mut v, p, "light", "Light", choice == .Light, .PickTheme(.Light))
+                    menu_item(mut v, p, "dark", "Dark", choice == .Dark, .PickTheme(.Dark))
+                }
+            }
+        }
+    }
+}
+
+/// A panel under a control. It takes no room: its box is empty, and the panel goes out of it.
+///
+/// - `below`: how far the panel is below the top of the control
+/// - `of`: the width of the control, the panel ends with it if `at_end`
+priv fn menu_layer(mut v: ui.View<Msg>, p: Palette, below: f32, of: f32, width: f32, at_end: bool, body: |mut ui.View<Msg>| -> ()) {
+    v.col("layer", ui.Box { w: .Fixed(0.0), h: .Fixed(0.0), pad: ui.Insets { top: below } }) { mut v =>
+        if at_end { v.margin_x(of - width, 0.0) }
+        v.col("panel", ui.Box { w: .Fixed(width), style: v.style(panel_style(p, 4.0)) }) { mut v => body(mut v) }
+    }
+}
+
+priv fn caption(mut v: ui.View<Msg>, p: Palette, text: str) {
+    words(mut v, "caption", text, 12.0, ui.FACE_SEMIBOLD, p.muted_foreground)
+}
+
+priv fn script_select(s: State, mut v: ui.View<Msg>, p: Palette, menu: Menu, script: lipi.Script) {
+    let place = place_of(script)
+    v.stack("select", ui.Box { w: .Fixed(SELECT_WIDTH), h: .Fixed(32.0) }) { mut v =>
+        let style = v.style(ui.Style {
+            radius: 8.0, border_w: 1.0, border: .Some(p.input), bg: .Some(p.background), pad: ui.Insets.xy(10.0, 0.0)
+        })
+        v.row("trigger", ui.Box { h: .Fill, gap: 8.0, align: .Center, style }) { mut v =>
+            v.on_click(.Open(menu))
+            v.describe_click_label(SCRIPTS[place].name)
+            v.row("letter", ui.Box { w: .Fixed(20.0), justify: .Center }) { mut v =>
+                words(mut v, "text", SCRIPTS[place].letter, 14.0, face_of(place), mix(p.background, p.foreground, 0.8))
+            }
+            words(mut v, "name", SCRIPTS[place].name, 14.0, ui.FACE_REGULAR, p.foreground)
+            v.space()
+            icon_view(mut v, "caret", .ChevronDown, 14.0, p.muted_foreground)
+        }
+        if s.menu == menu { script_menu(s, mut v, p, place) }
+    }
+}
+
+/// The searchable list of the scripts, in sections
+priv fn script_menu(s: State, mut v: ui.View<Msg>, p: Palette, current: u64) {
+    menu_layer(mut v, p, 36.0, SELECT_WIDTH, SELECT_WIDTH, false) { mut v =>
+        let line = v.style(ui.Style { bg: .Some(p.border) })
+        v.row("search", ui.Box { h: .Fixed(32.0), gap: 8.0, align: .Center, pad: ui.Insets { left: 8.0 } }) { mut v =>
+            icon_view(mut v, "icon", .Search, 14.0, p.muted_foreground)
+            let style = v.style(ui.Style {
+                bg: .Some(ui.Color.clear()), color: .Some(p.foreground), caret_ink: .Some(p.foreground), border_w: 0.0
+                font: font(14.0, ui.FACE_REGULAR), pad: ui.Insets.xy(0.0, 7.0)
+            })
+            v.field("field", "Search...", s.query, ui.FieldSpec { h: .Fixed(32.0), style, font: .Some(font(14.0, ui.FACE_REGULAR)) }) { move text => .Search(move text) }
+            v.on_key(.Enter, ui.Mods {}, .PickFound)
+            v.on_key(.Escape, ui.Mods {}, .Close)
+        }
+        v.rect("line", ui.Box { h: .Fixed(1.0), style: line })
+        v.scroll("list", ui.Box { h: .Hug, max_h: 372.0 }) { mut v =>
+            let first: u64 = 0
+            let any = false
+            for section in 0..3u64 {
+                let named = false
+                for place in first..SECTION_ENDS[section] {
+                    if !is_found(place, s.query) { continue }
+                    if !named {
+                        v.row_at("section", section, ui.Box { h: .Fixed(28.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                            words(mut v, "name", SECTIONS[section], 12.0, ui.FACE_REGULAR, p.muted_foreground)
+                        }
+                        named = true
+                        any = true
+                    }
+                    script_row(mut v, p, place, place == current)
+                }
+                first = SECTION_ENDS[section]
+            }
+            if !any {
+                v.row("none", ui.Box { h: .Fixed(56.0), align: .Center, justify: .Center }) { mut v =>
+                    words(mut v, "text", "No script found", 14.0, ui.FACE_REGULAR, p.muted_foreground)
+                }
+            }
+        }
+    }
+}
+
+priv fn script_row(mut v: ui.View<Msg>, p: Palette, place: u64, is_current: bool) {
+    let info: view ScriptInfo = SCRIPTS[place]
+    let style = v.style(ui.Style {
+        radius: 4.0, pad: ui.Insets.xy(8.0, 4.0)
+        bg: .Some(if is_current { p.accent } else { ui.Color.clear() }), hover_bg: .Some(p.accent)
+    })
+    v.row_at("script", place, ui.Box { min_h: 34.0, gap: 10.0, align: .Center, style }) { mut v =>
+        v.on_click(.PickScript(place))
+        let square = v.style(ui.Style { radius: 7.0, bg: .Some(p.secondary) })
+        v.row("letter", ui.Box { w: .Fixed(26.0), h: .Fixed(26.0), align: .Center, justify: .Center, style: square }) { mut v =>
+            words(mut v, "text", info.letter, 14.3, face_of(place), p.secondary_foreground)
+        }
+        v.col("names", ui.Box { w: .Fill }) { mut v =>
+            words(mut v, "name", info.name, 14.0, ui.FACE_REGULAR, p.foreground)
+            if !info.hint.is_empty() { words(mut v, "hint", info.hint, 12.0, ui.FACE_REGULAR, p.muted_foreground) }
+        }
+        if is_current { icon_view(mut v, "check", .Check, 14.0, p.foreground) }
+    }
+}
+
+priv fn copy_and_save(s: State, mut v: ui.View<Msg>, p: Palette, is_source: bool) {
+    let is_empty = if is_source { s.source.text().is_empty() } else { s.output.text().is_empty() }
+    let is_copied = s.copied == .Some(is_source)
+    push_button(mut v, p, "copy", ButtonLook {
+        icon: .Some(if is_copied { .Check } else { .Copy }), ink: .Some(if is_copied { p.green } else { p.sky })
+        disabled: is_empty, tip: if is_source { "Copy source text" } else { "Copy output text" }
+    }, .Copy(is_source))
+    push_button(mut v, p, "save", ButtonLook {
+        icon: .Some(.Download), ink: .Some(p.amber), disabled: is_empty
+        tip: if is_source { "Save source as .txt (Ctrl+S)" } else { "Save output as .txt" }
+    }, .Save(is_source))
+}
+
+priv fn source_section(s: State, mut v: ui.View<Msg>, p: Palette) {
+    v.col("source", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+        v.col("from", ui.Box { gap: 8.0 }) { mut v =>
+            caption(mut v, p, "FROM")
+            script_select(s, mut v, p, .From, s.from)
+        }
+        v.stack("tools", ui.Box { h: .Fixed(24.0) }) { mut v =>
+            v.row("row", ui.Box { h: .Fill, gap: 4.0, align: .Center }) { mut v =>
+                words(mut v, "title", "Source text", 14.0, ui.FACE_MEDIUM, p.muted_foreground)
+                copy_and_save(s, mut v, p, true)
+                push_button(mut v, p, "open", ButtonLook { icon: .Some(.FolderOpen), ink: .Some(p.amber), tip: "Open a .txt file" }, .OpenFile)
+                v.space()
+                let is_on = s.settings.typing
+                push_button(mut v, p, "typing", ButtonLook {
+                    kind: if is_on { .Primary } else { .Outline }, icon: .Some(if is_on { .Keyboard } else { .KeyboardOff }), label: "Typing"
+                    tip: if is_on { "Realtime typing is on: English keys type in the script" } else { "Realtime typing is off: keys type as they are" }
+                }, .ToggleTyping)
+                key_cap(mut v, p, "Alt+X")
+                v.stack("settings", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0) }) { mut v =>
+                    push_button(mut v, p, "button", ButtonLook { icon: .Some(.Settings), tip: "" }, .Open(.Typing))
+                    if s.menu == .Typing { typing_settings(s, mut v, p) }
+                }
+            }
+        }
+        let style = v.style(ui.Style { radius: 8.0, border_w: 1.0, border: .Some(p.input), bg: .Some(p.background), clip_children: true })
+        v.col("box", ui.Box { h: .Fill, min_h: 160.0, style }) { mut v =>
+            let is_typing = s.settings.typing && s.from != lipi.NORMAL
+            let hint = if is_typing { "Type with English letters to write in ${s.from.name()}…" } else { "Enter text to transliterate…" }
+            text_area(mut v, p, hint, s.source, face_of(place_of(s.from))) { move change => .EditSource(move change) }
+            source_strip(s, mut v, p, is_typing)
+        }
+        if !s.note.is_empty() {
+            words(mut v, "note", s.note, 12.0, ui.FACE_REGULAR, if s.note_is_error { p.danger } else { p.muted_foreground })
+        } else if !s.restored.is_empty() && s.restored == s.source.text() {
+            words(mut v, "note", "Restored from your last session. Clear removes it; to stop keeping text, turn off Remember text in the settings (the gear).", 12.0, ui.FACE_REGULAR, p.muted_foreground)
+        }
+    }
+}
+
+priv fn text_area(mut v: ui.View<Msg>, p: Palette, hint: str, box: TextBox, face: u8, send: (move ui.EditorChange) -> Msg) {
+    v.scroll("scroll", ui.Box { h: .Fill }) { mut v =>
+        // (the hint is in English)
+        let text_font = ui.Font { line_height: 27.0, ..font(17.0, if box.text().is_empty() { ui.FACE_REGULAR } else { face }) }
+        let style = v.style(ui.Style {
+            font: text_font, bg: .Some(ui.Color.clear()), border_w: 0.0, pad: ui.Insets.xy(12.0, 10.0)
+            color: if box.text().is_empty() { .None } else { .Some(p.foreground) }, caret_ink: .Some(p.foreground)
+        })
+        v.editor("editor", hint, box.doc, box.pane, ui.EditorSpec { h: .Hug, style, font: .Some(text_font) }, send)
+    }
+}
+
+/// The quick toggles and Clear, at the bottom of the source box
+priv fn source_strip(s: State, mut v: ui.View<Msg>, p: Palette, is_typing: bool) {
+    v.row("strip", ui.Box { h: .Fixed(36.0), gap: 8.0, align: .Center, pad: ui.Insets { left: 8.0, right: 8.0, bottom: 8.0 } }) { mut v =>
+        if is_typing {
+            let face = face_of(place_of(s.from))
+            if !s.vowel_examples.0.is_empty() {
+                let is_on = s.settings.inherent_vowel
+                chip(mut v, p, "vowel", "k", if is_on { s.vowel_examples.1 } else { s.vowel_examples.0 }, face, is_on, "Inherent vowel (click to switch)", .ToggleVowel)
+            }
+            if !s.numeral_examples.0.is_empty() {
+                let is_on = s.settings.native_numerals
+                chip(mut v, p, "numerals", "1", if is_on { s.numeral_examples.1 } else { s.numeral_examples.0 }, face, is_on, "Native numerals (click to switch)", .ToggleNumerals)
+            }
+        }
+        v.space()
+        if s.can_undo_replace() {
+            let was_clear = s.replaced is .Some((.Clear, _))
+            push_button(mut v, p, "undo", ButtonLook { icon: .Some(.Undo2), label: if was_clear { "Undo clear" } else { "Undo open" }, height: 20.0 }, .UndoReplace)
+        } else if s.source.text().is_empty() {
+            push_button(mut v, p, "open", ButtonLook { icon: .Some(.FolderOpen), ink: .Some(p.amber), label: "Open .txt", height: 20.0 }, .OpenFile)
+        }
+        if !s.source.text().is_empty() {
+            push_button(mut v, p, "clear", ButtonLook { icon: .Some(.Cross), label: "Clear", height: 20.0 }, .Clear)
+        }
+    }
+}
+
+/// `k → क`: what a key types, a click switches the option
+priv fn chip(mut v: ui.View<Msg>, p: Palette, key: str, input: str, output: str, face: u8, is_on: bool, tip: str, move msg: Msg) {
+    let ink = if is_on { p.foreground } else { p.muted_foreground }
+    v.stack(key, ui.Box { w: .Hug, h: .Fixed(24.0) }) { mut v =>
+        let id = v.scope_id().child("chip")
+        let style = v.style(ui.Style {
+            corners: .Capsule, border_w: 1.0, pad: ui.Insets.xy(8.0, 0.0)
+            border: .Some(if is_on { mix(p.background, p.primary, 0.4) } else { p.border })
+            bg: .Some(if is_on { mix(p.background, p.primary, 0.12) } else { ui.Color.clear() })
+            hover_bg: .Some(if is_on { mix(p.background, p.primary, 0.12) } else { p.accent })
+        })
+        v.row("chip", ui.Box { w: .Hug, h: .Fill, gap: 4.0, align: .Center, style }) { mut v =>
+            v.on_click(move msg)
+            v.describe_click_label(tip)
+            words(mut v, "input", input, 12.0, ui.FACE_MONO, ink)
+            words(mut v, "arrow", "→", 12.0, ui.FACE_REGULAR, ink)
+            words(mut v, "output", output, 14.0, face, ink)
+        }
+        tooltip(mut v, p, id, tip, -38.0)
+    }
+}
+
+priv fn key_cap(mut v: ui.View<Msg>, p: Palette, text: str) {
+    let style = v.style(ui.Style { radius: 4.0, border_w: 1.0, border: .Some(p.border), bg: .Some(p.muted), pad: ui.Insets.xy(6.0, 1.0) })
+    v.row("key", ui.Box { w: .Hug, style }) { mut v => words(mut v, "text", text, 12.0, ui.FACE_MONO, p.foreground) }
+}
+
+/// The popover of the gear
+priv fn typing_settings(s: State, mut v: ui.View<Msg>, p: Palette) {
+    menu_layer(mut v, p, 28.0, 24.0, 344.0, true) { mut v =>
+        v.col("rows", ui.Box { gap: 12.0, pad: ui.Insets.all(12.0) }) { mut v =>
+            words(mut v, "title", "Typing options", 16.0, ui.FACE_MEDIUM, p.foreground)
+            let numerals = if s.numeral_examples.1.is_empty() { "" } else { " (1 → ${s.numeral_examples.1})" }
+            setting_row(mut v, p, "numerals", "Use native numerals", "Convert numbers to script numerals", numerals, face_of(place_of(s.from)), s.settings.native_numerals, .ToggleNumerals)
+            let vowel = if s.vowel_examples.1.is_empty() { "" } else { " (k → ${s.vowel_examples.1})" }
+            setting_row(mut v, p, "vowel", "Include inherent vowel", "Add the inherent vowel to consonants", vowel, face_of(place_of(s.from)), s.settings.inherent_vowel, .ToggleVowel)
+            words(mut v, "hint", "Quick toggles for both sit at the bottom of the text box.", 11.0, ui.FACE_REGULAR, p.muted_foreground)
+            v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(p.border) }) })
+            setting_row(mut v, p, "remember", "Remember text", "Keep the text for the next time the app opens", "", ui.FACE_REGULAR, s.settings.remember_text, .ToggleRemember)
+        }
+    }
+}
+
+priv fn setting_row(mut v: ui.View<Msg>, p: Palette, key: str, title: str, text: str, example: str, face: u8, is_on: bool, move msg: Msg) {
+    v.row(key, ui.Box { gap: 16.0, align: .Center }) { mut v =>
+        v.col("texts", ui.Box { gap: 4.0 }) { mut v =>
+            words(mut v, "title", title, 14.0, ui.FACE_MEDIUM, p.foreground)
+            v.row("about", ui.Box { align: .Center }) { mut v =>
+                v.text_box("text", text, .Hug, .Hug, v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(p.muted_foreground) }))
+                if !example.is_empty() { words(mut v, "example", example, 12.0, face, p.muted_foreground) }
+            }
+        }
+        switch(mut v, p, "switch", title, is_on, false, move msg)
+    }
+}
+
+priv fn output_section(s: State, mut v: ui.View<Msg>, p: Palette) {
+    v.col("output", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+        v.col("to", ui.Box { gap: 8.0 }) { mut v =>
+            caption(mut v, p, "TO")
+            script_select(s, mut v, p, .To, s.to)
+        }
+        v.row("tools", ui.Box { h: .Fixed(24.0), gap: 4.0, align: .Center }) { mut v =>
+            words(mut v, "title", "Output", 14.0, ui.FACE_MEDIUM, p.muted_foreground)
+            copy_and_save(s, mut v, p, false)
+            v.space()
+            let is_auto = s.settings.auto_convert
+            if !is_auto { push_button(mut v, p, "convert", ButtonLook { kind: .Primary, icon: .Some(.RefreshCw), label: "Convert" }, .Convert) }
+            v.spacer("gap", .Fixed(4.0), .Fixed(1.0))
+            switch(mut v, p, "auto", "Auto convert", is_auto, true, .ToggleAuto)
+            v.spacer("gap2", .Fixed(4.0), .Fixed(1.0))
+            words(mut v, "label", "Auto convert", 14.0, ui.FACE_REGULAR, p.foreground)
+        }
+        let style = v.style(ui.Style { radius: 8.0, border_w: 1.0, border: .Some(p.input), bg: .Some(mix(p.background, p.muted, 0.35)), clip_children: true })
+        v.col("box", ui.Box { h: .Fill, min_h: 160.0, style }) { mut v =>
+            text_area(mut v, p, "The transliteration appears here", s.output, face_of(place_of(s.to))) { move change => .EditOutput(move change) }
+        }
+    }
+}
+
+priv fn options_section(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let style = v.style(ui.Style { radius: 12.0, border_w: 1.0, border: .Some(p.border) })
+    v.col("options", ui.Box { style }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(44.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            v.row("toggle", ui.Box { h: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                v.on_click(.ToggleOptions)
+                icon_view(mut v, "arrow", if s.options_open { .ChevronDown } else { .ChevronRight }, 16.0, p.muted_foreground)
+                words(mut v, "title", "Transliteration options", 14.0, ui.FACE_MEDIUM, p.foreground)
+                let total = s.available.popcount()
+                let count = if total == 0 { "none for these scripts" } else { "${s.options.popcount()} of $total on" }
+                words(mut v, "count", count, 12.0, ui.FACE_REGULAR, p.muted_foreground)
+                v.space()
+            }
+            words(mut v, "preset-label", "Preset", 12.0, ui.FACE_REGULAR, p.muted_foreground)
+            let preset: u64 = if s.settings.tsc_preset { 1 } else { 0 }
+            v.stack("preset", ui.Box { w: .Hug, h: .Fixed(24.0) }) { mut v =>
+                push_button(mut v, p, "button", ButtonLook { kind: .Outline, label: PRESET_NAMES[preset], caret: true }, .Open(.Preset))
+                if s.menu == .Preset && s.options_open {
+                    let width = v.measure_text(PRESET_NAMES[preset], font(14.0, ui.FACE_REGULAR)) + 32.0
+                    menu_layer(mut v, p, 28.0, width, 220.0, true) { mut v => preset_items(s, mut v, p) }
+                }
+            }
+        }
+        if s.options_open {
+            v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(p.border) }) })
+            v.col("list", ui.Box { gap: 12.0, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
+                words(mut v, "about", PRESET_TEXTS[if s.settings.tsc_preset { 1 } else { 0 }], 12.0, ui.FACE_REGULAR, p.muted_foreground)
+                if s.available == 0 {
+                    words(mut v, "none", "No options available for this combination.", 14.0, ui.FACE_REGULAR, p.muted_foreground)
+                }
+                for i in 0..lipi.OPTION_COUNT {
+                    if s.available & (1 << i.to_u32()) != 0 { option_row(s, mut v, p, i) }
+                }
+            }
+        }
+    }
+}
+
+priv fn option_row(s: State, mut v: ui.View<Msg>, p: Palette, bit: u64) {
+    v.row_ix(bit, ui.Box { gap: 12.0, align: .Center }) { mut v =>
+        switch(mut v, p, "switch", OPTION_TEXTS[bit].0, s.options & (1 << bit.to_u32()) != 0, true, .ToggleOption(bit))
+        words(mut v, "name", OPTION_TEXTS[bit].0, 14.0, ui.FACE_REGULAR, p.foreground)
+        push_button(mut v, p, "info", ButtonLook { icon: .Some(.Info), ink: .Some(p.muted_foreground), height: 20.0 }, .ToggleInfo(bit))
+    }
+    if s.info == .Some(bit) {
+        // (the face with the letters that are in the text: `ui` looks for none by itself)
+        v.row_at("info", bit, ui.Box { pad: ui.Insets { left: 40.0 } }) { mut v =>
+            words(mut v, "text", OPTION_TEXTS[bit].1, 13.0, if bit == 2 || bit == 5 || bit == 6 || bit == 8 { ui.FACE_REGULAR } else { face_of(0) }, p.muted_foreground)
+        }
+    }
+}

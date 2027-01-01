@@ -1,5 +1,6 @@
-/// The Blood port of the core (an experiment, see README.md), its WASM binding and its benchmark.
+/// The Blood port of the core (an experiment, see README.md), its WASM binding, its benchmark, and the
+/// Lipi Parivartaka window (which needs 0.0.29: `ui` has no multi-line editor before).
 Workspace {
-    members: ["core", "wasm", "bench"]
-    toolchain: "0.0.28"
+    members: ["core", "wasm", "bench", "parivartaka"]
+    toolchain: "0.0.29"
 }

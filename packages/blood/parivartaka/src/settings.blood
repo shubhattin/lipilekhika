@@ -1,0 +1,132 @@
+/// What is remembered between runs, and the texts of the transliteration options (`settings.rs` of the GPUI app)
+namespace parivartaka
+
+@derive(Copy, Eq)
+pub enum ThemeChoice { System, Light, Dark }
+
+@derive(std.Json)
+pub struct Settings {
+    from: str
+    to: str
+    /// The options of The Sanskrit Channel are on
+    tsc_preset: bool
+    native_numerals: bool
+    inherent_vowel: bool
+    typing: bool
+    auto_convert: bool
+    remember_text: bool
+    /// system, light or dark
+    theme: str
+}
+
+pub fn Settings.new() -> Settings {
+    Settings {
+        from: "Devanagari"
+        to: "Romanized"
+        tsc_preset: false
+        native_numerals: true
+        inherent_vowel: false
+        typing: true
+        auto_convert: true
+        remember_text: true
+        theme: "system"
+    }
+}
+
+pub fn Settings.theme_choice(s: Settings) -> ThemeChoice {
+    match s.theme { "light" => .Light, "dark" => .Dark, _ => .System }
+}
+
+pub fn ThemeChoice.name(t: ThemeChoice) -> str {
+    match t { .System => "system", .Light => "light", .Dark => "dark" }
+}
+
+pub const PRESET_NAMES: [str; 2] = ["None", "The Sanskrit Channel"]
+pub const PRESET_TEXTS: [str; 2] = [
+    "No default transliteration options",
+    "Default transliteration options used in The Sanskrit Channel Projects Portal",
+]
+
+/// The options that the preset turns on
+pub fn preset_options(tsc: bool, from: lipi.Script, to: lipi.Script) -> u32 {
+    if !tsc { return 0 }
+    let on = lipi.REMOVE_VIRAMA | lipi.REPLACE_AVAGRAHA_WITH_A | lipi.REPLACE_PANCHAM_WITH_N | lipi.SINHALA_CONJUNCT_HALANT
+    // (the scripts in which the last consonant of a varga is written with an anusvAra)
+    let to = to.name()
+    if from.name() == "Devanagari" && (to == "Telugu" || to == "Kannada") { on |= lipi.REPLACE_PANCHAM_WITH_ANUSVARA }
+    on
+}
+
+/// The name and the description of each option, in the order of their bits
+pub const OPTION_TEXTS: [(str, str); 9] = [
+    ("Replace Pancham Varga Varna with n", "Replaces ङ (G) and ञ (J) with 'n' for more natural output."),
+    ("Replace Pancham Varga Varna with Anusvāra", "Replaces 5th varga consonants (ङ्, ञ्, ण्, न्, म्) with anusvāra (ं) when followed by consonants of the same varga."),
+    ("Use Conjunct Enabling Halant", "Uses the conjunct-enabling halant for Sinhala output to properly form conjunct consonants."),
+    ("Remove Virāma and Double Virāma", "Removes virāma (।) and pūrṇa virāma (॥) punctuation from Normal/Romanized output."),
+    ("Replace Avagraha with a", "Replaces avagraha (ऽ) with 'a' in Normal/Romanized output."),
+    ("Use Typing Characters", "Enables typing mode characters including duplicate alternatives and script-specific characters, the same as realtime typing."),
+    ("Preserve Specific Characters", "Preserves script-specific characters when converting to Normal script. Can be useful for studying script specific characters."),
+    ("Include Inherent Vowel", "Keeps the inherent vowel (schwa) at the end of a word instead of adding a halant: kamal → कमल (default कमल्)."),
+    ("Keep ASCII Numerals", "Keeps ASCII digits (0-9) as they are instead of writing them as the native numerals of the script."),
+]
+
+// Files
+// -----
+
+/// The folder of the app, not the one of the GPUI app
+pub fn data_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("LIPI_DATA") is .Some(dir) { return dir }
+    let base = match std.sys.Env.var("XDG_DATA_HOME") {
+        .Some(dir) => dir
+        .None => "${std.sys.Env.var("HOME") ?? "."}/.local/share"
+    }
+    "$base/lipilekhika-blood"
+}
+
+pub fn Settings.load() -> Settings needs { std.sys.Env, std.sys.Fs } {
+    let text = std.sys.Fs.read_text("${data_dir()}/settings.json") ?? ""
+    std.json.decode<Settings>(text) ?? Settings.new()
+}
+
+pub fn Settings.save(s: Settings) needs { std.sys.Env, std.sys.Fs } {
+    write_file("settings.json", std.json.encode<Settings>(s))
+}
+
+/// The source text of the last run
+pub fn load_text() -> str needs { std.sys.Env, std.sys.Fs } { std.sys.Fs.read_text("${data_dir()}/text.txt") ?? "" }
+
+/// An empty text removes the file
+pub fn save_text(text: str) needs { std.sys.Env, std.sys.Fs } {
+    if text.is_empty() {
+        let _ = try std.sys.Fs.remove("${data_dir()}/text.txt")
+    } else {
+        write_file("text.txt", text)
+    }
+}
+
+priv fn write_file(name: str, text: str) needs { std.sys.Env, std.sys.Fs } {
+    let dir = data_dir()
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let _ = try std.sys.Fs.write_atomic("$dir/$name", text)
+}
+
+/// Larger files are refused: every change transliterates the whole text again
+const MAX_TEXT_FILE_BYTES: u64 = 10 * 1024 * 1024
+
+/// A text file, or what is wrong with it
+pub fn read_text_file(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let name = (std.path.file_name_view_in(.Posix, path) ?? "the file").to_owned()
+    let read = try std.sys.Fs.read_regular_bounded(path, MAX_TEXT_FILE_BYTES)
+    let .Ok(bytes) = move read else { return .Err("Couldn't read $name (at most 10 MB)") }
+    // (a NUL is never in a text, but early in nearly every other file: images, .docx, .pdf)
+    if std.bytes.count_byte(bytes.view_of(), 0) > 0 { return .Err("$name doesn't look like a plain text file") }
+    let text = try bytes.to_str()
+    let .Ok(text) = move text else { return .Err("$name is not UTF-8 text") }
+    .Ok(if text.starts_with("\u{feff}") { text[3..].clone() } else { text })
+}
+
+/// `lipilekhika-source-devanagari.txt`, `lipilekhika-output-romanized.txt`
+pub fn text_file_name(is_source: bool, script: lipi.Script) -> str {
+    let part = if is_source { "source" } else { "output" }
+    "lipilekhika-$part-${std.text.ascii_lower_str(script.name())}.txt"
+}

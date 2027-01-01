@@ -1,0 +1,152 @@
+/// The window without a screen: real key and mouse events, and the files of a test in memory
+namespace parivartaka
+
+struct Bench { state: State, scene: ui.Scene<Msg>, window: ui.Window }
+
+priv fn open(settings: Settings, text: str) -> Bench needs { std.test.Asserts, ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let assert .Some(state) = State.new(settings.clone(), text.clone(), false, 0)
+    let scene = ui.Scene.open<Msg>(512, 1180.0, 800.0)
+    scene.prefer(.Instant)
+    let b = Bench { state: move state, scene: move scene, window: ui.Window.headless(.Light) }
+    b.show()
+    b.send(.Focus(source_editor()))
+    b
+}
+
+priv fn Bench.show(mut b: Bench) { let _ = b.scene.step_with(b.state, mut b.window, ui.OutlineText {}, |s, mut v| s.draw(mut v, ui.ImageId.none())) }
+
+priv fn Bench.send(mut b: Bench, event: ui.Input) needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let (driver, pump) = ui.engine.InputDriver.begin_input(mut b.scene, event, 0)
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => {
+                b.state.draw(mut b.scene.draft, ui.ImageId.none())
+                pump = driver.after_draw(mut b.scene)
+            }
+            .On { msg } => {
+                let cmds = ui.dispatch_prepare(mut b.scene)
+                b.state.update(move msg, mut cmds)
+                ui.dispatch_enqueue(mut b.scene, move cmds)
+                pump = driver.after_on(mut b.scene)
+            }
+        }
+    }
+    b.show()
+}
+
+priv fn Bench.keys(mut b: Bench, text: str) needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    for c in text.chars() {
+        let c: u32 = c
+        b.send(.Key { key: if c == ' ' { .Space } else { .Char { ch: c } } })
+    }
+}
+
+priv fn Bench.click(mut b: Bench, id: ui.Id) -> bool needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(r) = b.scene.rect_of(id) else { return false }
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    b.send(.Move { x, y })
+    b.send(.Down { x, y })
+    b.send(.Up { x, y })
+    true
+}
+
+priv fn columns() -> ui.Id { ui.key("root").child("content").child("columns") }
+
+test "realtime typing writes the script and the output follows" {
+    provide { ui.WindowHost, std.sys.Env.Empty, std.sys.MemFs, std.sys.Process.Test } {
+        let b = open(Settings.new(), "")
+        b.keys("namaste bhArata kRShNa 12")
+        assert b.state.source.text() == "नमस्ते भारत कृष्ण १२"
+        assert b.state.output.text() == "namastē bhārata kṛṣṇa 12"
+    }
+}
+
+test "typing before a consonant goes on in the syllable" {
+    provide { ui.WindowHost, std.sys.Env.Empty, std.sys.MemFs, std.sys.Process.Test } {
+        let b = open(Settings.new(), "")
+        b.keys("Sha")
+        b.send(.Key { key: .Home })
+        // (`k` makes क् + ष, which is one cluster, so the editor has its caret after it)
+        b.keys("ka")
+        assert b.state.source.text() == "कष"
+        b.keys("ma")
+        assert b.state.source.text() == "कमष"
+    }
+}
+
+test "Backspace takes one character, and undo brings back a word" {
+    provide { ui.WindowHost, std.sys.Env.Empty, std.sys.MemFs, std.sys.Process.Test } {
+        let b = open(Settings.new(), "")
+        b.keys("rAma kShi")
+        assert b.state.source.text() == "राम क्षि"
+        b.send(.Key { key: .Backspace })
+        assert b.state.source.text() == "राम क्ष"
+        b.send(.Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true } })
+        assert b.state.source.text() == "राम क्षि"
+        b.send(.Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true } })
+        assert b.state.source.text() == "राम "
+        b.send(.Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true, shift: true } })
+        assert b.state.source.text() == "राम क्षि"
+    }
+}
+
+test "Alt+X turns realtime typing off" {
+    provide { ui.WindowHost, std.sys.Env.Empty, std.sys.MemFs, std.sys.Process.Test } {
+        let b = open(Settings.new(), "")
+        b.send(.Key { key: .Char { ch: 'x' }, mods: ui.Mods { opt: true } })
+        assert !b.state.settings.typing
+        b.keys("rAma")
+        assert b.state.source.text() == "rAma"
+    }
+}
+
+test "the script menu searches, picks with Enter and closes with a click outside" {
+    provide { ui.WindowHost, std.sys.Env.Empty, std.sys.MemFs, std.sys.Process.Test } {
+        let b = open(Settings.new(), "नमस्ते")
+        let select = columns().child("output").child("to").child("select")
+        assert b.click(select.child("trigger"))
+        assert b.state.menu == .To
+        b.keys("telu")
+        assert b.state.query == "telu"
+        b.send(.Key { key: .Enter })
+        assert b.state.to.name() == "Telugu" && b.state.menu == .Closed
+        assert b.state.output.text() == "నమస్తే"
+        // a click on a row
+        assert b.click(select.child("trigger"))
+        b.keys("kan")
+        assert b.click(select.child("layer").child("panel").child("list").child("script").index(4))
+        assert b.state.to.name() == "Kannada"
+        assert b.click(select.child("trigger"))
+        b.send(.Down { x: 900.0, y: 600.0 })
+        b.send(.Up { x: 900.0, y: 600.0 })
+        assert b.state.menu == .Closed
+    }
+}
+
+test "Swap, Clear and its undo, by clicks" {
+    provide { ui.WindowHost, std.sys.Env.Empty, std.sys.MemFs, std.sys.Process.Test } {
+        let b = open(Settings.new(), "नमस्ते")
+        assert b.click(columns().child("middle").child("swap").child("button"))
+        assert b.state.from.name() == "Romanized" && b.state.source.text() == "namastē" && b.state.output.text() == "नमस्ते"
+        let strip = columns().child("source").child("box").child("strip")
+        assert b.click(strip.child("clear").child("button"))
+        assert b.state.source.text() == "" && b.state.output.text() == ""
+        assert b.click(strip.child("undo").child("button"))
+        assert b.state.source.text() == "namastē"
+    }
+}
+
+test "the settings are kept" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        let settings = Settings.new()
+        settings.to = "Brahmi"
+        settings.theme = "dark"
+        settings.save()
+        save_text("नमस्ते")
+        let loaded = Settings.load()
+        assert loaded.to == "Brahmi" && loaded.theme_choice() == .Dark && load_text() == "नमस्ते"
+        save_text("")
+        assert load_text() == ""
+    }
+}

@@ -1,0 +1,95 @@
+/// The text of an editor. All changes go through here, with one addition to what `ui` does.
+///
+/// `ui` edits whole grapheme clusters, and for it a syllable with its conjunct (`क्ष`, `स्ते`) is one cluster.
+/// Typing works on the characters in it: `k` gives `क्` and `a` after it takes the halant away. So `replace`
+/// writes again what is left of the clusters at both ends, and the caret is kept here when it is in a cluster,
+/// where the editor cannot have it.
+namespace parivartaka
+
+pub struct TextBox {
+    doc: ui.SharedDocument
+    pane: ui.authority.Owner
+    /// The real caret, and where the editor has it instead: it counts while the editor still has it there
+    priv inside: Option<(u64, u64)>
+}
+
+pub fn TextBox.new(key: str) -> Option<TextBox> {
+    // (the history of `ui` has a step for each key, `History` is used instead)
+    let doc = ui.SharedDocument.new(ui.key(key), "", ui.doc.HistoryLimit { edits: 0, bytes: 0 }, 1)?
+    let pane = doc.mount(ui.key(key).child("pane"), 1)?
+    .Some(TextBox { doc: move doc, pane, inside: .None })
+}
+
+@inline
+pub fn TextBox.text(b: TextBox) -> view str from { b } { b.doc.text() }
+
+/// The start and the end of the selection, both are the caret if nothing is selected
+pub fn TextBox.selection(b: TextBox) -> (u64, u64) {
+    let selection = if b.doc.session(b.pane) is .Some(s) { s.selection } else { ui.doc.Selection {} }
+    b.real(selection)
+}
+
+/// The same for the selection of a change that the editor asks for
+pub fn TextBox.real(b: TextBox, selection: ui.doc.Selection) -> (u64, u64) {
+    if b.inside is .Some((caret, shown)) && selection.is_empty() && selection.caret == shown { return (caret, caret) }
+    (selection.start(), selection.end())
+}
+
+pub fn TextBox.select(mut b: TextBox, selection: ui.doc.Selection) {
+    b.inside = .None
+    let _ = b.doc.position(b.pane, b.doc.rev(), selection, 0.0)
+}
+
+/// Replaces the bytes from `start` to `end`, the caret is after the new text
+pub fn TextBox.replace(mut b: TextBox, start: u64, end: u64, text: str) {
+    let from = ui.doc.boundary(b.doc.text(), start, .Before)
+    let to = ui.doc.boundary(b.doc.text(), end, .After)
+    let whole: str = ""
+    whole.push(b.doc.text()[from..start])
+    whole.push(text)
+    let caret = from + whole.len()
+    whole.push(b.doc.text()[end..to])
+    b.change(from, to, move whole)
+    let shown = ui.doc.boundary(b.doc.text(), caret, .After)
+    let _ = b.doc.position(b.pane, b.doc.rev(), ui.doc.Selection { anchor: shown, caret: shown }, 0.0)
+    b.inside = if shown == caret { .None } else { .Some((caret, shown)) }
+}
+
+/// Another text, with the caret at its end
+pub fn TextBox.set(mut b: TextBox, text: str) {
+    if b.doc.text() == text { return }
+    let len = b.doc.len()
+    b.change(0, len, text.clone())
+    let end = b.doc.len()
+    b.select(ui.doc.Selection { anchor: end, caret: end })
+}
+
+priv fn TextBox.change(mut b: TextBox, from: u64, to: u64, move text: str) {
+    let .Some(right) = b.doc.lifetimes.right(b.pane.key) else { return }
+    let operation: ui.FieldOperation = if text.is_empty() { .Cut } else { .Paste }
+    let change = ui.EditorChange {
+        document: b.doc.owner
+        target: right.target
+        change: ui.FieldChange {
+            operation: move operation
+            selection: ui.doc.Selection { anchor: from, caret: to }
+            text: move text
+            basis: .Some(b.doc.rev())
+        }
+    }
+    let _ = b.doc.apply_change(change)
+}
+
+/// The character before `at` starts at
+pub fn char_start(text: str, at: u64) -> u64 {
+    if at == 0 { return 0 }
+    text.floor_char_boundary(at - 1)
+}
+
+/// The character at `at` ends at
+pub fn char_end(text: str, at: u64) -> u64 {
+    if at >= text.len() { return text.len() }
+    let end = at + 1
+    while end < text.len() && !text.is_char_boundary(end) { end += 1 }
+    end
+}

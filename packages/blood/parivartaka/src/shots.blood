@@ -1,0 +1,24 @@
+/// For pictures of the window: opens it in the state that `LIPI_SHOT` names.
+///   LIPI_SHOT=from out/shots --headless-render OUT.png --frames 30
+namespace parivartaka.shots
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let shot = std.sys.Env.var("LIPI_SHOT") ?? ""
+        let first: Vec<parivartaka.Msg> = [.FocusSource]
+        match shot {
+            "from" => first.push(.Open(.From))
+            "search" => { first.push(.Open(.To)); first.push(.Search("tam")) }
+            "typing" => first.push(.Open(.Typing))
+            "theme" => first.push(.Open(.Theme))
+            "options" => { first.push(.ToggleOptions); first.push(.ToggleInfo(1)) }
+            "preset" => first.push(.Open(.Preset))
+            "preset-open" => { first.push(.ToggleOptions); first.push(.Open(.Preset)) }
+            "swap" => first.push(.Swap)
+            "clear" => first.push(.Clear)
+            _ => {}
+        }
+        let narrow = (std.sys.Env.var("LIPI_NARROW") ?? "") == "1"
+        parivartaka.run(if narrow { 760.0 } else { 1180.0 }, 800.0, move first)
+    }
+}

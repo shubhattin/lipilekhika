@@ -1,0 +1,78 @@
+/// Undo and redo, the same as `history.rs` of the GPUI app: a run of typing or of deleting is one step, which
+/// ends at a space or punctuation, after a pause, or when switching between the two. A paste, a cut, Clear or
+/// an opened file is a step of its own.
+namespace parivartaka
+
+pub struct Snapshot { text: str, start: u64, end: u64 }
+
+@derive(Copy, Eq)
+pub enum EditKind { Typed, Deleted, Other }
+
+/// A pause this long ends a step
+const GROUP_PAUSE_NS: u64 = 1_000_000_000
+const MAX_STEPS: u64 = 100
+/// Snapshots are whole copies of the text: past this many bytes in all, old steps go
+const MAX_TOTAL_BYTES: u64 = 5_000_000
+
+pub struct History {
+    priv undo: Vec<Snapshot> = []
+    priv redo: Vec<Snapshot> = []
+    /// The kind of the step that goes on, `None` when the next edit starts a new one
+    priv open: Option<EditKind> = .None
+    priv last_ns: u64 = 0
+}
+
+/// Typed text after which a word is done (it stays in the step, the next key starts one)
+priv fn ends_word(typed: str) -> bool {
+    for c in typed.chars() {
+        let c: u32 = c
+        if c <= ' ' { return true }
+        for stop in ".,;:!?।॥()[]{}\"'“”‘’-".chars() {
+            let stop: u32 = stop
+            if c == stop { return true }
+        }
+    }
+    false
+}
+
+/// Call this just before an edit, with the box as it is then
+pub fn History.record(mut h: History, move before: Snapshot, kind: EditKind, typed: str, now_ns: u64) {
+    let goes_on = kind != .Other && h.open == .Some(kind) && now_ns - h.last_ns < GROUP_PAUSE_NS
+    let is_same = if h.undo.len() > 0 { h.undo[h.undo.len() - 1].text == before.text } else { false }
+    if !goes_on && !is_same {
+        h.undo.push(move before)
+        let total: u64 = 0
+        for step in h.undo { total += step.text.len() }
+        while h.undo.len() > 1 && (h.undo.len() > MAX_STEPS || total > MAX_TOTAL_BYTES) {
+            total -= h.undo[0].text.len()
+            let _ = try h.undo.remove(0)
+        }
+    }
+    h.redo.clear()
+    h.last_ns = now_ns
+    h.open = if kind == .Other || ends_word(typed) { .None } else { .Some(kind) }
+}
+
+/// The state to go back to. `current` is kept for redo.
+pub fn History.step_back(mut h: History, move current: Snapshot) -> Option<Snapshot> {
+    h.open = .None
+    loop {
+        // (steps which are the text as it is now: an edit that changed nothing)
+        let step = try h.undo.pop()
+        let .Ok(step) = move step else { return .None }
+        if step.text == current.text { continue }
+        h.redo.push(move current)
+        return .Some(move step)
+    }
+}
+
+/// The state to go forward to. `current` is kept for undo.
+pub fn History.step_forward(mut h: History, move current: Snapshot) -> Option<Snapshot> {
+    h.open = .None
+    let step = try h.redo.pop()
+    let .Ok(step) = move step else { return .None }
+    h.undo.push(move current)
+    .Some(move step)
+}
+
+pub fn History.clear(mut h: History) { h = History {} }

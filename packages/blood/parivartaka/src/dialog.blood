@@ -1,0 +1,64 @@
+/// The file dialogs. `ui.desktop` has none on Linux, so a shell asks the desktop portal (like the GPUI app does,
+/// over D-Bus) and writes the answer to a file, which is looked for while the dialog is open.
+namespace parivartaka
+
+const PORTAL: str = r#"
+call=$1; title=$2; options=$3; answer=$4
+portal="--session --dest org.freedesktop.portal.Desktop"
+path=/org/freedesktop/portal/desktop
+signals=$(mktemp); gdbus monitor $portal --object-path $path > /dev/null 2>&1 & ping=$!
+gdbus monitor --session --dest org.freedesktop.portal.Desktop > "$signals" 2>/dev/null & monitor=$!
+sleep 0.15
+request=$(gdbus call $portal --object-path $path --method "org.freedesktop.portal.FileChooser.$call" "" "$title" "$options" | grep -o "/org[^']*")
+found=
+while [ -n "$request" ] && [ -z "$found" ]; do found=$(grep -F "$request: org.freedesktop.portal.Request.Response" "$signals"); sleep 0.1; done
+kill $monitor $ping; rm -f "$signals"
+printf '%s' "$found" | grep -o "file://[^']*" | head -1 > "$answer.part"; mv "$answer.part" "$answer"
+"#
+
+pub fn State.open_dialog(mut s: State, purpose: DialogFor, name: str, mut cmds: ui.Cmds<Msg>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let dir = data_dir()
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    s.dialogs += 1
+    let answer = "$dir/dialog-${s.dialogs}"
+    let _ = try std.sys.Fs.remove(answer)
+    let (call, title, options) = if purpose == .Opening { ("OpenFile", "Open a text file", "{}") }
+        else { ("SaveFile", "Save as .txt", "{'current_name': <'$name'>}") }
+    let command = std.sys.command("sh")
+    // (the shell in the background does not hold up this one)
+    command.args = ["-c", "sh -c \"$0\" sh \"$@\" > /dev/null 2>&1 &", PORTAL.clone(), call.clone(), title.clone(), options.clone(), answer.clone()]
+    let started: Option<std.sys.Output> = try std.sys.Process.run(command)
+    if started.is_none() {
+        s.show_note("Couldn't open the file dialog", true, mut cmds)
+        return
+    }
+    s.dialog = .Some((move answer, purpose))
+    cmds.after(std.time.millis(150), .PollDialog(s.dialogs))
+}
+
+pub fn State.poll_dialog(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs } {
+    let .Some((answer, purpose)) = s.dialog.clone() else { return }
+    let read: Option<str> = try std.sys.Fs.read_text(answer)
+    let .Some(uri) = move read else {
+        cmds.after(std.time.millis(150), .PollDialog(s.dialogs))
+        return
+    }
+    let _ = try std.sys.Fs.remove(answer)
+    s.dialog = .None
+    let uri = uri.trim()
+    // (closed without a choice)
+    if !uri.starts_with("file://") { return }
+    let path: str = ""
+    let _ = try std.url.decode_segment(uri[7..], mut path)
+    if purpose == .Opening {
+        match read_text_file(path) {
+            .Ok(text) => s.replace_text(text, .Open, mut cmds)
+            .Err(error) => s.show_note(error, true, mut cmds)
+        }
+        return
+    }
+    let text = if purpose == .SavingSource { s.source.text() } else { s.output.text() }
+    let saved = try std.sys.write_text(path, text)
+    if saved.is_ok() { s.show_note("Saved $path", false, mut cmds) } else { s.show_note("Couldn't save $path", true, mut cmds) }
+}

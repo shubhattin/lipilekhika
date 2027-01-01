@@ -1,0 +1,62 @@
+/// The script picker: the order, sections, letters, hints and fonts of `data.rs` of the GPUI app
+namespace parivartaka
+
+pub struct ScriptInfo {
+    name: str
+    letter: str
+    hint: str
+    /// Other names to search for (each with a space before it)
+    keywords: str
+    font: str
+}
+
+pub const SECTIONS: [str; 3] = ["Modern Indian Scripts", "Latin Scripts", "Ancient Scripts"]
+/// Where each section ends in `SCRIPTS`
+pub const SECTION_ENDS: [u64; 3] = [13, 19, 24]
+
+pub const SCRIPTS: [ScriptInfo; 24] = [
+    ScriptInfo { name: "Devanagari", letter: "अ", hint: "Hindi, Sanskrit, Marathi, Nepali", keywords: " dev hi sa san mar ne nep", font: "NotoSansDevanagari" },
+    ScriptInfo { name: "Telugu", letter: "అ", hint: "", keywords: " te tel", font: "NotoSansTelugu" },
+    ScriptInfo { name: "Tamil", letter: "அ", hint: "", keywords: " tam ta", font: "NotoSansTamil" },
+    ScriptInfo { name: "Bengali", letter: "অ", hint: "Bangla", keywords: " ben be", font: "NotoSansBengali" },
+    ScriptInfo { name: "Kannada", letter: "ಅ", hint: "", keywords: " ka kan", font: "NotoSansKannada" },
+    ScriptInfo { name: "Gujarati", letter: "અ", hint: "", keywords: " gu guj", font: "NotoSansGujarati" },
+    ScriptInfo { name: "Malayalam", letter: "അ", hint: "", keywords: " mal", font: "NotoSansMalayalam" },
+    ScriptInfo { name: "Odia", letter: "ଅ", hint: "Oriya", keywords: " or od", font: "NotoSansOriya" },
+    ScriptInfo { name: "Gurumukhi", letter: "ਅ", hint: "Punjabi", keywords: " gur pun gurmukhi", font: "NotoSansGurmukhi" },
+    ScriptInfo { name: "Assamese", letter: "অ", hint: "", keywords: " as", font: "NotoSansBengali" },
+    ScriptInfo { name: "Sinhala", letter: "අ", hint: "", keywords: " si sin sinhalese", font: "NotoSansSinhala" },
+    ScriptInfo { name: "Tamil-Extended", letter: "அ", hint: "Tamil with superscript marks", keywords: " tam-ext ta-ext", font: "NotoSansTamil" },
+    ScriptInfo { name: "Purna-Devanagari", letter: "अ", hint: "Devanagari for all Indian scripts", keywords: "", font: "NotoSansDevanagari" },
+    ScriptInfo { name: "Normal", letter: "a", hint: "Plain English letters", keywords: " en eng english ascii", font: "NotoSans" },
+    ScriptInfo { name: "Romanized", letter: "ā", hint: "With diacritics", keywords: " rom", font: "NotoSans" },
+    ScriptInfo { name: "IAST", letter: "IA", hint: "kṛṣṇa", keywords: "", font: "NotoSans" },
+    ScriptInfo { name: "ITRANS", letter: "IT", hint: "kRRiShNa", keywords: "", font: "NotoSans" },
+    ScriptInfo { name: "Harvard-Kyoto", letter: "HK", hint: "kRSNa", keywords: " hk", font: "NotoSans" },
+    ScriptInfo { name: "SLP1", letter: "SL", hint: "kfzRa", keywords: "", font: "NotoSans" },
+    ScriptInfo { name: "Brahmi", letter: "𑀅", hint: "", keywords: "", font: "NotoSansBrahmi" },
+    ScriptInfo { name: "Sharada", letter: "𑆃", hint: "", keywords: "", font: "SatisarSharada" },
+    ScriptInfo { name: "Granth", letter: "𑌅", hint: "", keywords: " grantha", font: "NotoSansGrantha" },
+    ScriptInfo { name: "Modi", letter: "𑘀", hint: "", keywords: "", font: "NotoSansModi" },
+    ScriptInfo { name: "Siddham", letter: "𑖀", hint: "", keywords: "", font: "NotoSansSiddham" },
+]
+
+/// The place in `SCRIPTS`
+pub fn place_of(script: lipi.Script) -> u64 {
+    let name = script.name()
+    for i in 0..24u64 { if SCRIPTS[i].name == name { return i } }
+    0
+}
+
+/// The font slot of a script, its font was given to the window by `load_fonts`
+pub fn face_of(place: u64) -> u8 { ui.FACE_USER + place.to_u8() }
+
+/// Whether a search finds the script: in its name, hint or section, or at the start of another name
+pub fn is_found(place: u64, query: str) -> bool {
+    let query = std.text.ascii_lower_str(query.trim())
+    if query.is_empty() { return true }
+    let info: view ScriptInfo = SCRIPTS[place]
+    let section: u64 = if place < SECTION_ENDS[0] { 0 } else if place < SECTION_ENDS[1] { 1 } else { 2 }
+    std.text.ascii_lower_str(info.name).contains(query) || std.text.ascii_lower_str(info.hint).contains(query)
+        || info.keywords.contains(" $query") || std.text.ascii_lower_str(SECTIONS[section]).starts_with(query)
+}

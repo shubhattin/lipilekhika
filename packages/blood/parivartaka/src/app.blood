@@ -1,0 +1,426 @@
+/// The state of the window and what changes it (the methods of `Parivartaka` in `parivartaka/mod.rs`)
+namespace parivartaka
+
+@derive(Copy, Eq)
+pub enum Menu { Closed, From, To, Theme, Preset, Typing }
+
+@derive(Copy, Eq)
+pub enum ReplacedBy { Clear, Open }
+
+pub enum Msg {
+    EditSource(ui.EditorChange)
+    EditOutput(ui.EditorChange)
+    FocusSource
+    /// Opens a menu, or closes it if it is open
+    Open(Menu)
+    Close
+    Search(str)
+    PickFound
+    PickScript(u64)
+    PickTheme(ThemeChoice)
+    PickPreset(bool)
+    Swap
+    Convert
+    Copy(bool)
+    HideCopied(u64)
+    Save(bool)
+    OpenFile
+    PollDialog(u64)
+    HideNote(u64)
+    Clear
+    UndoReplace
+    ToggleTyping
+    ToggleNumerals
+    ToggleVowel
+    ToggleRemember
+    ToggleAuto
+    ToggleOptions
+    ToggleOption(u64)
+    /// Shows or hides what an option does
+    ToggleInfo(u64)
+    KeepText(u64)
+}
+
+pub struct State {
+    engine: lipi.Engine
+    context: lipi.TypingContext
+    /// The caret and the length of the text after the last key: the typing context only goes on while the
+    /// text before the caret is what it typed
+    anchor: Option<(u64, u64)>
+    source: TextBox
+    output: TextBox
+    history: History
+    settings: Settings
+    from: lipi.Script
+    to: lipi.Script
+    /// The options that there are for the two scripts, and the ones that are on, as bits
+    available: u32
+    options: u32
+    options_open: bool
+    info: Option<u64>
+    menu: Menu
+    query: str
+    /// What `k` and `1` type with an option off and on, empty where it makes no difference
+    vowel_examples: (str, str)
+    numeral_examples: (str, str)
+    system_is_dark: bool
+    /// The text that Clear or a file replaced can be brought back while this is the text
+    replaced: Option<(ReplacedBy, str)>
+    /// The text of the last run, for the note under the box until it is edited
+    restored: str
+    /// A message under the source box, and whether it is an error
+    note: str
+    note_is_error: bool
+    copied: Option<bool>
+    /// Counts what is hidden or saved after a while, so that only the last one is
+    copies: u64
+    notes: u64
+    edits: u64
+    /// The file dialog that is open: the file where its answer comes, and for what
+    dialog: Option<(str, DialogFor)>
+    dialogs: u64
+    host: u64
+    /// The window is closed and opened again with the other theme
+    theme_changed: bool
+}
+
+@derive(Copy, Eq)
+pub enum DialogFor { Opening, SavingSource, SavingOutput }
+
+pub fn State.new(move settings: Settings, move text: str, system_is_dark: bool, host: u64) -> Option<State> {
+    let source = TextBox.new("source")?
+    let output = TextBox.new("output")?
+    let s = State {
+        engine: lipi.Engine.new()
+        context: lipi.TypingContext.new()
+        anchor: .None
+        source: move source
+        output: move output
+        history: History {}
+        from: lipi.Script.from_name(settings.from) ?? lipi.Script.at(0)
+        to: lipi.Script.from_name(settings.to) ?? lipi.Script.at(11)
+        settings: move settings
+        available: 0
+        options: 0
+        options_open: false
+        info: .None
+        menu: .Closed
+        query: ""
+        vowel_examples: ("", "")
+        numeral_examples: ("", "")
+        system_is_dark
+        replaced: .None
+        restored: move text
+        note: ""
+        note_is_error: false
+        copied: .None
+        copies: 0
+        notes: 0
+        edits: 0
+        dialog: .None
+        dialogs: 0
+        host
+        theme_changed: false
+    }
+    s.source.set(s.restored)
+    s.scripts_changed(false)
+    s.convert()
+    .Some(move s)
+}
+
+pub fn State.is_dark(s: State) -> bool {
+    match s.settings.theme_choice() { .System => s.system_is_dark, .Light => false, .Dark => true }
+}
+
+// Conversion
+// ----------
+
+/// The options of the two scripts, from the preset (or the ones that were on, after a change by hand)
+priv fn State.scripts_changed(mut s: State, keep_options: bool) {
+    s.available = s.engine.options_for(s.from, s.to)
+    s.options = if keep_options { s.options & s.available } else { preset_options(s.settings.tsc_preset, s.from, s.to) & s.available }
+    s.settings.from = s.from.name()
+    s.settings.to = s.to.name()
+    s.end_typing()
+    s.vowel_examples = s.example("k", |mut c, on| c.include_inherent_vowel = on)
+    s.numeral_examples = s.example("1", |mut c, on| c.use_native_numerals = on)
+}
+
+/// What a key types with an option off and on, nothing if that is the same
+priv fn State.example(mut s: State, key: str, set: |mut lipi.Config<u8>, bool| -> ()) -> (str, str) {
+    if s.from == lipi.NORMAL { return ("", "") }
+    s.engine.load_typing(s.from)
+    let typed: [str; 2] = ["", ""]
+    for i in 0..2u64 {
+        let config = s.engine.typing_config(s.from)
+        set(mut config, i == 1)
+        let context = lipi.TypingContext.new()
+        typed[i] = std.text.from_utf8(context.type_all(config, key)) ?? ""
+    }
+    if typed[0] == typed[1] { ("", "") } else { (typed[0].clone(), typed[1].clone()) }
+}
+
+priv fn State.convert(mut s: State) {
+    let result = s.engine.transliterate(s.source.text(), s.from, s.to, s.options)
+    s.output.set(result)
+}
+
+priv fn State.text_changed(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.source.text() != s.restored { s.restored = "" }
+    if s.settings.auto_convert { s.convert() }
+    s.edits += 1
+    if s.settings.remember_text { cmds.after(std.time.millis(500), .KeepText(s.edits)) }
+}
+
+// The source box
+// --------------
+
+priv fn State.end_typing(mut s: State) {
+    s.context.clear()
+    s.anchor = .None
+}
+
+priv fn State.snapshot(s: State) -> Snapshot {
+    let (start, end) = s.source.selection()
+    Snapshot { text: s.source.text().to_owned(), start, end }
+}
+
+priv fn State.restore(mut s: State, snapshot: Snapshot) {
+    s.end_typing()
+    s.source.set(snapshot.text)
+    s.source.select(ui.doc.Selection { anchor: snapshot.start, caret: snapshot.end })
+}
+
+/// Typing a key with realtime typing on: it goes through the typing context, and the text right before the
+/// caret is replaced with its result
+priv fn State.type_key(mut s: State, start: u64, end: u64, key: u32) {
+    let len = s.source.text().len()
+    // over a selection, or somewhere else than where the last key left the caret, a new context starts
+    if start != end || s.anchor != .Some((end, len)) { s.context.clear() }
+    s.engine.load_typing(s.from)
+    let config = s.engine.typing_config(s.from)
+    config.use_native_numerals = s.settings.native_numerals
+    config.include_inherent_vowel = s.settings.inherent_vowel
+    let diff = s.context.take_key(config, key)
+    let added = std.text.from_utf8_slice(s.context.last_diff()) ?? ""
+    let from = start
+    if start == end {
+        for _ in 0..diff.deleted { from = char_start(s.source.text(), from) }
+    }
+    s.source.replace(from, end, added)
+    s.anchor = .Some((from + added.len(), len - (end - from) + added.len()))
+}
+
+priv fn State.edit_source(mut s: State, change: ui.EditorChange, mut cmds: ui.Cmds<Msg>) {
+    let (start, end) = s.source.real(change.change.selection)
+    let text: view str = change.change.text
+    let operation = change.change.operation
+    match operation {
+        .Select => {
+            if (start, end) != s.source.selection() { s.end_typing() }
+            if s.source.real(change.change.selection) != s.source.selection() { s.source.select(change.change.selection) }
+            return
+        }
+        .Undo | .Redo => {
+            let current = s.snapshot()
+            let other = if operation is .Undo { s.history.step_back(move current) } else { s.history.step_forward(move current) }
+            let .Some(snapshot) = move other else { return }
+            s.restore(snapshot)
+        }
+        .Backspace | .ForwardDelete => {
+            // one character, not the whole syllable
+            let (from, to) = if start != end { (start, end) }
+                else if operation is .Backspace { (char_start(s.source.text(), start), end) }
+                else { (start, char_end(s.source.text(), end)) }
+            if from == to { return }
+            s.history.record(s.snapshot(), .Deleted, "", std.perf.now_ns())
+            s.end_typing()
+            s.source.replace(from, to, "")
+        }
+        .Cut => {
+            if start == end { return }
+            s.history.record(s.snapshot(), .Other, "", std.perf.now_ns())
+            s.end_typing()
+            s.source.replace(start, end, "")
+        }
+        .Type | .Commit | .Paste => {
+            let is_key = operation is .Type && text.len() > 0 && char_end(text, 0) == text.len() && text != "\n"
+            let kind: EditKind = if is_key { .Typed } else { .Other }
+            s.history.record(s.snapshot(), kind, text, std.perf.now_ns())
+            if is_key && s.settings.typing && s.from != lipi.NORMAL {
+                s.type_key(start, end, std.text.decode_char(text, 0).c)
+            } else {
+                s.end_typing()
+                s.source.replace(start, end, text)
+            }
+        }
+    }
+    s.text_changed(mut cmds)
+    // the box does not follow the caret by itself: at the end of the text it goes to its end
+    if s.source.selection().1 == s.source.text().len() { cmds.animate(source_scroll(), .Scroll, 1.0e7, motion.INSTANT) }
+}
+
+pub fn source_scroll() -> ui.Id { ui.key("root").child("content").child("columns").child("source").child("box").child("scroll") }
+pub fn source_editor() -> ui.Id { source_scroll().child("editor") }
+pub fn search_field(menu: Menu) -> ui.Id {
+    let columns = ui.key("root").child("content").child("columns")
+    let section = if menu == .From { columns.child("source").child("from") } else { columns.child("output").child("to") }
+    section.child("select").child("layer").child("panel").child("search").child("field")
+}
+
+/// A change made in code (Clear, a file): an undo step of its own, and the text can be brought back
+fn State.replace_text(mut s: State, text: str, by: ReplacedBy, mut cmds: ui.Cmds<Msg>) {
+    if s.source.text() == text { return }
+    s.replaced = if s.source.text().is_empty() { .None } else { .Some((by, text.clone())) }
+    s.history.record(s.snapshot(), .Other, "", std.perf.now_ns())
+    s.end_typing()
+    s.source.set(text)
+    s.text_changed(mut cmds)
+}
+
+pub fn State.can_undo_replace(s: State) -> bool { s.replaced is .Some((_, after)) && s.source.text() == after }
+
+fn State.show_note(mut s: State, move note: str, is_error: bool, mut cmds: ui.Cmds<Msg>) {
+    s.note = move note
+    s.note_is_error = is_error
+    s.notes += 1
+    cmds.after(std.time.seconds(6), .HideNote(s.notes))
+}
+
+// Messages
+// --------
+
+pub fn State.update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>)
+    needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match move msg {
+        .EditSource(change) => s.edit_source(change, mut cmds)
+        // (read only: it can be selected and copied)
+        .EditOutput(change) => { if change.change.operation is .Select { s.output.select(change.change.selection) } }
+        .FocusSource => cmds.focus(source_editor())
+        .Open(menu) => {
+            s.menu = if s.menu == menu { .Closed } else { menu }
+            s.query = ""
+            if s.menu == .From || s.menu == .To { cmds.focus(search_field(s.menu)) }
+        }
+        .Close => s.close_menu(mut cmds)
+        .Search(query) => s.query = move query
+        .PickFound => {
+            for i in 0..24u64 {
+                if is_found(i, s.query) {
+                    s.pick_script(i, mut cmds)
+                    return
+                }
+            }
+        }
+        .PickScript(place) => s.pick_script(place, mut cmds)
+        .PickTheme(choice) => {
+            let was_dark = s.is_dark()
+            s.settings.theme = choice.name()
+            s.settings.save()
+            s.close_menu(mut cmds)
+            if s.is_dark() != was_dark {
+                s.theme_changed = true
+                cmds.quit()
+            }
+        }
+        .PickPreset(tsc) => {
+            s.settings.tsc_preset = tsc
+            s.scripts_changed(false)
+            s.convert()
+            s.settings.save()
+            s.close_menu(mut cmds)
+        }
+        .Swap => {
+            let text = s.output.text().to_owned()
+            let from = s.from
+            s.from = s.to
+            s.to = from
+            s.scripts_changed(false)
+            // the old steps are text in the other script now: to swap again is the undo of this
+            s.history.clear()
+            s.replaced = .None
+            s.source.set(text)
+            s.convert()
+            s.text_changed(mut cmds)
+            s.settings.save()
+        }
+        .Convert => s.convert()
+        .Copy(is_source) => {
+            let text = if is_source { s.source.text() } else { s.output.text() }
+            let _ = ui.WindowHost.clipboard_write(s.host, text)
+            s.copied = .Some(is_source)
+            s.copies += 1
+            cmds.after(std.time.millis(1500), .HideCopied(s.copies))
+        }
+        .HideCopied(count) => { if count == s.copies { s.copied = .None } }
+        .Save(is_source) => {
+            let text = if is_source { s.source.text() } else { s.output.text() }
+            if text.is_empty() { return }
+            let script = if is_source { s.from } else { s.to }
+            s.open_dialog(if is_source { .SavingSource } else { .SavingOutput }, text_file_name(is_source, script), mut cmds)
+        }
+        .OpenFile => s.open_dialog(.Opening, "", mut cmds)
+        .PollDialog(count) => { if count == s.dialogs { s.poll_dialog(mut cmds) } }
+        .HideNote(count) => { if count == s.notes { s.note = "" } }
+        .Clear => {
+            s.replace_text("", .Clear, mut cmds)
+            // the saved copy goes now, not after the delay: Clear is how people remove it
+            save_text("")
+            cmds.focus(source_editor())
+        }
+        .UndoReplace => {
+            s.replaced = .None
+            if s.history.step_back(s.snapshot()) is .Some(snapshot) { s.restore(snapshot) }
+            s.text_changed(mut cmds)
+        }
+        .ToggleTyping => {
+            s.settings.typing = !s.settings.typing
+            s.end_typing()
+            s.settings.save()
+        }
+        .ToggleNumerals => {
+            s.settings.native_numerals = !s.settings.native_numerals
+            s.context.options_changed()
+            s.settings.save()
+        }
+        .ToggleVowel => {
+            s.settings.inherent_vowel = !s.settings.inherent_vowel
+            s.context.options_changed()
+            s.settings.save()
+        }
+        .ToggleRemember => {
+            s.settings.remember_text = !s.settings.remember_text
+            s.settings.save()
+            if s.settings.remember_text { save_text(s.source.text()) } else { s.restored = ""; save_text("") }
+        }
+        .ToggleAuto => {
+            s.settings.auto_convert = !s.settings.auto_convert
+            s.settings.save()
+            if s.settings.auto_convert { s.convert() }
+        }
+        .ToggleOptions => s.options_open = !s.options_open
+        .ToggleOption(bit) => {
+            s.options ^= 1 << bit.to_u32()
+            // an option changed by hand is not the preset any more
+            s.settings.tsc_preset = false
+            s.convert()
+            s.settings.save()
+        }
+        .ToggleInfo(bit) => s.info = if s.info == .Some(bit) { .None } else { .Some(bit) }
+        .KeepText(count) => { if count == s.edits && s.settings.remember_text { save_text(s.source.text()) } }
+    }
+}
+
+priv fn State.close_menu(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    s.menu = .Closed
+    cmds.focus(source_editor())
+}
+
+priv fn State.pick_script(mut s: State, place: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs } {
+    let script = lipi.Script.from_name(SCRIPTS[place].name) ?? s.from
+    if s.menu == .From { s.from = script } else { s.to = script }
+    s.scripts_changed(false)
+    s.convert()
+    s.settings.save()
+    s.close_menu(mut cmds)
+}

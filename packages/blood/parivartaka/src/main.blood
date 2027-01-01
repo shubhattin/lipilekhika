@@ -1,0 +1,98 @@
+/// Lipi Parivartaka: transliterate text between Indian scripts, with realtime typing. The window of
+/// `desktop-client/src/ui/parivartaka`, with the engine of `../core` and Blood's own UI library.
+///
+/// The fonts and the logo are the ones of `desktop-client/assets`. They are looked for in `LIPI_ASSETS`, or
+/// from the place of the program (`packages/blood/out`).
+namespace parivartaka
+
+const WIDTH: f32 = 1180.0
+const HEIGHT: f32 = 800.0
+
+priv fn assets_dir() -> str needs { std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var("LIPI_ASSETS") is .Some(dir) { return dir }
+    let program: str = std.sys.Process.self_path() ?? ""
+    "${std.path.parent(program) ?? "."}/../../../desktop-client/assets"
+}
+
+priv fn load_fonts(mut window: ui.Window, dir: str) needs { ui.WindowHost } {
+    for i in 0..24u64 { let _ = window.font(face_of(i), "$dir/fonts/${SCRIPTS[i].font}.ttf", 0) }
+}
+
+priv fn load_logo(mut window: ui.Window, dir: str) -> ui.ImageId needs { ui.WindowHost, std.sys.Fs } {
+    try {
+        let source = image.decode(std.sys.Fs.read("$dir/icon.png")?, image.Caps.default())?
+        // (twice its size in the window, for screens with a scale)
+        let small = image.resample(source, 60, 60, .Lanczos)?
+        window.upload_image(small.pixels, 60, 60)
+    } catch { _ => ui.ImageId.none() }
+}
+
+/// Whether the desktop is set to dark (the portal says 1 then)
+priv fn system_is_dark() -> bool needs { std.sys.Process } {
+    let command = std.sys.command("gdbus")
+    command.args = [
+        "call", "--session", "--timeout", "1", "--dest", "org.freedesktop.portal.Desktop", "--object-path", "/org/freedesktop/portal/desktop",
+        "--method", "org.freedesktop.portal.Settings.Read", "org.freedesktop.appearance", "color-scheme",
+    ]
+    let result: Option<std.sys.Output> = try std.sys.Process.run(command)
+    if result is .Some(output) { (std.text.from_utf8_slice(output.stdout) ?? "").contains("uint32 1") } else { false }
+}
+
+/// Shows the window until it is closed or its theme changes. This is `Window.run_with` of `ui`, which takes no
+/// `on` that needs files or processes.
+priv fn show(mut window: ui.Window, mut scene: ui.Scene<Msg>, mut state: State, logo: ui.ImageId)
+    needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let (driver, pump) = ui.engine.RunDriver.begin(mut window, mut scene, 16)
+    loop {
+        match move pump {
+            .Done => return
+            .Draw => {
+                state.draw(mut scene.draft, logo)
+                let (next, after) = ui.engine.RunDriver.after_draw(move driver, mut window, mut scene, 16)
+                driver = move next
+                pump = move after
+            }
+            .On { msg } => {
+                let cmds = ui.dispatch_prepare(mut scene)
+                state.update(move msg, mut cmds)
+                ui.dispatch_enqueue(mut scene, move cmds)
+                pump = driver.after_on(mut scene)
+            }
+        }
+    }
+}
+
+/// - `first`: messages that come before the window is shown (see `shots.blood`)
+pub fn run(width: f32, height: f32, move first: Vec<Msg>) -> u8 needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let settings = Settings.load()
+    let text = if settings.remember_text { load_text() } else { "" }
+    let window = ui.Window.open(width, height, "Lipi Parivartaka", .Dark, .Standard { min_w_pt: 720.0, min_h_pt: 560.0 })
+    if !window.is_open() { return 2 }
+    defer window.close()
+    let assets = assets_dir()
+    load_fonts(mut window, assets)
+    let logo = load_logo(mut window, assets)
+    let .Some(state) = State.new(move settings, move text, system_is_dark(), window.host_handle()) else { return 3 }
+    loop {
+        let _ = window.set_theme(if state.is_dark() { .Dark } else { .Light })
+        let scene = ui.Scene.open<Msg>(512, width, height)
+        state.theme_changed = false
+        first.reverse()
+        loop {
+            let msg: Option<Msg> = try first.pop()
+            let .Some(msg) = move msg else { break }
+            let cmds = ui.dispatch_prepare(mut scene)
+            state.update(move msg, mut cmds)
+            ui.dispatch_enqueue(mut scene, move cmds)
+        }
+        show(mut window, mut scene, mut state, logo)
+        // (the colours of the caret and the selection are of the window)
+        if !state.theme_changed { break }
+    }
+    if state.settings.remember_text { save_text(state.source.text()) }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } { run(WIDTH, HEIGHT, [.FocusSource]) }
+}

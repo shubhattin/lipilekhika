@@ -67,6 +67,24 @@ priv fn load_typing_map(mut e: Engine, script: Script) {
     e.typing_maps[index].push(move map)
 }
 
+/// Reads the custom options, if they are not yet
+priv fn load_options(mut e: Engine) {
+    if !e.options.is_empty() { return }
+    for i in 0..OPTION_COUNT { e.options.push(read_option(e.lines, i)) }
+}
+
+/// The custom options that change something for two scripts, as bits
+pub fn Engine.options_for(mut e: Engine, from: Script, to: Script) -> u32 {
+    load_options(mut e)
+    load_script(mut e, from)
+    load_script(mut e, to)
+    let found: u32 = 0
+    for i in 0..OPTION_COUNT {
+        if e.options[i].is_for(e.scripts[from.index()][0], e.scripts[to.index()][0]) { found |= 1 << i.to_u32() }
+    }
+    found
+}
+
 /// Makes the typing context of a script possible (see `Engine.typing`)
 pub fn Engine.load_typing(mut e: Engine, script: Script) {
     load_pair<u8>(mut e, NORMAL, script)
@@ -90,9 +108,7 @@ pub fn Engine.transliterate_to<U: Encoding + Copy + Storable>(mut e: Engine, tex
     }
     load_pair<U>(mut e, from, to)
     if options != 0 {
-        if e.options.is_empty() {
-            for i in 0..OPTION_COUNT { e.options.push(read_option(e.lines, i)) }
-        }
+        load_options(mut e)
         load_typing_map(mut e, from)
         load_typing_map(mut e, to)
     }

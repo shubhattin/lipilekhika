@@ -1,0 +1,130 @@
+/// Buttons, switches and icons with the looks and sizes of the ones in `gpui-component`. (`ui.kit` has such
+/// controls too, but in its own colours.)
+namespace parivartaka
+
+priv fn paint_icon(mut c: ui.canvas.Ctx, icon: Icon, size: f32, ink: ui.Color) {
+    let place = icon_place(icon)
+    let first: u64 = if place == 0 { 0 } else { ICON_ENDS[place - 1] }
+    let scale = size / 24.0
+    let style = ui.canvas.StrokeStyle { width: 2.0 * scale, ink, caps: ui.CAP_ROUND }
+    for i in first..ICON_ENDS[place] {
+        let at = i * 8
+        c.cubic_bezier(icon_point(at, scale), icon_point(at + 2, scale), icon_point(at + 4, scale), icon_point(at + 6, scale), style)
+    }
+}
+
+priv fn icon_point(at: u64, scale: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(ICON_CURVES[at] * scale, ICON_CURVES[at + 1] * scale) }
+
+pub fn icon_view(mut v: ui.View<Msg>, key: str, icon: Icon, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c => paint_icon(mut c, icon, size, ink) }
+}
+
+pub fn font(size: f32, face: u8) -> ui.Font { ui.Font.sized(size, face) }
+
+pub fn words(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, ink: ui.Color) {
+    v.text(key, text, v.style(ui.Style { font: font(size, face), color: .Some(ink) }))
+}
+
+@derive(Copy, Eq)
+pub enum ButtonKind { Ghost, Outline, Primary }
+
+pub struct ButtonLook {
+    kind: ButtonKind = .Ghost
+    icon: Option<Icon> = .None
+    ink: Option<ui.Color> = .None
+    label: str = ""
+    /// What a screen reader says and the tooltip shows
+    tip: str = ""
+    height: f32 = 24.0
+    round: bool = false
+    caret: bool = false
+    disabled: bool = false
+}
+
+/// A button, with its tooltip under it after the pointer was on it for a moment
+pub fn push_button(mut v: ui.View<Msg>, p: Palette, key: str, look: ButtonLook, move msg: Msg) {
+    let (bg, hover, ink) = match look.kind {
+        .Ghost => (ui.Color.clear(), p.ghost_hover, p.foreground)
+        .Outline => (p.outline, p.outline_hover, p.foreground)
+        .Primary => (p.primary, p.primary_hover, p.primary_foreground)
+    }
+    let is_plain = look.label.is_empty()
+    let small = look.height < 24.0
+    let style = v.style(ui.Style {
+        radius: if look.round { look.height / 2.0 } else { 6.0 }
+        bg: .Some(bg)
+        hover_bg: if look.disabled { .Some(bg) } else { .Some(hover) }
+        border_w: if look.kind == .Outline { 1.0 } else { 0.0 }
+        border: .Some(p.input)
+        pad: if is_plain { ui.Insets.zero() } else { ui.Insets.xy(if small { 4.0 } else { 8.0 }, 0.0) }
+        opacity: if look.disabled { 0.5 } else { 1.0 }
+    })
+    let icon_size: f32 = if look.height > 24.0 { 16.0 } else { 14.0 }
+    v.stack(key, ui.Box { w: if is_plain { .Fixed(look.height) } else { .Hug }, h: .Fixed(look.height) }) { mut v =>
+        let id = v.scope_id().child("button")
+        v.row("button", ui.Box { w: if is_plain { .Fill } else { .Hug }, h: .Fill, gap: 4.0, align: .Center, justify: .Center, style }) { mut v =>
+            if !look.disabled { v.on_click(move msg) }
+            v.describe_click_label(if look.tip.is_empty() { look.label } else { look.tip })
+            if look.icon is .Some(icon) { icon_view(mut v, "icon", icon, icon_size, look.ink ?? ink) }
+            if !is_plain { words(mut v, "label", look.label, if small { 12.0 } else { 14.0 }, ui.FACE_REGULAR, ink) }
+            if look.caret { icon_view(mut v, "caret", .ChevronDown, 12.0, p.muted_foreground) }
+        }
+        tooltip(mut v, p, id, look.tip, look.height)
+    }
+}
+
+/// In a stack: `text` under it while the pointer is on `id`. It takes no room.
+pub fn tooltip(mut v: ui.View<Msg>, p: Palette, id: ui.Id, text: str, below: f32) {
+    if text.is_empty() { return }
+    // (the spring is the delay: it is at 1 only a moment after the pointer came)
+    let shown = v.spring("tip", if v.is_hovered(id) { 1.0 } else { 0.0 }, motion.REFLOW)
+    if shown < 0.98 { return }
+    let width = v.measure_text(text, font(12.0, ui.FACE_REGULAR)) + 18.0
+    v.col("tip", ui.Box { w: .Fixed(0.0), h: .Fixed(0.0), pad: ui.Insets { top: below + 4.0 } }) { mut v =>
+        let style = v.style(ui.Style {
+            overlay: true, blocks_input: false, fade_enter: true
+            bg: .Some(p.background), border_w: 1.0, border: .Some(p.border), radius: 6.0
+            shadow_blur: 8.0, shadow_dy: 2.0, shadow_alpha: 0.15
+            pad: ui.Insets.xy(8.0, 4.0)
+        })
+        v.row("box", ui.Box { w: .Fixed(width), h: .Fixed(25.0), align: .Center, style }) { mut v =>
+            v.decorative()
+            words(mut v, "text", text, 12.0, ui.FACE_REGULAR, p.foreground)
+        }
+    }
+}
+
+/// A switch, `small` is 28 by 16 and the other one 36 by 20
+pub fn switch(mut v: ui.View<Msg>, p: Palette, key: str, label: str, is_on: bool, small: bool, move msg: Msg) {
+    let (width, height, thumb): (f32, f32, f32) = if small { (28.0, 16.0, 12.0) } else { (36.0, 20.0, 16.0) }
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(height), align: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.describe_switch(is_on)
+        v.describe_click_label(label)
+        let at = v.spring("thumb", if is_on { width - thumb - 2.0 } else { 2.0 }, motion.SNAP)
+        let track = v.style(ui.Style { corners: .Capsule, bg: .Some(if is_on { p.primary } else { p.switch_off }) })
+        v.row("track", ui.Box { w: .Fixed(width), h: .Fixed(height), align: .Center, style: track, pad: ui.Insets { left: at } }) { mut v =>
+            v.rect("thumb", ui.Box { w: .Fixed(thumb), h: .Fixed(thumb), style: v.style(ui.Style { corners: .Circle, bg: .Some(p.background) }) })
+        }
+    }
+}
+
+/// The panel of a menu or a popover, on top of everything
+pub fn panel_style(p: Palette, pad: f32) -> ui.Style {
+    ui.Style {
+        overlay: true
+        bg: .Some(p.background), border_w: 1.0, border: .Some(p.border), radius: 8.0
+        shadow_blur: 16.0, shadow_dy: 6.0, shadow_alpha: 0.18
+        pad: ui.Insets.all(pad)
+    }
+}
+
+/// A row of a menu, with a check mark if it is the current one
+pub fn menu_item(mut v: ui.View<Msg>, p: Palette, key: str, label: str, is_current: bool, move msg: Msg) {
+    let style = v.style(ui.Style { radius: 4.0, hover_bg: .Some(p.accent), pad: ui.Insets.xy(8.0, 0.0) })
+    v.row(key, ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center, style }) { mut v =>
+        v.on_click(move msg)
+        if is_current { icon_view(mut v, "check", .Check, 14.0, p.foreground) } else { v.spacer("none", .Fixed(14.0), .Fixed(14.0)) }
+        words(mut v, "label", label, 14.0, ui.FACE_REGULAR, p.foreground)
+    }
+}

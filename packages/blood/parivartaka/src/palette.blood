@@ -1,0 +1,95 @@
+/// The colours of the GPUI app: the default themes of `gpui-component` (the neutral ones of shadcn/ui) and the
+/// tones of `ui/styles.rs`
+namespace parivartaka
+
+pub struct Palette {
+    is_dark: bool
+    background: ui.Color
+    foreground: ui.Color
+    muted: ui.Color
+    muted_foreground: ui.Color
+    border: ui.Color
+    /// The border of a text box or an outlined button
+    input: ui.Color
+    primary: ui.Color
+    primary_foreground: ui.Color
+    primary_hover: ui.Color
+    accent: ui.Color
+    /// A button without a border, under the pointer
+    ghost_hover: ui.Color
+    outline: ui.Color
+    outline_hover: ui.Color
+    secondary: ui.Color
+    secondary_foreground: ui.Color
+    switch_off: ui.Color
+    selection: ui.Color
+    danger: ui.Color
+    sky: ui.Color
+    amber: ui.Color
+    emerald: ui.Color
+    green: ui.Color
+}
+
+priv fn rgb(value: u32) -> ui.Color { ui.Color.from_rgb(value, 1.0) }
+
+/// `over` with an opacity on `under`. (A colour with an alpha would be mixed in linear light, which is much
+/// brighter than in GPUI or in CSS.)
+pub fn mix(under: ui.Color, over: ui.Color, alpha: f32) -> ui.Color { ui.Color.over_srgb(under, over, alpha) }
+
+pub fn Palette.light() -> Palette {
+    Palette {
+        is_dark: false
+        background: rgb(0xffffff)
+        foreground: rgb(0x0a0a0a)
+        muted: rgb(0xf5f5f5)
+        muted_foreground: rgb(0x737373)
+        border: rgb(0xe5e5e5)
+        input: rgb(0xe5e5e5)
+        primary: rgb(0x171717)
+        primary_foreground: rgb(0xfafafa)
+        primary_hover: rgb(0x262626)
+        accent: rgb(0xf5f5f5)
+        ghost_hover: rgb(0xf5f5f5)
+        outline: rgb(0xffffff)
+        outline_hover: mix(rgb(0xffffff), rgb(0xe5e5e5), 0.5)
+        secondary: rgb(0xe5e5e5)
+        secondary_foreground: rgb(0x171717)
+        switch_off: rgb(0xd4d4d4)
+        selection: rgb(0x55a0fc)
+        danger: rgb(0xef4444)
+        sky: rgb(0x0369a1)
+        amber: rgb(0xb45309)
+        emerald: rgb(0x047857)
+        green: rgb(0x15803d)
+    }
+}
+
+pub fn Palette.dark() -> Palette {
+    Palette {
+        is_dark: true
+        background: rgb(0x0a0a0a)
+        foreground: rgb(0xfafafa)
+        muted: rgb(0x262626)
+        muted_foreground: rgb(0xa3a3a3)
+        border: rgb(0x262626)
+        input: rgb(0x2f2f2f)
+        primary: rgb(0xfafafa)
+        primary_foreground: rgb(0x171717)
+        primary_hover: rgb(0xf5f5f5)
+        accent: rgb(0x262626)
+        ghost_hover: mix(rgb(0x0a0a0a), rgb(0x262626), 0.5)
+        outline: mix(rgb(0x0a0a0a), rgb(0x2f2f2f), 0.3)
+        outline_hover: mix(rgb(0x0a0a0a), rgb(0x2f2f2f), 0.5)
+        secondary: rgb(0x262626)
+        secondary_foreground: rgb(0xfafafa)
+        switch_off: rgb(0x404040)
+        selection: rgb(0x1d4ed8)
+        danger: rgb(0xf87171)
+        sky: rgb(0x7dd3fc)
+        amber: rgb(0xfcd34d)
+        emerald: rgb(0x6ee7b7)
+        green: rgb(0x86efac)
+    }
+}
+
+pub fn Palette.of(is_dark: bool) -> Palette { if is_dark { Palette.dark() } else { Palette.light() } }
