@@ -89,6 +89,7 @@ fn splitBeforeHalantMatra(run: anytype, index: u16) ?u16 {
     }
     // the longest text from the halant up to the superscript (after Vedic svaras)
     var buffer: [96]u8 = undefined;
+    var char_buf: [4]u8 = undefined;
     var tail_text: std.ArrayList(u8) = .initBuffer(&buffer);
     tail_text.appendSliceAssumeCapacity(tail);
     var pos = run.pos;
@@ -96,25 +97,21 @@ fn splitBeforeHalantMatra(run: anytype, index: u16) ?u16 {
         const c = E.charAt(run.text, pos);
         if (c == end_of_text or c == encoding.invalid or helpers.isSuperscript(c)) break;
         const len = tail_text.items.len;
-        appendChar(&tail_text, c);
+        tail_text.appendSliceAssumeCapacity(Utf8.encode(c, &char_buf));
         if (from.map.indexOf(tail_text.items) == null) {
             tail_text.items.len = len;
             break;
         }
         pos += E.charLen(c);
     }
-    appendChar(&tail_text, superscriptAfterSvaras(run, &pos) orelse return null);
+    const sup = superscriptAfterSvaras(run, &pos) orelse return null;
+    tail_text.appendSliceAssumeCapacity(Utf8.encode(sup, &char_buf));
     const matra = from.map.indexOf(tail_text.items) orelse return null;
     const kramas = from.map.entries[matra].krama;
     if (kramas.len != 1 or from.kramaKind(kramas[0]) != .matra) return null;
     const head = from.map.indexOf(text[0..tail_start]) orelse return null;
     run.pos -= E.lenOf(tail);
     return head;
-}
-
-fn appendChar(list: *std.ArrayList(u8), c: u21) void {
-    const len = std.unicode.utf8Encode(c, list.unusedCapacitySlice()) catch unreachable;
-    list.items.len += len;
 }
 
 /// Follows the map from its text `first` to the longest text, and moves `run.pos` with it.

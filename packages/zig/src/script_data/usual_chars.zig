@@ -119,7 +119,7 @@ pub const UsualChars = struct {
             const code = if (i < 0x80) i else (block.id << 7) | (i & 0x7f);
             const value = map.chars.get(@intCast(code));
             item.* = if (value >= char_table.skip_char_tag)
-                (if (i < 0x80) first_copied + i << krama_shift else slow)
+                (if (i < 0x80) (first_copied + i) << krama_shift else slow)
             else if (value >= char_table.direct_krama_flag)
                 itemOfKrama(script, @intCast(value & ~char_table.direct_krama_flag))
             else blk: {
@@ -177,8 +177,8 @@ fn itemOfKrama(script: *const ScriptData, krama: i16) Item {
 
 test "the characters that continue a text have few classes" {
     const decode = @import("decode.zig");
-    for (0..@import("../scripts.zig").count) |i| {
-        const script = decode.getScriptData(@fromBackingInt(@intCast(i)));
+    for (std.enums.values(@import("../scripts.zig").Script)) |s| {
+        const script = decode.getScriptData(s);
         var classes: u64 = 0;
         for (script.usual_chars.items) |item| classes += @popCount(item >> class_shift);
         // (also the one without an index)

@@ -106,6 +106,14 @@ fn script(name: []const u8) !lipi.Script {
     return lipi.Script.fromName(name) orelse error.UnknownScript;
 }
 
+fn matchesFilter(filter: ?[]const u8, name: []const u8) bool {
+    return if (filter) |f| std.mem.indexOf(u8, name, f) != null else true;
+}
+
+fn isOtherScript(s: lipi.Script) bool {
+    return lipi.getSchwaStatusForScript(s) == null;
+}
+
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const io = init.io;
@@ -172,29 +180,19 @@ pub fn main(init: std.process.Init) !void {
     lipi.preloadScriptData();
 
     var results: std.ArrayList(harness.Result) = .empty;
-    const selected = struct {
-        fn f(flt: ?[]const u8, name: []const u8) bool {
-            return if (flt) |x| std.mem.indexOf(u8, name, x) != null else true;
-        }
-    }.f;
 
     if (categories) {
         // the categories of docs/PERFORMANCE.md
-        const isOther = struct {
-            fn f(s: lipi.Script) bool {
-                return lipi.getSchwaStatusForScript(s) == null;
-            }
-        }.f;
         var lists: [6]std.ArrayList(Case) = @splat(.empty);
         for (cases.items) |c| {
             const list: usize = if (c.options != null)
                 5
             else if (c.from == .tamil_extended or c.to == .tamil_extended)
                 4
-            else if (isOther(c.from))
-                (if (isOther(c.to)) 3 else 1)
+            else if (isOtherScript(c.from))
+                (if (isOtherScript(c.to)) 3 else 1)
             else
-                (if (isOther(c.to)) 2 else 0);
+                (if (isOtherScript(c.to)) 2 else 0);
             try lists[list].append(arena, c);
         }
         const cats = [_]struct { []const u8, []const Case }{
@@ -206,7 +204,7 @@ pub fn main(init: std.process.Init) !void {
             .{ "cat_custom_options", lists[5].items },
         };
         for (cats) |cat| {
-            if (selected(filter, cat[0])) {
+            if (matchesFilter(filter, cat[0])) {
                 var bytes: usize = 0;
                 for (cat[1]) |c| bytes += c.input.len;
                 std.debug.print("{s}: {d} cases, {d} KB\n", .{ cat[0], cat[1].len, bytes / 1000 });
@@ -214,15 +212,15 @@ pub fn main(init: std.process.Init) !void {
             }
         }
     } else {
-        if (selected(filter, "transliteration_all_cases"))
+        if (matchesFilter(filter, "transliteration_all_cases"))
             try results.append(arena, try harness.bench(io, arena, config, "transliteration_all_cases", true, transliterationAllCases, .{cases.items}));
-        if (selected(filter, "transliteration_reuse"))
+        if (matchesFilter(filter, "transliteration_reuse"))
             try results.append(arena, try harness.bench(io, arena, config, "transliteration_reuse", true, transliterationReuse, .{cases.items}));
-        if (selected(filter, "transliter_multi"))
+        if (matchesFilter(filter, "transliter_multi"))
             try results.append(arena, try harness.bench(io, arena, config, "transliter_multi", false, transliterationMulti, .{cases.items}));
-        if (selected(filter, "typing_emulation_normal_to_others"))
+        if (matchesFilter(filter, "typing_emulation_normal_to_others"))
             try results.append(arena, try harness.bench(io, arena, config, "typing_emulation_normal_to_others", true, typingNormalToOthers, .{cases.items}));
-        if (selected(filter, "typing_emulation_others_to_normal"))
+        if (matchesFilter(filter, "typing_emulation_others_to_normal"))
             try results.append(arena, try harness.bench(io, arena, config, "typing_emulation_others_to_normal", true, typingOthersToNormal, .{typing_cases.items}));
     }
 

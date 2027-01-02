@@ -135,7 +135,7 @@ pub const TypingContext = struct {
         const output = c.curr_output.items;
         var split = input.len;
         for (1..context_keep_length + context_trim_tries) |kept| {
-            split = prevBoundary(input, split);
+            split = Utf8.lastCharStart(input[0..split]);
             if (split == 0) return;
             if (kept < context_keep_length) continue;
             const head = input[0..split];
@@ -194,7 +194,7 @@ pub const TypingContext = struct {
 
     fn takeKey(c: *TypingContext, comptime deleted_unit: enum { characters, utf16_units }, ch: u21, now_ms: ?i64) Error!TypingDiff {
         var utf8: [4]u8 = undefined;
-        const key = helpers.typingAlias(ch, c.config.to) orelse utf8[0 .. std.unicode.utf8Encode(ch, &utf8) catch return error.InvalidCodepoint];
+        const key = helpers.typingAlias(ch, c.config.to.script) orelse utf8[0 .. std.unicode.utf8Encode(ch, &utf8) catch return error.InvalidCodepoint];
         try c.curr_input.ensureUnusedCapacity(c.gpa, key.len);
         if (c.curr_input.items.len > engine.max_typed_len) c.clearContext();
         if (now_ms) |now| if (c.last_time_ms) |last| {
@@ -273,24 +273,18 @@ pub const TypingContext = struct {
     }
 };
 
-/// `Run.typeText` for a text that was checked
+/// `Run.typeText` for already-validated UTF-8 input
 inline fn typeValid(
     config: *const Run.Config,
     text: []const u8,
     starts_in_word: bool,
     checkpoints: *engine.Checkpoints,
     out: *encoding.Output(u8),
-) Allocator.Error!@typeInfo(@typeInfo(@TypeOf(Run.typeText)).@"fn".return_type.?).error_union.payload {
+) Allocator.Error!engine.TypeResult {
     return Run.typeText(config, text, starts_in_word, checkpoints, out) catch |err| switch (err) {
         error.OutOfMemory => |e| e,
         error.InvalidUtf8 => unreachable,
     };
-}
-
-fn prevBoundary(s: []const u8, i: usize) usize {
-    var j = i - 1;
-    while (j > 0 and s[j] & 0xC0 == 0x80) j -= 1;
-    return j;
 }
 
 const emulate_typing_stack_bytes = 6144;
@@ -329,7 +323,7 @@ pub fn emulateTyping(gpa: Allocator, text: []const u8, typing_script: Script, op
 fn truncateLastChars(s: *std.ArrayList(u8), n: usize) void {
     for (0..n) |_| {
         if (s.items.len == 0) return;
-        s.items.len = prevBoundary(s.items, s.items.len);
+        s.items.len = Utf8.lastCharStart(s.items);
     }
 }
 
@@ -428,12 +422,11 @@ pub fn getScriptTypingDataMap(gpa: Allocator, typing_script: Script) Error!Scrip
             try multi_krama_keys.append(arena, item);
         }
     }
-    // the keys which are not in the typing map at all (`m` -> म), read by their character
+    // Keys not in the typing map at all (`m` -> म), read from Normal's single-char krama
     const normal = decode.getScriptData(.normal);
     for (normal.krama_texts, common.items, 0..) |text, *item, i| {
-        const c = Utf8.charAt(text, 0);
-        const is_char = text.len != 0 and text.len == Utf8.charLen(c);
-        if (is_char and normal.kramaOfChar(c) == @as(i16, @intCast(i)) and typing_map.map.indexOf(text) == null) {
+        const c = Utf8.singleChar(text) orelse continue;
+        if (normal.kramaOfChar(c) == @as(i16, @intCast(i)) and typing_map.map.indexOf(text) == null) {
             try item.mappings.append(arena, text);
         }
     }
@@ -535,11 +528,7 @@ const option_combos = [_]TypingContextOptions{
     .{ .use_native_numerals = false, .include_inherent_vowel = true },
 };
 
-fn allScripts() [scripts.count]Script {
-    var all: [scripts.count]Script = undefined;
-    for (&all, 0..) |*script, i| script.* = @fromBackingInt(@intCast(i));
-    return all;
-}
+const all_scripts = std.enums.values(Script);
 
 test "checkpointed typing matches full re-transliteration on every key" {
     const texts = [_][]const u8{
@@ -554,7 +543,7 @@ test "checkpointed typing matches full re-transliteration on every key" {
         "ab abc kAUMx AUMa AU AUM kau kai k_ k' k'' k_' gu~ chchh chhh",
         "jJN GY dny j~n ~n ~N Ng nG .n .m .h .N M H 0123456789",
     };
-    for (allScripts()) |script| for (texts) |text| {
+    for (all_scripts) |script| for (texts) |text| {
         for (option_combos) |options| try checkTypingParity(script, text, options, Toggles{});
         try checkTypingParity(script, text, .{}, Toggles{ .often = true });
     };
@@ -565,7 +554,7 @@ test "checkpointed typing matches full re-transliteration on random keys" {
     const random = prng.random();
     // the marks change the letter before them
     const others = [_][]const u8{ " ", "a", "k", "x", "1", "~", ".", "_", "'", "\u{0304}", "\u{0323}", "\u{0951}", "AUM", "é", "字" };
-    for (allScripts()) |script| {
+    for (all_scripts) |script| {
         const keys = decode.getTypingMap(decode.getScriptData(script)).map.entries;
         for (option_combos) |options| for (0..100) |i| {
             var buffer: [256]u8 = undefined;
@@ -581,7 +570,7 @@ test "checkpointed typing matches full re-transliteration on random keys" {
 
 test "checkpointed typing matches after an option change at any key" {
     const texts = [_][]const u8{ "kcakcak kca1k", "k.k.ak.N k1k2 kkk", "namaskAraH kAUM k.h kqq", "shh sh^ chh aiI .L 123" };
-    for (allScripts()) |script| for (option_combos) |options| for (texts) |text| for (0..text.len) |at| {
+    for (all_scripts) |script| for (option_combos) |options| for (texts) |text| for (0..text.len) |at| {
         try checkTypingParity(script, text, options, Toggles{ .numerals = at });
         try checkTypingParity(script, text, options, Toggles{ .inherent_vowel = at });
     };
@@ -614,7 +603,7 @@ fn checkTypedText(text: []const u8, script: Script) !void {
 test "typed words match their transliteration" {
     const consonants = decode.getScriptData(.normal).krama_texts[52..101];
     var prng: std.Random.DefaultPrng = .init(0x1234);
-    for (allScripts()) |script| {
+    for (all_scripts) |script| {
         var buffer: [256]u8 = undefined;
         for (consonants) |consonant| for ([_][]const u8{ "AUM", "AUMM", "AU", "aM" }) |vowel| {
             try checkTypedText(try std.fmt.bufPrint(&buffer, "{s}{s}", .{ consonant, vowel }), script);
@@ -784,35 +773,27 @@ test "input texts include the other spellings" {
     try testing.expect(containsStr(normal, "chh"));
 }
 
-test "typing data map" {
+test "typing data map includes Normal krama keys and script entries" {
     var m = try getScriptTypingDataMap(testing.allocator, .devanagari);
     defer m.deinit();
-    const ka = for (m.common_krama_map) |item| {
-        if (std.mem.eql(u8, item.text, "क")) break item;
-    } else return error.TestExpectedKa;
-    try testing.expectEqual(.vyanjana, ka.list_type);
-    try testing.expect(containsStr(ka.mappings, "k"));
-}
-
-test "typing data map shows the keys read from the Normal krama" {
-    var m = try getScriptTypingDataMap(testing.allocator, .devanagari);
-    defer m.deinit();
-    for ([_]struct { []const u8, []const []const u8 }{
-        .{ "म", &.{"m"} },
-        .{ "ङ", &.{"G"} },
-        .{ "ः", &.{"H"} },
-        .{ "श", &.{"sh"} },
-        .{ "व", &.{ "v", "w" } },
-        .{ "०", &.{ "0", ".0" } },
-        .{ "\u{095f}", &.{"yz"} },
-        .{ "ऍ", &.{"aiI"} },
-        .{ "ै", &.{".ai"} },
-        .{ "क्ष", &.{"x"} },
+    for ([_]struct { []const u8, ?ListType, []const []const u8 }{
+        .{ "क", .vyanjana, &.{"k"} },
+        .{ "म", null, &.{"m"} },
+        .{ "ङ", null, &.{"G"} },
+        .{ "ः", null, &.{"H"} },
+        .{ "श", null, &.{"sh"} },
+        .{ "व", null, &.{ "v", "w" } },
+        .{ "०", null, &.{ "0", ".0" } },
+        .{ "\u{095f}", null, &.{"yz"} },
+        .{ "ऍ", null, &.{"aiI"} },
+        .{ "ै", null, &.{".ai"} },
+        .{ "क्ष", null, &.{"x"} },
     }) |case| {
         const item = for (m.common_krama_map) |item| {
             if (std.mem.eql(u8, item.text, case[0])) break item;
         } else return error.NoItem;
-        for (case[1]) |key| try testing.expect(containsStr(item.mappings, key));
+        if (case[1]) |expected_type| try testing.expectEqual(expected_type, item.list_type);
+        for (case[2]) |key| try testing.expect(containsStr(item.mappings, key));
     }
     for ([_][]const TypingDataMapItem{ m.common_krama_map, m.script_specific_krama_map }) |items| {
         for (items) |item| try testing.expect(item.text.len != 0 and item.mappings.len != 0);

@@ -102,6 +102,12 @@ pub const Checkpoints = struct {
 };
 const no_entry = std.math.maxInt(u16);
 
+/// Result of `Run.typeText`: byte/unit offset of the unchanged output prefix and remaining context length
+pub const TypeResult = struct {
+    settled: usize,
+    context_length: usize,
+};
+
 /// Units that are free in the output at the start of a step of `readUsual`
 const room = 32;
 
@@ -192,9 +198,7 @@ pub fn Run(comptime E: type, comptime use: Use) type {
 
             /// The `all_to_sinhala:use_conjunct_enabling_halant` option
             pub fn joinWithZwj(config: *Config) void {
-                var buffer: [16]u8 = undefined;
-                const joiner = std.fmt.bufPrint(&buffer, "{s}\u{200D}", .{config.to.halant}) catch unreachable;
-                config.joiner = E.krama(joiner);
+                config.joiner = encoding.kramaOf(E, &.{ config.to.halant, "\u{200D}" });
                 std.debug.assert(config.joiner.len <= text_units);
             }
 
@@ -244,7 +248,7 @@ pub fn Run(comptime E: type, comptime use: Use) type {
             starts_in_word: bool,
             checkpoints: *Checkpoints,
             out: *encoding.Output(Unit),
-        ) Error!struct { settled: usize, context_length: usize } {
+        ) Error!TypeResult {
             const start = resumeAt(config, checkpoints, text);
             out.list.items.len = 0;
             var run: Self = .{
@@ -364,36 +368,39 @@ pub fn Run(comptime E: type, comptime use: Use) type {
             const config = run.config;
             if (config.mode == .none) return false;
             const kind: ListKind = if (config.mode == .typing_to_other) .none else item.kind;
-            // the syllable is complete, an `anya` after it starts with an empty context
+            // A completed syllable resets before an `anya`
             if (kind == .anya) run.prev.clearIfSyllable();
             var is_written = false;
-            if (config.mode == .brahmic_to_other) {
-                if (kind != .matra and !item.is_halant and !item.is_nuqta and run.needsJoiner()) {
-                    try run.put(&config.joiner);
-                }
-            } else if (config.mode == .other_to_brahmic) {
-                const start = run.out.list.items.len;
-                const after_vyanjana = run.prev.lastIsVyanjana();
-                const needs_halant = if (config.include_inherent_vowel)
-                    // the skipped halant is added when a vyanjana follows
-                    kind == .vyanjana and run.prev.endsWithVyanjana()
-                else
-                    // default transliteration behavior (without schwa deletion)
-                    after_vyanjana and !item.is_halant;
-                is_written = after_vyanjana and (kind == .svara or kind == .matra);
-                if (is_written and kind == .svara) {
-                    if (item.kramas.len != 0 and item.kramas[0] >= 0) {
-                        try run.putKrama(config.kramas[@intCast(usual.after_vyanjana + item.kramas[0])].written);
+            switch (config.mode) {
+                .none => unreachable,
+                .typing_to_other => {},
+                .brahmic_to_other => {
+                    if (kind != .matra and !item.is_halant and !item.is_nuqta and run.needsJoiner()) {
+                        try run.put(&config.joiner);
                     }
-                } else if (is_written) {
-                    try run.putText(item.text);
-                } else if (needs_halant) {
-                    try run.put(&config.joiner);
-                }
-                if (config.is_to_tamil_ext) run.moveBeforeSuperscript(start, .matra);
+                },
+                .other_to_brahmic => {
+                    const start = run.out.list.items.len;
+                    const after_vyanjana = run.prev.lastIsVyanjana();
+                    const needs_halant = if (config.include_inherent_vowel)
+                        // Skipped halant is inserted once another vyanjana follows
+                        kind == .vyanjana and run.prev.endsWithVyanjana()
+                    else
+                        after_vyanjana and !item.is_halant;
+                    is_written = after_vyanjana and (kind == .svara or kind == .matra);
+                    if (is_written and kind == .svara) {
+                        if (item.kramas.len != 0 and item.kramas[0] >= 0) {
+                            try run.putKrama(config.kramas[@intCast(usual.after_vyanjana + item.kramas[0])].written);
+                        }
+                    } else if (is_written) {
+                        try run.putText(item.text);
+                    } else if (needs_halant) {
+                        try run.put(&config.joiner);
+                    }
+                    if (config.is_to_tamil_ext) run.moveBeforeSuperscript(start, .matra);
+                },
             }
-            // Typing: the context is also kept after a superscript, so that a Vedic svara typed next
-            // goes before it (eg `RR` -> `ரூ²`)
+            // In typing mode, also keep context after a superscript so a following Vedic svara moves before it
             if (use == .typing and !item.has_longer and kind != .vyanjana and !run.endsWithSuperscript(item.kramas)) {
                 run.prev.clear();
             } else {
@@ -463,7 +470,7 @@ pub fn Run(comptime E: type, comptime use: Use) type {
             const custom = while (i > 0) {
                 i -= 1;
                 const custom = &typing_map.customs[i];
-                if (Utf8.charAt(custom.text, 0) == c and custom.text.len == Utf8.charLen(c)) break custom;
+                if (Utf8.singleChar(custom.text) == c) break custom;
             } else return false;
             if (matcher.isOnlyReadInLongerText(run, c)) return false;
             item.text = custom.text;
@@ -528,7 +535,7 @@ pub fn Run(comptime E: type, comptime use: Use) type {
                     @intCast(first & ~char_table.direct_krama_flag)
                 else
                     -1;
-                item.text = utf8[0 .. std.unicode.utf8Encode(c, utf8) catch unreachable];
+                item.text = Utf8.encode(c, utf8);
                 if (krama != -1) {
                     item.kind = .ofKrama(krama);
                     item.is_halant = krama == data.krama_halant;
@@ -537,11 +544,9 @@ pub fn Run(comptime E: type, comptime use: Use) type {
                 }
             }
 
-            // Not read as any krama: written as it is. A ZWJ / ZWNJ only changes how a Brahmic text is
-            // shown (a conjunct, half form or the eyelash ra र‍्), it is not written in Normal /
-            // Romanized and does not end the syllable: क्‍ष and क‍्ष are kSha (were k‍Sha and ka‍Sha)
+            // Unmatched: emit literally. Strip ZWJ/ZWNJ in Brahmic -> Other without ending the syllable
+            // (so क्‍ष and क‍्ष transliterate as kSha rather than k‍Sha / ka‍Sha).
             if (config.mode == .brahmic_to_other and (c == helpers.zwj or c == helpers.zwnj)) return false;
-            // (the start of longer keys keeps the context in typing, like `c` of `ch`)
             const is_prefix = item.kramas.len != 0;
             item.kind = .none;
             item.is_halant = c == config.brahmic.halant_char and item.text.len == Utf8.charLen(c);
@@ -622,7 +627,7 @@ pub fn Run(comptime E: type, comptime use: Use) type {
                     // (only a character that the next one seems to continue is in the map, and a digit
                     // that is kept does not start a longer text)
                     const is_continued = item & (next_item >> usual.class_shift) != 0;
-                    if (!is_continued or item & slow_bits & usual.ascii_digit != 0) break;
+                    if (!is_continued or (item & slow_bits & usual.ascii_digit) != 0) break;
                     const longest = followUsual(table, text, pos) orelse break;
                     item = longest.item;
                     if (item & slow_bits != 0) break;
@@ -649,9 +654,8 @@ pub fn Run(comptime E: type, comptime use: Use) type {
                     }
                     putUnits(at, written);
                     at += written.len;
-                    // (what comes next can go before a superscript)
                     if (written.ends_with_superscript) {
-                        state = @as(usize, @intCast((item >> usual.krama_shift) & 0xfff)) & state_mask;
+                        state = @as(usize, @intCast(item >> usual.krama_shift)) & state_mask;
                         pos = end;
                         break;
                     }
@@ -659,7 +663,7 @@ pub fn Run(comptime E: type, comptime use: Use) type {
                     putUnits(at, krama);
                     at += krama.usual_len;
                 }
-                state = @as(usize, @intCast((item >> usual.krama_shift) & 0xfff)) & state_mask;
+                state = @as(usize, @intCast(item >> usual.krama_shift)) & state_mask;
                 pos = end;
                 end += next.len;
                 item = next_item;

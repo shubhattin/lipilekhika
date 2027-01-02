@@ -1,4 +1,5 @@
 const std = @import("std");
+const Script = @import("../scripts.zig").Script;
 const data = @import("../script_data/data.zig");
 const ListKind = data.ListKind;
 const ScriptData = data.ScriptData;
@@ -100,8 +101,8 @@ pub fn isVedicSvara(c: u21) bool {
 ///
 /// `x` -> `kSh` (क्ष) is a key in the typing data of each script, so that its `k` does not join
 /// the key before it. Normal has no typing data.
-pub fn typingAlias(key: u21, to: *const ScriptData) ?[]const u8 {
-    return switch (to.script) {
+pub fn typingAlias(key: u21, script: Script) ?[]const u8 {
+    return switch (script) {
         .normal => if (key == 'x') "kSh" else null,
         .tamil_extended => if (key == '_') "↓" else if (key == '\'') "↑" else null,
         else => null,

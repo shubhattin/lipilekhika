@@ -12,8 +12,8 @@ const builtin = @import("builtin");
 const scripts = @import("../scripts.zig");
 const Script = scripts.Script;
 const CustomOptions = @import("../custom_options.zig").CustomOptions;
+const Utf8 = @import("../transliterate/encoding.zig").Utf8;
 const char_table = @import("char_table.zig");
-const CharIndexTable = char_table.CharIndexTable;
 const usual_chars = @import("usual_chars.zig");
 const data = @import("data.zig");
 const Entry = data.Entry;
@@ -38,15 +38,16 @@ const lines = blk: {
     break :blk result;
 };
 
-/// The lines of the scripts and typing maps, which are read when the program runs: only these are in
-/// it
+/// Only the script and typing-map lines, copied out so the comptime-only header and option lines
+/// are not embedded in the final binary.
 const decoded_lines = blk: {
     const start = lines[first_script].ptr - text;
     const last = lines[first_option - 1];
-    const decoded: [last.ptr + last.len - lines[first_script].ptr]u8 = text[start..][0 .. last.ptr + last.len - lines[first_script].ptr].*;
+    const end = last.ptr + last.len - text;
+    const blob: [end - start]u8 = text[start..end].*;
     var result: [first_option - first_script][]const u8 = undefined;
-    for (&result, lines[first_script..first_option]) |*line, l| {
-        line.* = decoded[l.ptr - lines[first_script].ptr ..][0..l.len];
+    for (&result, lines[first_script..first_option]) |*dst, src| {
+        dst.* = blob[src.ptr - text - start ..][0..src.len];
     }
     break :blk result;
 };
@@ -89,11 +90,16 @@ pub const Ready = std.atomic.Value(bool);
 /// Only one thread decodes at a time, which takes some 10 µs: the others wait for it.
 var is_decoding: std.atomic.Value(bool) = .init(false);
 
-/// Makes what `ready` is about with `make(args)`, once
+/// Initializes the resource guarded by `ready` exactly once using `make(args)`.
 pub fn once(ready: *Ready, comptime make: anytype, args: anytype) void {
     @branchHint(.cold);
+    if (builtin.single_threaded) {
+        if (ready.raw) return;
+        @call(.auto, make, args);
+        ready.raw = true;
+        return;
+    }
     while (is_decoding.swap(true, .acquire)) {
-        if (builtin.single_threaded) unreachable;
         std.atomic.spinLoopHint();
         std.Thread.yield() catch {};
     }
@@ -177,24 +183,15 @@ fn kindOfKramas(kramas: []const i16) ListKind {
     return if (has.contains(.none)) last else first orelse .none;
 }
 
-/// The character that a text is, `no_char` if it is not one
-fn singleChar(s: []const u8) u21 {
-    return if (s.len != 0 and lastCharStart(s) == 0) decodeValid(s) else data.no_char;
+/// First krama index with text `s`, or `-1` if none
+fn findKrama(krama_texts: *const [data.krama_count][]const u8, s: []const u8) i16 {
+    for (krama_texts, 0..) |t, i| {
+        if (std.mem.eql(u8, t, s)) return @intCast(i);
+    }
+    return -1;
 }
 
-fn lastCharStart(s: []const u8) usize {
-    var start = s.len - 1;
-    while (s[start] & 0xc0 == 0x80) start -= 1;
-    return start;
-}
-
-/// The first character of a text of the data
-fn decodeValid(s: []const u8) u21 {
-    return std.unicode.utf8Decode(s[0 .. std.unicode.utf8ByteSequenceLength(s[0]) catch unreachable]) catch unreachable;
-}
-
-/// The places in the block of a script that a character of the alphabet stands for (`0xff`: it is
-/// not in the alphabet): on its own, and after a `~`
+/// Block offsets for alphabet characters (`0xff` = not in alphabet): plain, and after `~`
 const offsets: [2][0x80]u8 = blk: {
     @setEvalBranchQuota(10_000);
     var result: [2][0x80]u8 = @splat(@splat(0xff));
@@ -206,25 +203,31 @@ const offsets: [2][0x80]u8 = blk: {
     break :blk result;
 };
 
-/// A text of a script whose block starts at `block` (`0`: it is not encoded): a character of the
-/// block is one of the alphabet, or `~` and one, and `` ` `` is before a character which is not
+/// Decodes a block-encoded string (`block == 0` means unencoded). Alphabet bytes (or `~` + byte)
+/// expand to `block + offset`; `` ` `` escapes a literal byte.
 fn decodeText(encoded: []const u8, block: u32) []const u8 {
     if (block == 0) return encoded;
     const out = texts.rest();
     var len: usize = 0;
     var i: usize = 0;
     while (i < encoded.len) : (i += 1) {
-        const table: ?*const [0x80]u8 = switch (encoded[i]) {
-            '`' => null,
-            '~' => &offsets[1],
+        const table = switch (encoded[i]) {
+            '`' => {
+                i += 1;
+                out[len] = encoded[i];
+                len += 1;
+                continue;
+            },
+            '~' => blk: {
+                i += 1;
+                break :blk &offsets[1];
+            },
             else => &offsets[0],
         };
-        if (table != &offsets[0]) i += 1;
         const c = encoded[i];
-        if (table != null and c < 0x80 and table.?[c] != 0xff) {
-            len += std.unicode.utf8Encode(@intCast(block + table.?[c]), out[len..]) catch unreachable;
+        if (c < 0x80 and table[c] != 0xff) {
+            len += std.unicode.utf8Encode(@intCast(block + table[c]), out[len..]) catch unreachable;
         } else {
-            // (the bytes of another character, one by one)
             out[len] = c;
             len += 1;
         }
@@ -273,76 +276,37 @@ const Entries = struct {
     }
 };
 
-/// The kramas of a script in the order of their texts (the first one of each text)
-const KramaIndex = struct {
-    krama_texts: *const [data.krama_count][]const u8,
-    sorted: [data.krama_count]u8,
-    len: usize,
-
-    fn init(index: *KramaIndex, krama_texts: *const [data.krama_count][]const u8) void {
-        index.krama_texts = krama_texts;
-        index.len = 0;
-        for (krama_texts, 0..) |krama_text, krama| {
-            const at, const is_found = index.search(krama_text);
-            if (is_found) continue;
-            @memmove(index.sorted[at + 1 .. index.len + 1], index.sorted[at..index.len]);
-            index.sorted[at] = @intCast(krama);
-            index.len += 1;
-        }
-    }
-
-    fn search(index: *const KramaIndex, s: []const u8) struct { usize, bool } {
-        var low: usize = 0;
-        var high = index.len;
-        while (low < high) {
-            const middle = (low + high) / 2;
-            switch (std.mem.order(u8, index.krama_texts[index.sorted[middle]], s)) {
-                .lt => low = middle + 1,
-                .gt => high = middle,
-                .eq => return .{ middle, true },
-            }
-        }
-        return .{ low, false };
-    }
-
-    /// `-1` if no krama has the text
-    fn get(index: *const KramaIndex, s: []const u8) i16 {
-        const at, const is_found = index.search(s);
-        return if (is_found) index.sorted[at] else -1;
-    }
-};
-
-/// - `krama_index`: of the script the texts are in (`Normal` for the keys of a typing map)
-fn buildMap(map: *Map, entries: Entries, krama_index: *const KramaIndex, block: u32) void {
+/// Builds `map` from sorted `entries` and `krama_texts` (`Normal`'s for a typing map).
+fn buildMap(map: *Map, entries: Entries, krama_texts: *const [data.krama_count][]const u8, block: u32) void {
     const list = entry_pool.take(entries.len);
     map.entries = list;
     map.chars.init(block, other_chars.rest());
-    // blank spaces and punctuation
     for (" \n\r\t,!@?%") |c| map.chars.add(c, char_table.skip_char_tag);
     for (list, 0..) |*entry, i| {
         if (entry.text.len == 0) continue;
-        if (!entry.has_krama) entry.krama = oneKrama(krama_index.get(entry.text));
+        if (!entry.has_krama) entry.krama = oneKrama(findKrama(krama_texts, entry.text));
         if (entry.kind == .none) entry.kind = kindOfKramas(entry.krama);
-        if (lastCharStart(entry.text) == 0) {
+        if (Utf8.singleChar(entry.text)) |c| {
             entry.is_char = true;
-            map.chars.add(decodeValid(entry.text), @intCast(i));
+            map.chars.add(c, @intCast(i));
         }
-        // in the order of the texts all that start with this one come right after it
+        // Sorted order places every extension of `entry.text` immediately after it
         const longer = longer_lists.rest();
         var count: usize = 0;
         for (list[i + 1 ..], i + 1..) |*other, index| {
             if (!std.mem.startsWith(u8, other.text, entry.text)) break;
-            if (lastCharStart(other.text) != entry.text.len) continue;
-            longer[count] = .{ .c = decodeValid(other.text[entry.text.len..]), .entry = @intCast(index) };
+            if (Utf8.lastCharStart(other.text) != entry.text.len) continue;
+            longer[count] = .{ .c = Utf8.charAt(other.text, entry.text.len), .entry = @intCast(index) };
             count += 1;
         }
         entry.longer = longer_lists.take(count);
     }
-    for (krama_index.krama_texts, 0..) |krama_text, krama| {
-        const c = singleChar(krama_text);
-        if (c != data.no_char) map.chars.add(c, @as(u16, @intCast(krama)) | char_table.direct_krama_flag);
+    for (krama_texts, 0..) |krama_text, krama| {
+        if (Utf8.singleChar(krama_text)) |c| {
+            map.chars.add(c, @as(u16, @intCast(krama)) | char_table.direct_krama_flag);
+        }
     }
-    // (a letter in some romanization schemes)
+    // `~` is a letter in some romanization schemes, so add as skip only if unmapped
     map.chars.add('~', char_table.skip_char_tag);
     _ = other_chars.take(map.chars.others.len);
 }
@@ -381,39 +345,37 @@ fn readScript(result: *ScriptData, script: Script) void {
     result.krama_texts = fields(data.krama_count, decodeText(krama_texts, encoded_block), ',');
     result.halant = if (is_brahmic) result.krama_texts[data.krama_halant] else "";
     result.nuqta = if (is_brahmic) result.krama_texts[data.krama_nuqta] else "";
-    result.halant_char = singleChar(result.halant);
-    result.nuqta_char = singleChar(result.nuqta);
+    result.halant_char = Utf8.singleChar(result.halant) orelse data.no_char;
+    result.nuqta_char = Utf8.singleChar(result.nuqta) orelse data.no_char;
 
-    var krama_index: KramaIndex = undefined;
-    krama_index.init(&result.krama_texts);
     var entries: Entries = .{};
     entries.read(entry_texts, encoded_block);
-    // Two kinds of entries are not in the text, as they can be made here:
-    // - the krama texts of more than one character (but the ones of the vocalic r and l of the
-    //   scripts without letters for them: Tamil ரு is ர + ு)
-    // - the starts of longer texts (`a` of `ai`), needed to get to these
+    // Synthesize omitted entries:
+    // - multi-char krama texts (except vocalic r/l in scripts that lack dedicated letters, e.g. Tamil ரு = ர + ு)
+    // - intermediate prefixes of longer texts (`a` for `ai`) so longest-match walking can reach them
     const has_vocalic = flags[0] <= '2';
     for (&result.krama_texts, 0..) |krama_text, krama| {
         if (!has_vocalic and krama >= 37 and krama <= 44) continue;
-        if (krama_text.len != 0 and lastCharStart(krama_text) != 0) _ = addMissing(&entries, &krama_index, krama_text);
+        if (krama_text.len != 0 and Utf8.lastCharStart(krama_text) != 0) {
+            _ = addMissing(&entries, &result.krama_texts, krama_text);
+        }
     }
     var i: usize = 0;
     while (i < entries.len) : (i += 1) {
         var start = entries.items()[i].text;
         while (true) {
-            start = start[0..lastCharStart(start)];
-            if (start.len == 0 or !addMissing(&entries, &krama_index, start)) break;
-            // (it went in before its text)
+            start = start[0..Utf8.lastCharStart(start)];
+            if (start.len == 0 or !addMissing(&entries, &result.krama_texts, start)) break;
+            // Prefix was inserted before its full text
             i += 1;
         }
     }
 
     const block = if (encoded_block == 0) default_block else encoded_block;
-    buildMap(&result.map, entries, &krama_index, block);
+    buildMap(&result.map, entries, &result.krama_texts, block);
     result.krama_chars.init(block, other_chars.rest());
     for (&result.krama_texts, 0..) |krama_text, krama| {
-        const c = singleChar(krama_text);
-        if (c != data.no_char) result.krama_chars.add(c, @intCast(krama));
+        if (Utf8.singleChar(krama_text)) |c| result.krama_chars.add(c, @intCast(krama));
     }
     _ = other_chars.take(result.krama_chars.others.len);
     result.dead_consonant_sign = 0;
@@ -426,10 +388,10 @@ fn readScript(result: *ScriptData, script: Script) void {
     result.usual_chars.init(result, entry_items.take(result.map.entries.len));
 }
 
-/// Whether it was missing
-fn addMissing(entries: *Entries, krama_index: *const KramaIndex, s: []const u8) bool {
+/// Inserts `s` if not already present, returning whether it was added
+fn addMissing(entries: *Entries, krama_texts: *const [data.krama_count][]const u8, s: []const u8) bool {
     if (entries.has(s)) return false;
-    const krama = krama_index.get(s);
+    const krama = findKrama(krama_texts, s);
     entries.insert(.{
         .text = s,
         .krama = oneKrama(krama),
@@ -442,8 +404,8 @@ fn addMissing(entries: *Entries, krama_index: *const KramaIndex, s: []const u8) 
 fn isDeadConsonantSign(script: *const ScriptData, entry: *const Entry) bool {
     const krama = entry.singleKrama() orelse return false;
     if (ListKind.ofKrama(krama) == .vyanjana or !std.mem.endsWith(u8, entry.text, script.halant)) return false;
-    const consonant = singleChar(entry.text[0 .. entry.text.len - script.halant.len]);
-    return consonant != data.no_char and ListKind.ofKrama(script.kramaOfChar(consonant)) == .vyanjana;
+    const consonant = Utf8.singleChar(entry.text[0 .. entry.text.len - script.halant.len]) orelse return false;
+    return ListKind.ofKrama(script.kramaOfChar(consonant)) == .vyanjana;
 }
 
 // ---- the typing maps ----
@@ -478,9 +440,7 @@ fn readTypingMap(result: *TypingMap, normal: *const ScriptData, index: usize) vo
         }
         result.customs = custom_chars.take(count);
     }
-    var krama_index: KramaIndex = undefined;
-    krama_index.init(&normal.krama_texts);
-    buildMap(&result.map, entries, &krama_index, default_block);
+    buildMap(&result.map, entries, &normal.krama_texts, default_block);
 }
 
 fn readTypingEntries(entries: *Entries, index: usize) void {
@@ -509,15 +469,15 @@ pub const max_rules = blk: {
     break :blk count;
 };
 
-/// Script names, and the types `brahmic`, `other` or `all`
+/// Script names, or categories (`brahmic`, `other`, `all`)
 fn scriptSet(comptime list: []const u8) u32 {
     var set: u32 = 0;
     var rest = list;
     while (nextItem(&rest, '/')) |item| {
         for (scripts.script_names, lines[first_script..][0..scripts.count], 0..) |name, line, i| {
             const script_type = if (line[0] == '0') "other" else "brahmic";
-            for ([_][]const u8{ name, script_type, "all" }) |n| {
-                if (std.mem.eql(u8, n, item)) set |= 1 << i;
+            if (std.mem.eql(u8, name, item) or std.mem.eql(u8, script_type, item) or std.mem.eql(u8, "all", item)) {
+                set |= @as(u32, 1) << @intCast(i);
             }
         }
     }
@@ -560,7 +520,7 @@ fn kramaListComptime(comptime list: []const u8) []const i16 {
 
 /// Decodes everything now: all scripts and typing maps
 pub fn decodeAll() void {
-    for (0..scripts.count) |i| _ = getTypingMap(getScriptData(@fromBackingInt(@intCast(i))));
+    for (std.enums.values(Script)) |s| _ = getTypingMap(getScriptData(s));
 }
 
 // ---- tests ----
@@ -604,24 +564,21 @@ test "every krama index is in range, as the loop of the usual characters does no
 }
 
 test "the lookups find the first index of every text" {
-    for (0..scripts.count) |i| {
-        const script = getScriptData(@fromBackingInt(@intCast(i)));
+    for (std.enums.values(Script)) |s| {
+        const script = getScriptData(s);
         for (script.krama_texts) |krama_text| {
-            const c = singleChar(krama_text);
-            if (c == data.no_char) continue;
-            const first = for (script.krama_texts, 0..) |t, k| {
-                if (std.mem.eql(u8, t, krama_text)) break k;
-            } else unreachable;
-            try testing.expectEqual(first, @as(usize, @intCast(script.kramaOfChar(c))));
+            const c = Utf8.singleChar(krama_text) orelse continue;
+            const first = findKrama(&script.krama_texts, krama_text);
+            try testing.expectEqual(first, script.kramaOfChar(c));
         }
         for ([_]*const Map{ &script.map, &getTypingMap(script).map }) |map| {
             for (map.entries, 0..) |*entry, k| {
                 const index: u16 = @intCast(k);
                 try testing.expectEqual(index, map.indexOf(entry.text));
                 if (entry.is_char) continue;
-                // it is found from its start, which is in the map
-                const start = map.indexOf(entry.text[0..lastCharStart(entry.text)]).?;
-                try testing.expectEqual(index, map.longer(start, decodeValid(entry.text[lastCharStart(entry.text)..])));
+                const split = Utf8.lastCharStart(entry.text);
+                const start = map.indexOf(entry.text[0..split]).?;
+                try testing.expectEqual(index, map.longer(start, Utf8.charAt(entry.text, split)));
                 try testing.expectEqual(0, map.longer(start, data.no_char));
             }
         }

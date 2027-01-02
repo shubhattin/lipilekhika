@@ -105,6 +105,9 @@ pub fn build(b: *std.Build) void {
     run_bench.setCwd(b.path("."));
     run_bench.has_side_effects = true;
     run_bench.addPassthruArgs();
+    const bench_step = b.step("bench", "Statistical benchmark suite over test_data (args after --: --filter, --save, --baseline, --samples)");
+    bench_step.dependOn(&run_bench.step);
+
     // ---- zig build wasm ----
     // wasm32-freestanding builds of `wasm/exports.zig` (a C ABI, no generated JS glue), small and
     // fast: zig-out/wasm/lipilekhika-{small,fast}.wasm. (With SIMD (`simd128`) it was 1% faster
@@ -135,9 +138,6 @@ pub fn build(b: *std.Build) void {
         wasm.stack_size = 64 * 1024;
         wasm_step.dependOn(&b.addInstallArtifact(wasm, .{ .dest_dir = .{ .override = .{ .custom = "wasm" } } }).step);
     }
-
-    const bench_step = b.step("bench", "Statistical benchmark suite over test_data (args after --: --filter, --save, --baseline, --samples)");
-    bench_step.dependOn(&run_bench.step);
 }
 
 /// The test data loader and YAML reader of the tests and benchmarks (`tests/cases.zig`).

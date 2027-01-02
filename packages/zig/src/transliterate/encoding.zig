@@ -63,16 +63,8 @@ pub const UsualChar = struct {
     pub const end: UsualChar = .{ .index = usual_chars.no_index, .len = 1 };
 };
 
-/// The character that valid units end with, `end_of_text` if there are none
-fn lastCharOf(comptime E: type, units: []const E.Unit) u21 {
-    if (units.len == 0) return end_of_text;
-    var start = units.len - 1;
-    while (E.isInsideChar(units, start)) start -= 1;
-    return E.charAt(units, start);
-}
-
 /// The krama with the text of `parts` together
-fn kramaOf(comptime E: type, parts: []const []const u8) Krama(E.Unit) {
+pub fn kramaOf(comptime E: type, parts: []const []const u8) Krama(E.Unit) {
     var units: [text_units]E.Unit = @splat(0);
     var len: usize = 0;
     for (parts) |part| {
@@ -171,12 +163,26 @@ pub const Utf8 = struct {
         };
     }
 
-    fn isInsideChar(text: []const u8, pos: usize) bool {
-        return text[pos] & 0xc0 == 0x80;
+    pub fn lastChar(text: []const u8) u21 {
+        return if (text.len == 0) end_of_text else charAt(text, lastCharStart(text));
     }
 
-    pub fn lastChar(text: []const u8) u21 {
-        return lastCharOf(Utf8, text);
+    /// Start index of the last codepoint in non-empty valid UTF-8 `text`
+    pub inline fn lastCharStart(text: []const u8) usize {
+        var i = text.len - 1;
+        while (i > 0 and text[i] & 0xc0 == 0x80) i -= 1;
+        return i;
+    }
+
+    /// Decodes `text` if it consists of exactly one valid UTF-8 codepoint, else `null`
+    pub fn singleChar(text: []const u8) ?u21 {
+        if (text.len == 0 or lastCharStart(text) != 0) return null;
+        return charAt(text, 0);
+    }
+
+    /// Encodes a valid codepoint into `buf` and returns the written slice
+    pub inline fn encode(c: u21, buf: *[4]u8) []const u8 {
+        return buf[0 .. std.unicode.utf8Encode(c, buf) catch unreachable];
     }
 
     /// (`1` for what is not a character)
@@ -237,10 +243,6 @@ pub const Utf8 = struct {
     pub inline fn kramas(script: *const ScriptData) *const KramaTable(u8) {
         return Kramas(Utf8).get(script);
     }
-
-    pub fn krama(text: []const u8) Krama(u8) {
-        return kramaOf(Utf8, &.{text});
-    }
 };
 
 /// UTF-16 as the languages with such strings have it: a surrogate without its other half is read
@@ -267,12 +269,11 @@ pub const Utf16 = struct {
         return 0x10000 + ((@as(u21, units[0] & 0x3ff) << 10) | (units[1] & 0x3ff));
     }
 
-    fn isInsideChar(text: []const u16, pos: usize) bool {
-        return pos > 0 and text[pos] >> 10 == 0xdc00 >> 10 and text[pos - 1] >> 10 == 0xd800 >> 10;
-    }
-
     pub fn lastChar(text: []const u16) u21 {
-        return lastCharOf(Utf16, text);
+        if (text.len == 0) return end_of_text;
+        const last = text.len - 1;
+        const is_pair = last > 0 and text[last] >> 10 == 0xdc00 >> 10 and text[last - 1] >> 10 == 0xd800 >> 10;
+        return charAt(text, if (is_pair) last - 1 else last);
     }
 
     pub inline fn charLen(c: u21) usize {
@@ -321,10 +322,6 @@ pub const Utf16 = struct {
 
     pub inline fn kramas(script: *const ScriptData) *const KramaTable(u16) {
         return Kramas(Utf16).get(script);
-    }
-
-    pub fn krama(text: []const u8) Krama(u16) {
-        return kramaOf(Utf16, &.{text});
     }
 };
 

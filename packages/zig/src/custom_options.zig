@@ -9,8 +9,9 @@ pub const Key = CustomOptions.Key;
 pub const Error = error{UnknownCustomOptionKey};
 
 const key_map = blk: {
-    var kvs: [CustomOptions.keys.len]struct { []const u8, Key } = undefined;
-    for (CustomOptions.keys, 0..) |k, i| kvs[i] = .{ k, @fromBackingInt(@intCast(i)) };
+    const keys = std.enums.values(Key);
+    var kvs: [keys.len]struct { []const u8, Key } = undefined;
+    for (CustomOptions.keys, keys, &kvs) |k, tag, *kv| kv.* = .{ k, tag };
     break :blk std.StaticStringMap(Key).initComptime(kvs);
 };
 
@@ -33,8 +34,7 @@ const testing = std.testing;
 
 test "keys round trip" {
     var options: CustomOptions = .{};
-    for (CustomOptions.keys, 0..) |k, i| {
-        const key: Key = @fromBackingInt(@intCast(i));
+    for (CustomOptions.keys, std.enums.values(Key)) |k, key| {
         try testing.expectEqual(key, Key.fromString(k).?);
         try testing.expectEqualStrings(k, key.string());
         try testing.expect(!try options.getByKey(k));

@@ -46,10 +46,7 @@ const Utf8 = encoding.Utf8;
 const Utf16 = encoding.Utf16;
 const engine = @import("transliterate/engine.zig");
 
-pub const Error = Allocator.Error || error{
-    /// The input is not valid UTF-8.
-    InvalidUtf8,
-};
+pub const Error = engine.Error;
 
 /// Stack used by `transliterate` for the output: most texts fit in it, and are allocated once, with
 /// their length.
@@ -93,11 +90,15 @@ fn run(comptime E: type, text: []const E.Unit, from: Script, to: Script, options
     var config: Run.Config = .init(decode.getScriptData(from), decode.getScriptData(to));
     var rules: [decode.max_rules]data.Rule = undefined;
     if (options) |enabled| {
-        // Only the options which are for this script pair, and their rules in one list
-        const active = activeOptions(enabled, from, to);
+        // Keep only the options that apply to this script pair and collect their rules
+        var active: CustomOptions = .{};
         var list: std.ArrayList(data.Rule) = .initBuffer(&rules);
         for (&decode.custom_options, 0..) |*option, i| {
-            if (active.get(@fromBackingInt(@intCast(i)))) list.appendSliceAssumeCapacity(option.rules);
+            const key: CustomOptions.Key = @fromBackingInt(@intCast(i));
+            if (enabled.get(key) and option.isFor(from, to)) {
+                active.set(key, true);
+                list.appendSliceAssumeCapacity(option.rules);
+            }
         }
         config.custom_rules = list.items;
         config.use_native_numerals = !active.normal_to_brahmic_keep_ascii_numerals;
@@ -107,16 +108,6 @@ fn run(comptime E: type, text: []const E.Unit, from: Script, to: Script, options
         if (active.all_to_sinhala_use_conjunct_enabling_halant) config.joinWithZwj();
     }
     return Run.transliterate(&config, text, out);
-}
-
-/// The enabled options that apply to the script pair
-fn activeOptions(enabled: CustomOptions, from: Script, to: Script) CustomOptions {
-    var active: CustomOptions = .{};
-    for (&decode.custom_options, 0..) |*option, i| {
-        const key: CustomOptions.Key = @fromBackingInt(@intCast(i));
-        active.set(key, enabled.get(key) and option.isFor(from, to));
-    }
-    return active;
 }
 
 /// Transliterates many texts, reusing its buffer between the calls (no allocation once it is large
@@ -307,7 +298,7 @@ fn fuzzOne(_: void, smith: *testing.Smith) anyerror!void {
     const from: Script = @fromBackingInt(smith.valueRangeLessThan(u8, 0, scripts.count));
     const to: Script = @fromBackingInt(smith.valueRangeLessThan(u8, 0, scripts.count));
     var options: CustomOptions = .{};
-    for (0..CustomOptions.keys.len) |i| options.set(@fromBackingInt(@intCast(i)), smith.value(bool));
+    for (std.enums.values(CustomOptions.Key)) |k| options.set(k, smith.value(bool));
     var buf: [256]u8 = undefined;
     const text = buf[0..smith.slice(&buf)];
     try checkAnyInput(text, from, to, options);
@@ -329,8 +320,8 @@ test "random text of every script, between every pair" {
     const arena = arena_state.allocator();
 
     var pool: std.ArrayList([]const u8) = .empty;
-    for (0..scripts.count) |i| {
-        const script_data = decode.getScriptData(@fromBackingInt(@intCast(i)));
+    for (std.enums.values(Script)) |s| {
+        const script_data = decode.getScriptData(s);
         const typing_map = decode.getTypingMap(script_data);
         for (script_data.krama_texts) |t| if (t.len != 0) try pool.append(arena, t);
         for (script_data.map.entries) |*entry| try pool.append(arena, entry.text);
@@ -350,13 +341,7 @@ test "random text of every script, between every pair" {
         for (0..pieces) |_| try text.appendSlice(arena, pool.items[rand.uintLessThan(usize, pool.items.len)]);
         const from: Script = @fromBackingInt(rand.uintLessThan(u8, scripts.count));
         const to: Script = @fromBackingInt(rand.uintLessThan(u8, scripts.count));
-        var options: ?CustomOptions = null;
-        if (rand.boolean()) {
-            var o: CustomOptions = .{};
-            for (0..CustomOptions.keys.len) |i| o.set(@fromBackingInt(@intCast(i)), rand.boolean());
-            options = o;
-        }
-        checkAnyInput(text.items, from, to, options) catch |err| {
+        checkAnyInput(text.items, from, to, randomOptions(rand)) catch |err| {
             std.debug.print("\nfailed: {s} -> {s}: \"{s}\"\n", .{ from.name(), to.name(), text.items });
             return err;
         };
@@ -377,13 +362,12 @@ fn forRandomTexts(texts: usize, comptime check: anytype) !void {
         "्",
         "k",        "A",
     };
-    for (0..scripts.count) |from_index| {
-        const from: Script = @fromBackingInt(@intCast(from_index));
+    for (std.enums.values(Script)) |from| {
         const script_data = decode.getScriptData(from);
         const entries = script_data.map.entries;
         const customs = decode.getTypingMap(script_data).customs;
-        for (0..scripts.count) |to_index| {
-            if (from_index == to_index) continue;
+        for (std.enums.values(Script)) |to| {
+            if (from == to) continue;
             for (0..texts) |_| {
                 var buffer: [512]u8 = undefined;
                 var text: std.ArrayList(u8) = .initBuffer(&buffer);
@@ -395,7 +379,6 @@ fn forRandomTexts(texts: usize, comptime check: anytype) !void {
                     8 => if (customs.len == 0) "" else customs[random.uintLessThan(usize, customs.len)].text,
                     else => others[random.uintLessThan(usize, others.len)],
                 });
-                const to: Script = @fromBackingInt(@intCast(to_index));
                 errdefer std.debug.print("{s} -> {s} \"{s}\"\n", .{ from.name(), to.name(), text.items });
                 try check(text.items, from, to, random);
             }
@@ -406,7 +389,7 @@ fn forRandomTexts(texts: usize, comptime check: anytype) !void {
 fn randomOptions(random: std.Random) ?CustomOptions {
     if (random.boolean()) return null;
     var options: CustomOptions = .{};
-    for (0..CustomOptions.keys.len) |i| options.set(@fromBackingInt(@intCast(i)), random.boolean());
+    for (std.enums.values(CustomOptions.Key)) |k| options.set(k, random.boolean());
     return options;
 }
 
@@ -466,8 +449,8 @@ test "UTF-16 gives what UTF-8 gives" {
 
 // `matcher.retractToVowel` (`kAUM`) is only tried for a match without a single krama and for ॐ
 test "no other match is past a vowel and a text that is not one" {
-    for (0..scripts.count) |i| {
-        const script_data = decode.getScriptData(@fromBackingInt(@intCast(i)));
+    for (std.enums.values(Script)) |s| {
+        const script_data = decode.getScriptData(s);
         if (script_data.is_brahmic) continue;
         for ([_]*const data.Map{ &script_data.map, &decode.getTypingMap(script_data).map }) |map| {
             for (map.entries) |*entry| {

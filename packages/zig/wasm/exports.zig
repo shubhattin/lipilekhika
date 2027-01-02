@@ -43,8 +43,8 @@ export fn lipi_transliterate(length: usize, from_id: u32, to_id: u32, options: u
     const to = scriptOf(to_id) orelse return -2;
     if (length > input.len) return -2;
     var enabled: lipi.CustomOptions = .{};
-    if (options != 0) for (0..lipi.CustomOptions.keys.len) |i| {
-        enabled.set(@fromBackingInt(@intCast(i)), options >> @intCast(i) & 1 != 0);
+    if (options != 0) for (std.enums.values(lipi.CustomOptions.Key), 0..) |key, i| {
+        enabled.set(key, (options >> @intCast(i)) & 1 != 0);
     };
     const text = transliterator.transliterate(input[0..length], from, to, if (options != 0) enabled else null) catch return -1;
     output = text.ptr;

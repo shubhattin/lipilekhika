@@ -36,10 +36,6 @@ pub fn charsBefore(run: anytype, end: usize) CharsBefore(@TypeOf(run.*).Encoding
     return .{ .text = run.text[0..end] };
 }
 
-fn lastCharStart(text: []const u8) usize {
-    return text.len - Utf8.charLen(Utf8.lastChar(text));
-}
-
 /// The entry of the text of `parts` together
 fn indexOfParts(map: *const Map, parts: []const []const u8) ?u16 {
     var buffer: [64]u8 = undefined;
@@ -51,11 +47,6 @@ fn indexOfParts(map: *const Map, parts: []const []const u8) ?u16 {
     return map.indexOf(buffer[0..len]);
 }
 
-/// The text of a character that was read
-fn textOf(c: u21, buffer: *[4]u8) []const u8 {
-    return buffer[0 .. std.unicode.utf8Encode(c, buffer) catch unreachable];
-}
-
 /// Decomposed (NFD) text: a letter is its base + combining marks (ī is i + U+0304), and the base can
 /// continue the letter before it (a + i is ai, k + h is kh). When the match `text` cannot take the
 /// `mark` after it but its last letter can, the match stops before that letter: kaī is k a ī (कई),
@@ -63,11 +54,11 @@ fn textOf(c: u21, buffer: *[4]u8) []const u8 {
 ///
 /// Returns the index in the map of the match without its last letter
 fn splitBeforeMark(map: *const Map, text: []const u8, mark: u21) ?u16 {
-    const last = lastCharStart(text);
+    const last = Utf8.lastCharStart(text);
     const head = map.indexOf(text[0..last]) orelse return null;
     if (!map.entries[head].isFullyRead()) return null;
     var buffer: [4]u8 = undefined;
-    _ = indexOfParts(map, &.{ text[last..], textOf(mark, &buffer) }) orelse return null;
+    _ = indexOfParts(map, &.{ text[last..], Utf8.encode(mark, &buffer) }) orelse return null;
     return head;
 }
 
@@ -77,7 +68,7 @@ fn splitBeforeMark(map: *const Map, text: []const u8, mark: u21) ?u16 {
 fn splitOm(map: *const Map, om: []const u8) ?u16 {
     var part = om;
     while (true) {
-        part = part[0..lastCharStart(part)];
+        part = part[0..Utf8.lastCharStart(part)];
         if (part.len == 0) return null;
         const index = map.indexOf(part) orelse continue;
         if (map.entries[index].isFullyRead()) return index;
@@ -99,7 +90,7 @@ fn signHasBase(run: anytype, start: usize) bool {
     if (krama == -1 and first != end_of_text) {
         // a vowel sign or vowel written as its parts (ௌ as ெ + ௗ): the text of the last two
         var buffers: [2][4]u8 = undefined;
-        if (indexOfParts(&from.map, &.{ textOf(first, &buffers[0]), textOf(prev, &buffers[1]) })) |parts| {
+        if (indexOfParts(&from.map, &.{ Utf8.encode(first, &buffers[0]), Utf8.encode(prev, &buffers[1]) })) |parts| {
             const kramas = from.map.entries[parts].krama;
             if (kramas.len != 0) krama = kramas[kramas.len - 1];
         }
@@ -150,13 +141,13 @@ fn shortenMatch(run: anytype, index: u16, start: usize) ?u16 {
     {
         if (retractToVowel(run, entry.text)) |vowel| return vowel;
     }
-    const next = @TypeOf(run.*).Encoding.charAt(run.text, run.pos);
+    const E = @TypeOf(run.*).Encoding;
+    const next = E.charAt(run.text, run.pos);
     if (helpers.isLatinCombiningMark(next)) {
         if (splitBeforeMark(map, entry.text, next)) |head| return head;
     }
     if (krama == data.krama_om and helpers.isOmOnlyAtWordStart(config.from, config.to)) {
-        var before = charsBefore(run, start);
-        const prev = before.next();
+        const prev = E.lastChar(run.text[0..start]);
         if (if (prev == end_of_text) run.starts_in_word else helpers.isInWord(prev)) {
             // (the next key can change where it is split, see `Run.canResume`)
             run.is_om_split_at_end = next == end_of_text;
@@ -214,7 +205,7 @@ pub fn isOnlyReadInLongerText(run: anytype, c: u21) bool {
     const from = run.config.from;
     if (from.kramaOfChar(c) != -1) return false;
     var buffer: [4]u8 = undefined;
-    var index = from.map.indexOf(textOf(c, &buffer)) orelse return false;
+    var index = from.map.indexOf(Utf8.encode(c, &buffer)) orelse return false;
     var pos = run.pos;
     var is_first = true;
     while (true) {

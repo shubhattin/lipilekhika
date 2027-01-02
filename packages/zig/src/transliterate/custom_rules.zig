@@ -1,5 +1,4 @@
 const std = @import("std");
-const decode = @import("../script_data/decode.zig");
 const encoding = @import("encoding.zig");
 const helpers = @import("helpers.zig");
 const matcher = @import("matcher.zig");
@@ -48,11 +47,16 @@ fn lastPieceIs(run: anytype, krama: i16) bool {
     const pieces = run.pieces.items;
     if (text.len == 0 or pieces.len == 0) return false;
     const piece = run.out.list.items[pieces[pieces.len - 1]..];
-    var units: [32]Run.Unit = undefined;
-    const len = Run.Encoding.lenOf(text);
-    std.debug.assert(len <= units.len);
-    Run.Encoding.write(&units, text);
-    if (!std.mem.eql(Run.Unit, piece, units[0..len])) return false;
+    const k = &run.config.kramas[@intCast(krama)];
+    if (k.len <= encoding.text_units) {
+        if (!std.mem.eql(Run.Unit, piece, k.units[0..k.len])) return false;
+    } else {
+        var units: [32]Run.Unit = undefined;
+        const len = Run.Encoding.lenOf(text);
+        std.debug.assert(len <= units.len);
+        Run.Encoding.write(&units, text);
+        if (!std.mem.eql(Run.Unit, piece, units[0..len])) return false;
+    }
     for (run.config.to.krama_texts[0..@intCast(krama)]) |earlier| {
         if (std.mem.eql(u8, earlier, text)) return false;
     }

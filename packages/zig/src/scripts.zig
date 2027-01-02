@@ -84,8 +84,7 @@ pub fn id(script: Script) u8 {
 const testing = std.testing;
 
 test "every script resolves from its name and id" {
-    for (script_names, 0..) |n, tag| {
-        const script: Script = @fromBackingInt(@intCast(tag));
+    for (std.enums.values(Script), script_names) |script, n| {
         try testing.expectEqual(script, Script.fromName(n).?);
         try testing.expectEqual(script, Script.fromId(script.id()).?);
         try testing.expectEqualStrings(n, script.name());
