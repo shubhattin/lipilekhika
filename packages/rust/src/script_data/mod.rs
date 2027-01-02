@@ -11,7 +11,8 @@ use alloc::vec::Vec;
 pub use char_table::DIRECT_KRAMA_FLAG;
 pub use decode::{Rule, get_custom_options, get_script_data, get_typing_map, one_krama};
 pub use script_data::{
-    CustomChar, KRAMA_HALANT, KRAMA_SCHWA, Krama, ListKind, Map, ScriptData, TEXT_UNITS, TypingMap,
+    CustomChar, KRAMA_HALANT, KRAMA_SCHWA, Krama, ListKind, Map, NOT_USUAL, ScriptData, TEXT_UNITS,
+    TypingMap,
 };
 pub use script_list::*;
 

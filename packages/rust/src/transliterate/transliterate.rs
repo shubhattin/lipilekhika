@@ -15,7 +15,7 @@ fn transliterate<E: Encoding>(
     options: Option<&CustomOptions>,
 ) -> Vec<E::Unit> {
     let (from, to) = (get_script_data(from), get_script_data(to));
-    let mut config = Config::<E>::new(from, to, false);
+    let mut config = Config::<E, false>::new(from, to);
     let enabled = options.map_or(0, CustomOptions::as_bitmask);
     if enabled == 0 {
         return Run::transliterate(&config, text);
@@ -131,7 +131,7 @@ pub(crate) mod tests {
             [(true, false), (false, false), (true, true)]
         {
             let run = |custom_rules| {
-                let mut config = Config::<Utf8>::new(from, to, false);
+                let mut config = Config::<Utf8, false>::new(from, to);
                 config.use_native_numerals = use_native_numerals;
                 config.include_inherent_vowel = include_inherent_vowel;
                 config.custom_rules = custom_rules;

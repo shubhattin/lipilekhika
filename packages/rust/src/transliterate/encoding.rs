@@ -4,7 +4,7 @@
 
 use super::helpers::is_superscript;
 use crate::script_data::usual_chars::{BLOCK_KEY_MASK, Block, NO_INDEX};
-use crate::script_data::{Krama, ScriptData, TEXT_UNITS};
+use crate::script_data::{Krama, NOT_USUAL, ScriptData, TEXT_UNITS};
 use alloc::boxed::Box;
 
 /// A character of the input of the loop of the usual ones: its index in `UsualChars::items` and its
@@ -27,8 +27,6 @@ pub(crate) trait Encoding: Copy + 'static {
     type Unit: Copy + Default + PartialEq + 'static;
     /// A text, always read as a valid one
     type Text: ?Sized;
-    /// A krama can have more than `TEXT_UNITS` units (`ScriptData::make_kramas` checks it if not)
-    const HAS_LONG_KRAMAS: bool;
 
     fn units(text: &Self::Text) -> &[Self::Unit];
 
@@ -48,21 +46,25 @@ pub(crate) trait Encoding: Copy + 'static {
     /// The kramas of `script_data` in this encoding
     fn kramas(script_data: &'static ScriptData) -> &'static [Krama<Self::Unit>];
 
-    /// `text` as a krama, which is not a svara
-    fn krama_of(text: &str) -> Krama<Self::Unit> {
+    /// The krama with the text of `joiner` and `text` together
+    fn krama_of(joiner: &str, text: &str) -> Krama<Self::Unit> {
         let mut units = [Self::Unit::default(); TEXT_UNITS];
         let mut len = 0u8;
-        for unit in Self::encode(text) {
+        for unit in Self::encode(joiner).chain(Self::encode(text)) {
             if let Some(slot) = units.get_mut(usize::from(len)) {
                 *slot = unit;
             }
             len = len.saturating_add(1);
         }
+        let ends_with_superscript = is_superscript(text.chars().next_back());
+        let is_usual = usize::from(len) <= TEXT_UNITS && !ends_with_superscript;
         Krama {
             units,
             len,
-            after_vyanjana: 0,
-            ends_with_superscript: is_superscript(text.chars().next_back()),
+            usual_len: if is_usual { len } else { NOT_USUAL },
+            ends_with_superscript,
+            written: 0,
+            has_joiner: false,
         }
     }
 }
@@ -73,7 +75,6 @@ pub(crate) struct Utf8;
 impl Encoding for Utf8 {
     type Unit = u8;
     type Text = str;
-    const HAS_LONG_KRAMAS: bool = true;
 
     fn units(text: &str) -> &[u8] {
         text.as_bytes()
@@ -157,7 +158,7 @@ impl Encoding for Utf8 {
 /// of its time)
 #[cold]
 #[inline(always)]
-fn cold() {}
+pub(super) fn cold() {}
 
 /// The character of two units, U+FFFD if they are not a surrogate pair
 #[inline(never)]
@@ -179,7 +180,6 @@ pub(crate) struct Utf16;
 impl Encoding for Utf16 {
     type Unit = u16;
     type Text = [u16];
-    const HAS_LONG_KRAMAS: bool = false;
 
     fn units(text: &[u16]) -> &[u16] {
         text

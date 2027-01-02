@@ -3,7 +3,7 @@ use super::engine::Run;
 use super::helpers::{ZWJ, ZWNJ};
 use crate::script_data::Rule;
 
-impl<E: Encoding> Run<'_, E> {
+impl<E: Encoding, const TYPING: bool> Run<'_, E, TYPING> {
     /// Applies the custom rules after a match (`next_in_match` is `None`), or between two pieces
     /// of one match, `next_in_match` then is the krama of the next piece.
     ///

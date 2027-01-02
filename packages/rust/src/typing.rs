@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use crate::script_data::{ListKind, get_script_data, get_typing_map};
 use crate::transliterate::encoding::Utf8;
-use crate::transliterate::engine::{Checkpoints, Config, Run};
+use crate::transliterate::engine::{Checkpoints, Config, MAX_TYPED_LEN, Run};
 use crate::transliterate::helpers::{
     common_prefix_len, is_in_word, is_om_only_at_word_start, typing_alias,
 };
@@ -88,7 +88,7 @@ pub struct TypingDiff {
 /// [`Self::clear_context`] yourself.
 #[derive(Debug)]
 pub struct TypingContext {
-    config: Config<'static, Utf8>,
+    config: Config<'static, Utf8, true>,
 
     curr_input: String,
     curr_output: String,
@@ -123,7 +123,7 @@ impl TypingContext {
     pub fn new(typing_script: Script, options: Option<TypingContextOptions>) -> Self {
         let opts = options.unwrap_or_default();
         let from = get_script_data(ScriptListEnum::Normal);
-        let mut config = Config::new(from, get_script_data(typing_script.into()), true);
+        let mut config = Config::new(from, get_script_data(typing_script.into()));
         config.use_native_numerals = opts.use_native_numerals;
         config.include_inherent_vowel = opts.include_inherent_vowel;
         Self {
@@ -278,6 +278,10 @@ impl TypingContext {
             // whole milliseconds, like JS `Date.now()`, so that `0` behaves the same
             && now.duration_since(last).as_millis() > u128::from(self.auto_context_clear_time_ms)
         {
+            self.clear_context();
+        }
+
+        if self.curr_input.len() > MAX_TYPED_LEN {
             self.clear_context();
         }
 

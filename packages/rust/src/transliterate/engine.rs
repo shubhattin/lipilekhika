@@ -19,17 +19,16 @@
 //!
 //! Tamil-Extended has its own handling in Step 1 (`tamil_ext.rs`) and when writing.
 
-use super::encoding::{Encoding, UsualChar};
+use super::encoding::{Encoding, cold};
 use super::helpers::{
     PrevItems, ZWJ, ZWNJ, is_latin_combining_mark, is_superscript, is_vedic_svara,
 };
 use crate::ScriptListEnum;
 use crate::script_data::usual_chars as usual;
 use crate::script_data::{
-    CustomChar, DIRECT_KRAMA_FLAG, KRAMA_HALANT, KRAMA_SCHWA, Krama, ListKind, Map, Rule,
-    ScriptData, TEXT_UNITS, TypingMap, get_typing_map, one_krama,
+    CustomChar, DIRECT_KRAMA_FLAG, KRAMA_HALANT, KRAMA_SCHWA, Krama, ListKind, Map, NOT_USUAL,
+    Rule, ScriptData, TEXT_UNITS, TypingMap, get_typing_map, one_krama,
 };
-use alloc::string::String;
 use alloc::vec::Vec;
 
 /// How the items read before are used, from the types of the two scripts
@@ -45,9 +44,12 @@ pub(super) enum Mode {
     TypingToOther,
 }
 
-/// What a transliteration works with: the data of the two scripts, and the options resolved once
+/// What a transliteration works with: the data of the two scripts, and the options resolved once.
+///
+/// `TYPING`: a text is typed (from `Normal`) key by key. It is known when compiling: typing has no
+/// custom options and its source is not Tamil-Extended, so the code for these is not in it.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Config<'a, E: Encoding> {
+pub(crate) struct Config<'a, E: Encoding, const TYPING: bool> {
     pub from: &'static ScriptData,
     pub to: &'static ScriptData,
     /// The brahmic script of the two (`to` if there is none), whose krama kinds are used
@@ -62,7 +64,6 @@ pub(crate) struct Config<'a, E: Encoding> {
     /// What joins the items: the halant (to a brahmic script), else the inherent vowel
     pub(super) joiner: Krama<E::Unit>,
     kramas: &'static [Krama<E::Unit>],
-    pub typing_mode: bool,
     pub use_native_numerals: bool,
     pub include_inherent_vowel: bool,
     /// The rules of the enabled custom options
@@ -72,13 +73,13 @@ pub(crate) struct Config<'a, E: Encoding> {
     pub(super) preserved_chars: Option<&'static TypingMap>,
 }
 
-impl<'a, E: Encoding> Config<'a, E> {
+impl<'a, E: Encoding, const TYPING: bool> Config<'a, E, TYPING> {
     /// Without custom options
-    pub fn new(from: &'static ScriptData, to: &'static ScriptData, typing_mode: bool) -> Self {
+    pub fn new(from: &'static ScriptData, to: &'static ScriptData) -> Self {
         let mode = match (from.is_brahmic, to.is_brahmic) {
             (true, false) => Mode::BrahmicToOther,
             (false, true) => Mode::OtherToBrahmic,
-            _ if typing_mode => Mode::TypingToOther,
+            _ if TYPING => Mode::TypingToOther,
             _ => Mode::None,
         };
         let kramas = E::kramas(to);
@@ -100,14 +101,13 @@ impl<'a, E: Encoding> Config<'a, E> {
                 KRAMA_SCHWA
             } as usize],
             kramas,
-            typing_mode,
             use_native_numerals: true,
             include_inherent_vowel: false,
             custom_rules: &[],
             preserved_chars: None,
         };
         config.check_joiner();
-        if typing_mode {
+        if TYPING {
             config.read_typing_chars();
         }
         config
@@ -128,8 +128,18 @@ impl<'a, E: Encoding> Config<'a, E> {
 
     /// The `all_to_sinhala:use_conjunct_enabling_halant` option
     pub fn join_with_zwj(&mut self) {
-        self.joiner = E::krama_of(&String::from_iter([self.to.halant, "\u{200D}"]));
+        self.joiner = E::krama_of(self.to.halant, "\u{200D}");
         self.check_joiner();
+    }
+
+    #[inline(always)]
+    fn has_rules(&self) -> bool {
+        !TYPING && !self.custom_rules.is_empty()
+    }
+
+    #[inline(always)]
+    pub(super) fn is_from_tamil_ext(&self) -> bool {
+        !TYPING && self.from.script == ScriptListEnum::TamilExtended
     }
 
     /// Whether [`Run::read_usual`] can read the text
@@ -137,7 +147,7 @@ impl<'a, E: Encoding> Config<'a, E> {
         self.custom_rules.is_empty()
             && self.preserved_chars.is_none()
             && self.customs.is_none()
-            && self.from.script != ScriptListEnum::TamilExtended
+            && !self.is_from_tamil_ext()
             && !(self.mode == Mode::OtherToBrahmic && self.include_inherent_vowel)
     }
 }
@@ -159,15 +169,38 @@ struct Item<'a> {
     kramas: &'a [i16],
 }
 
-/// Where typing can resume: a place between two tokens of the input
+/// Where typing can resume: a place between two tokens of the input.
+///
+/// In one integer, as the next key reads what this one wrote: the CPU has to wait when it reads at
+/// once what was written in parts.
+///
+///   bits 40..64: position in the input
+///   bits 16..40: length of the output for the input before it, which is settled
+///   bits  0..16: the context there (`PrevItems`)
 #[derive(Debug, Clone, Copy, Default)]
-struct Checkpoint {
-    /// position in the input
-    in_pos: usize,
-    /// length of the output for the input before it, which is settled
-    out_len: usize,
-    /// the context there
-    prev: PrevItems,
+struct Checkpoint(u64);
+
+/// The input of a typing context can not be longer, so that a [`Checkpoint`] has room for it. (Its
+/// start is committed long before.)
+pub(crate) const MAX_TYPED_LEN: usize = 1 << 20;
+
+impl Checkpoint {
+    fn new(in_pos: usize, out_len: usize, prev: PrevItems) -> Self {
+        debug_assert!(in_pos < 1 << 24 && out_len < 1 << 24);
+        Checkpoint((in_pos as u64) << 40 | (out_len as u64) << 16 | u64::from(prev.to_bits()))
+    }
+
+    fn in_pos(self) -> usize {
+        (self.0 >> 40) as usize
+    }
+
+    fn out_len(self) -> usize {
+        (self.0 >> 16 & 0xff_ffff) as usize
+    }
+
+    fn prev(self) -> PrevItems {
+        PrevItems::from_bits(self.0 as u16)
+    }
 }
 
 /// The two places where the next key can resume in O(1) per keystroke.
@@ -193,12 +226,12 @@ impl Checkpoints {
     /// The one for `text`, which goes on after `end`. The last token is only read again if the
     /// next character continues it, or is a combining mark (which can split it, see
     /// `split_before_mark`).
-    fn resume<E: Encoding>(&self, config: &Config<E>, text: &E::Text) -> Checkpoint {
+    fn resume<E: Encoding>(&self, config: &Config<E, true>, text: &E::Text) -> Checkpoint {
         let entry = self.last_entry.map(|index| &config.map.entries[index]);
         let is_changed_by = |key: char| {
             is_latin_combining_mark(key) || entry.is_some_and(|entry| entry.next(key).is_some())
         };
-        match E::char_at(text, self.end.in_pos) {
+        match E::char_at(text, self.end.in_pos()) {
             Some(key) if !is_changed_by(key) => self.end,
             _ => self.before_last,
         }
@@ -206,8 +239,8 @@ impl Checkpoints {
 }
 
 /// A pass over an input
-pub(crate) struct Run<'a, E: Encoding> {
-    pub(super) config: &'a Config<'a, E>,
+pub(crate) struct Run<'a, E: Encoding, const TYPING: bool> {
+    pub(super) config: &'a Config<'a, E, TYPING>,
     pub(super) text: &'a E::Text,
     /// The unit of `text` that is read next
     pub(super) pos: usize,
@@ -229,8 +262,64 @@ pub(crate) struct Run<'a, E: Encoding> {
     pub(super) skipped_superscript: Option<usize>,
 }
 
-impl<'a, E: Encoding> Run<'a, E> {
-    fn new(config: &'a Config<'a, E>, text: &'a E::Text, out: Vec<E::Unit>) -> Self {
+impl<'a, E: Encoding> Run<'a, E, false> {
+    pub fn transliterate(config: &'a Config<'a, E, false>, text: &'a E::Text) -> Vec<E::Unit> {
+        let len = E::units(text).len();
+        let out = Vec::with_capacity(E::capacity_for(len, config.from, config.to) + ROOM);
+        let mut run = Run::new(config, text, out);
+        let has_usual_loop = config.has_usual_loop();
+        while run.pos < len {
+            if has_usual_loop && !run.is_after_superscript() {
+                run.read_usual();
+            }
+            run.step();
+        }
+        run.finish();
+        run.out
+    }
+}
+
+impl<'a, E: Encoding> Run<'a, E, true> {
+    /// Typing (`Normal`) into a script: all of `text`, which goes on after the text of
+    /// `checkpoints`. They are set to where the next key can resume. Only what is new is written (in
+    /// the allocation of `out`).
+    ///
+    /// `starts_in_word`: the character typed before `text` belongs to the same word.
+    ///
+    /// Gives the length of the output before that, which did not change, the new output, and the
+    /// length of the context (`0` if it can be cleared).
+    pub fn type_text(
+        config: &'a Config<'a, E, true>,
+        text: &'a E::Text,
+        starts_in_word: bool,
+        checkpoints: &mut Checkpoints,
+        mut out: Vec<E::Unit>,
+    ) -> (usize, Vec<E::Unit>, usize) {
+        let start = checkpoints.resume(config, text);
+        out.clear();
+        let mut run = Run::new(config, text, out);
+        run.starts_in_word = starts_in_word;
+        run.pos = start.in_pos();
+        run.prev = start.prev();
+        let settled = start.out_len();
+        let mut before_last = start;
+        while run.pos < E::units(text).len() {
+            if let Some(checkpoint) = run.checkpoint(settled) {
+                before_last = checkpoint;
+            }
+            run.step();
+        }
+        checkpoints.end = run.checkpoint(settled).unwrap_or(before_last);
+        checkpoints.before_last = before_last;
+        checkpoints.last_entry = run.last_entry;
+        run.prev.clear_if_syllable();
+        run.finish();
+        (settled, run.out, run.prev.count())
+    }
+}
+
+impl<'a, E: Encoding, const TYPING: bool> Run<'a, E, TYPING> {
+    fn new(config: &'a Config<'a, E, TYPING>, text: &'a E::Text, out: Vec<E::Unit>) -> Self {
         Run {
             config,
             text,
@@ -245,76 +334,18 @@ impl<'a, E: Encoding> Run<'a, E> {
         }
     }
 
-    pub fn transliterate(config: &'a Config<'a, E>, text: &'a E::Text) -> Vec<E::Unit> {
-        let len = E::units(text).len();
-        let out = Vec::with_capacity(E::capacity_for(len, config.from, config.to) + ROOM);
-        let mut run = Run::new(config, text, out);
-        let has_usual_loop = config.has_usual_loop();
-        while run.pos < len {
-            if has_usual_loop && !run.is_after_superscript() {
-                if config.mode == Mode::None {
-                    run.read_usual::<false>();
-                } else {
-                    run.read_usual::<true>();
-                }
-            }
-            run.step();
-        }
-        run.finish();
-        run.out
-    }
-
-    /// Typing (`Normal`) into a script: all of `text`, which goes on after the text of
-    /// `checkpoints`. They are set to where the next key can resume. Only what is new is written (in
-    /// the allocation of `out`).
-    ///
-    /// `starts_in_word`: the character typed before `text` belongs to the same word.
-    ///
-    /// Gives the length of the output before that, which did not change, the new output, and the
-    /// length of the context (`0` if it can be cleared).
-    pub fn type_text(
-        config: &'a Config<'a, E>,
-        text: &'a E::Text,
-        starts_in_word: bool,
-        checkpoints: &mut Checkpoints,
-        mut out: Vec<E::Unit>,
-    ) -> (usize, Vec<E::Unit>, usize) {
-        let start = checkpoints.resume(config, text);
-        out.clear();
-        let mut run = Run::new(config, text, out);
-        run.starts_in_word = starts_in_word;
-        run.pos = start.in_pos;
-        run.prev = start.prev;
-        checkpoints.before_last = start;
-        while run.pos < E::units(text).len() {
-            if let Some(checkpoint) = run.checkpoint(start.out_len) {
-                checkpoints.before_last = checkpoint;
-            }
-            run.step();
-        }
-        let end = run.checkpoint(start.out_len);
-        checkpoints.end = end.unwrap_or(checkpoints.before_last);
-        checkpoints.last_entry = run.last_entry;
-        run.prev.clear_if_syllable();
-        run.finish();
-        (start.out_len, run.out, run.prev.count())
-    }
-
     /// The checkpoint at `pos`. A token is read only from the text from its start, so the next key
     /// changes only the last one. There is none where that is not so:
     /// - ॐ inside a word is split after the longest match, which can change when the next key
     ///   extends it: after one at the end of the text.
     /// - Tamil-Extended: a mAtrA goes before a superscript that is already written: after one.
     fn checkpoint(&self, settled_len: usize) -> Option<Checkpoint> {
-        (!self.is_om_split_at_end && !self.is_after_superscript()).then(|| Checkpoint {
-            in_pos: self.pos,
-            out_len: settled_len + self.out.len(),
-            prev: self.prev,
-        })
+        (!self.is_om_split_at_end && !self.is_after_superscript())
+            .then(|| Checkpoint::new(self.pos, settled_len + self.out.len(), self.prev))
     }
 
     fn start_piece(&mut self) {
-        if !self.config.custom_rules.is_empty() {
+        if self.config.has_rules() {
             self.pieces.push(self.out.len());
         }
     }
@@ -429,8 +460,10 @@ impl<'a, E: Encoding> Run<'a, E> {
             is_written = after_vyanjana && matches!(kind, ListKind::Svara | ListKind::Matra);
             if is_written && kind == ListKind::Svara {
                 let svara = item.kramas.first().map_or(-1, |&krama| krama);
-                let krama = config.kramas.get(svara as usize);
-                self.put_krama(krama.map_or(-1, |krama| i16::from(krama.after_vyanjana)));
+                if let Ok(svara) = usize::try_from(svara) {
+                    let matra = config.kramas[usual::AFTER_VYANJANA + svara].written;
+                    self.put_krama(matra.into());
+                }
             } else if is_written {
                 self.put_text(item.text);
             } else if owes_halant {
@@ -446,7 +479,7 @@ impl<'a, E: Encoding> Run<'a, E> {
             .kramas
             .last()
             .and_then(|&krama| config.kramas.get(krama as usize));
-        if config.typing_mode
+        if TYPING
             && !item.has_next
             && kind != ListKind::Vyanjana
             && !last.is_some_and(|krama| krama.ends_with_superscript)
@@ -461,7 +494,7 @@ impl<'a, E: Encoding> Run<'a, E> {
 
     /// Writes an item, which was read from `start` on
     fn write(&mut self, item: &Item, start: usize) {
-        let has_rules = !self.config.custom_rules.is_empty();
+        let has_rules = self.config.has_rules();
         if !self.join(item) {
             let item_start = self.out.len();
             self.put_text(item.output);
@@ -519,7 +552,9 @@ impl<'a, E: Encoding> Run<'a, E> {
         let start = self.pos;
         let c = E::char_at(self.text, start)?;
         self.pos += E::char_len(c);
-        if let Some(skipped) = self.skipped_superscript.filter(|&skipped| start >= skipped) {
+        if config.is_from_tamil_ext()
+            && let Some(skipped) = self.skipped_superscript.filter(|&skipped| start >= skipped)
+        {
             // a Tamil-Extended superscript that was read with a match before it (and is not
             // inside another)
             self.skipped_superscript = None;
@@ -527,7 +562,7 @@ impl<'a, E: Encoding> Run<'a, E> {
                 return None;
             }
         }
-        if let Some(item) = self.preserved_char(c) {
+        if !TYPING && let Some(item) = self.preserved_char(c) {
             return Some(item);
         }
 
@@ -560,8 +595,7 @@ impl<'a, E: Encoding> Run<'a, E> {
                 kind: entry.kind,
                 // (a Tamil-Extended mAtrA can start with the halant: ்ரு²)
                 is_halant: matches!(entry.krama, [KRAMA_HALANT])
-                    || (from.script == ScriptListEnum::TamilExtended
-                        && entry.text.starts_with(from.halant)),
+                    || (config.is_from_tamil_ext() && entry.text.starts_with(from.halant)),
                 // (to a brahmic script only one with a krama of its own keeps the context)
                 has_next: has_next && (entry.has_krama || config.mode != Mode::OtherToBrahmic),
                 kramas: entry.krama,
@@ -598,7 +632,7 @@ impl<'a, E: Encoding> Run<'a, E> {
             text: item.text,
             is_halant: item.text == config.brahmic.halant,
             has_next: item.has_next && is_prefix,
-            ends_context: !(is_kept_digit || (is_prefix && config.typing_mode)),
+            ends_context: !(is_kept_digit || (is_prefix && TYPING)),
             output: item.text,
             ..Item::default()
         })
@@ -618,31 +652,36 @@ impl<'a, E: Encoding> Run<'a, E> {
         }
     }
 
-    /// A text of several usual characters: follows the map from the character `c` at `pos`, which
-    /// `next` continues, to the longest one.
+    /// The text at `pos` starts with a usual character that the next one seems to continue: follows
+    /// the map to the longest text.
     ///
     /// Returns its item and its end. `None` if it is left to [`Self::step`].
-    #[cold]
-    #[inline(never)]
     fn follow_usual(
         table: &usual::UsualChars,
         units: &[E::Unit],
-        (mut end, c): (usize, usize),
-        mut next: UsualChar,
-    ) -> Option<(u32, usize)> {
-        let mut item = table.items[c];
-        let mut entry = usize::from(table.entries[c]);
-        while usual::continues(item, next.index) {
-            // (`0` is "no next character" in an item)
-            if next.index == 0 {
-                return None;
-            }
-            (item, entry) = table.follow(entry, item, next.index);
+        pos: usize,
+    ) -> Option<(usual::Item, usize)> {
+        let first = E::usual_char(units, pos, table.block);
+        // (the item of a character has also what it is as a next one, or that it is a digit)
+        let mut item = table.items[first.index];
+        let mut entry = &table.entry_items[usize::from(table.entries[first.index])];
+        let mut end = pos + first.len;
+        loop {
+            let next = E::usual_char(units, end, table.block);
+            let longer = match next.index {
+                // (`0` is "no character" in `next`)
+                0 => return None,
+                // one without an index can continue it, or be a combining mark that splits it (see
+                // `split_before_mark`)
+                usual::NO_INDEX if end < units.len() => return None,
+                index if index == usize::from(entry.next[0]) => entry.longer[0],
+                index if index == usize::from(entry.next[1]) => entry.longer[1],
+                _ => return Some((item, end)),
+            };
+            entry = &table.entry_items[usize::from(longer)];
+            item = entry.item;
             end += next.len;
-            next = E::usual_char(units, end, table.block);
         }
-        // (one without an index can be a combining mark, see `split_before_mark`)
-        (next.index != usual::NO_INDEX || end == units.len()).then_some((item, end))
     }
 
     /// Reads the usual characters from `pos` on, up to one that is left to [`Self::step`].
@@ -650,96 +689,118 @@ impl<'a, E: Encoding> Run<'a, E> {
     /// Why this is fast:
     /// - `self.out` is temporarily moved into local raw pointers `(at, limit)` so the hot loop
     ///   keeps the write cursor in registers instead of spilling `&mut Vec` to memory.
-    /// - Each step guarantees `ROOM` spare units ahead, so writing a joiner + krama is 1-2 fixed
-    ///   unaligned stores (`put_units`) with no per-byte bounds checks.
-    /// - Only `after_vyanjana` is tracked here (not full `PrevItems`), because every case needing
-    ///   deeper history (e.g. `nuqta`, custom rules, typing context length) either disables this
-    ///   loop or has the `SLOW` bit set in `UsualChars`.
+    /// - Each step guarantees `ROOM` spare units ahead, so what is written for a character is one
+    ///   fixed unaligned store (`put_units`) with no per-byte bounds checks.
+    /// - Of the context only `state` is kept: whether a vyanjana needs its joiner. With it the krama
+    ///   is read from the other half of the table, where the joiner is before it (see
+    ///   `ScriptData::make_kramas`), without a branch. Every case needing deeper history (e.g.
+    ///   `nuqta`, custom rules, typing context length) either disables this loop or has the `SLOW`
+    ///   bit set in `UsualChars`.
     #[inline(never)]
-    fn read_usual<const HAS_CONTEXT: bool>(&mut self) {
+    fn read_usual(&mut self) {
         let config = self.config;
-        let (joiner, kramas) = (config.joiner, config.kramas);
+        let kramas = config.kramas;
+        assert!(kramas.len() == 2 * usual::AFTER_VYANJANA);
         let table = config.from.usual_chars();
         let block = table.block;
         let mut slow_bits = usual::SLOW;
         if !config.use_native_numerals {
             slow_bits |= usual::IS_ASCII_DIGIT;
         }
-        let mut after_vyanjana = self.needs_joiner();
+        let state_mask = if config.mode == Mode::None {
+            0
+        } else {
+            usual::AFTER_VYANJANA
+        };
+        let state_after = |item: usual::Item| (item >> usual::KRAMA_SHIFT) as usize & state_mask;
+        let mut state = if self.needs_joiner() {
+            usual::AFTER_VYANJANA
+        } else {
+            0
+        };
         let units = E::units(self.text);
-        let mut pos = self.pos;
         let mut buffer = core::mem::take(&mut self.out);
         let (mut at, mut limit) = make_room(&mut buffer);
+        // the character or text that is read, from `pos` to `end`
+        let mut pos = self.pos;
+        let first = E::usual_char(units, pos, block);
+        let mut end = pos + first.len;
         // SAFETY: at the start of a step `ROOM` units are free, it stores at most two texts of
-        // `TEXT_UNITS`: the joiner (`check_joiner`), and a krama that is not longer (it is left to
-        // `step`, or `make_kramas` checked that there is none). The indexes in the tables come from
-        // the tables themselves, and every script has `KRAMAS` kramas, which `read_script` checks
-        // along with the krama indexes of its map.
+        // `TEXT_UNITS`. A `UsualChar::index` is at most `NO_INDEX`, and the index of a krama is
+        // below `2 * AFTER_VYANJANA` (8 bits and that of the state), which is their number.
         unsafe {
-            let mut c = E::usual_char(units, pos, block);
+            let mut item = *table.items.get_unchecked(first.index);
             loop {
-                let mut item = *table.items.get_unchecked(c.index);
-                let mut end = pos + c.len;
                 let mut next = E::usual_char(units, end, block);
-                if usual::continues(item, next.index) {
-                    match Self::follow_usual(table, units, (end, c.index), next) {
-                        Some(longest) => (item, end) = longest,
-                        None => break,
+                let mut next_item = *table.items.get_unchecked(next.index);
+                if item & (next_item >> usual::CLASS_SHIFT | slow_bits) != 0 {
+                    cold();
+                    // (only a character that the next one seems to continue is in the map, and a
+                    // digit that is kept does not start a longer text)
+                    let is_continued = item & (next_item >> usual::CLASS_SHIFT) != 0;
+                    if !is_continued || item & slow_bits & usual::IS_ASCII_DIGIT != 0 {
+                        break;
+                    }
+                    let Some(longest) = Self::follow_usual(table, units, pos) else {
+                        break;
+                    };
+                    (item, end) = longest;
+                    if item & slow_bits != 0 {
+                        break;
                     }
                     next = E::usual_char(units, end, block);
+                    next_item = *table.items.get_unchecked(next.index);
                 }
-                let mut krama = kramas.get_unchecked((item >> usual::KRAMA_SHIFT & 0xff) as usize);
-                if HAS_CONTEXT && after_vyanjana && item & usual::IS_VOWEL_KEY != 0 {
-                    krama = kramas.get_unchecked(usize::from(krama.after_vyanjana));
-                }
-                // Branchless bailout check: `next.index == NO_INDEX (256)` sets `NEXT_NO_INDEX`
-                // (`1 << 26`), catching entries that have a non-indexed continuation (e.g. a
-                // combining mark or out-of-block char) together with `SLOW` and `IS_ASCII_DIGIT`.
-                let next_bits = (next.index as u32) << 18 & usual::NEXT_NO_INDEX;
-                if item & (slow_bits | next_bits) != 0
-                    || (E::HAS_LONG_KRAMAS && usize::from(krama.len) > TEXT_UNITS)
-                {
-                    break;
-                }
+                let index = (item >> usual::KRAMA_SHIFT) as usize & 0xff;
+                let krama = kramas.get_unchecked(state | index);
                 if at > limit {
+                    cold();
                     buffer.set_len(at.offset_from(buffer.as_ptr()) as usize);
                     (at, limit) = make_room(&mut buffer);
                 }
-                if HAS_CONTEXT {
-                    // Branchless joiner write: always store `joiner.units` speculatively into the
-                    // spare `ROOM` space, and only advance `at` when `takes_joiner` is true (if
-                    // false, the write right below overwrites it). Cuts branch misses by ~60%.
-                    put_units(at, joiner.units);
-                    let takes_joiner = after_vyanjana & (item & usual::TAKES_JOINER != 0);
-                    at = at.add(if takes_joiner { joiner.len.into() } else { 0 });
-                    after_vyanjana = item & usual::IS_VYANJANA != 0;
-                }
-                if item & usual::COPY != 0 {
-                    at.write(*units.get_unchecked(pos));
-                    at = at.add(1);
-                } else {
-                    put_units(at, krama.units);
-                    at = at.add(krama.len.into());
-                    // A Tamil-Extended superscript was just written: break after advancing `pos`
-                    // so the next char (if a halant/mAtrA/Vedic svara) goes through `step`, which
-                    // rotates it before this superscript via `move_before_superscript`.
-                    if krama.ends_with_superscript {
+                if krama.usual_len == NOT_USUAL {
+                    cold();
+                    let after_vyanjana = state != 0;
+                    let written = &kramas[if after_vyanjana {
+                        krama.written.into()
+                    } else {
+                        index
+                    }];
+                    if usize::from(written.len) > TEXT_UNITS {
+                        break;
+                    }
+                    if after_vyanjana && krama.has_joiner {
+                        put_units(at, config.joiner.units);
+                        at = at.add(config.joiner.len.into());
+                    }
+                    put_units(at, written.units);
+                    at = at.add(written.len.into());
+                    // A Tamil-Extended superscript was just written: the next char (if a
+                    // halant/mAtrA/Vedic svara) goes through `step`, which rotates it before this
+                    // superscript via `move_before_superscript`.
+                    if written.ends_with_superscript {
+                        state = state_after(item);
                         pos = end;
                         break;
                     }
+                } else {
+                    put_units(at, krama.units);
+                    at = at.add(krama.usual_len.into());
                 }
+                state = state_after(item);
                 pos = end;
-                c = next;
+                end += next.len;
+                item = next_item;
             }
             buffer.set_len(at.offset_from(buffer.as_ptr()) as usize);
         }
         self.out = buffer;
-        // Re-sync `self.prev` from `after_vyanjana` only if this loop actually consumed input
-        // (otherwise preserve whatever richer state, such as `vyanjana + nuqta`, `step` left).
+        // Re-sync `self.prev` from `state` only if this loop actually consumed input (otherwise
+        // preserve whatever richer state, such as `vyanjana + nuqta`, `step` left).
         if pos != self.pos {
             self.pos = pos;
             self.prev.clear();
-            if after_vyanjana {
+            if state != 0 {
                 self.prev.push(ListKind::Vyanjana, false);
             }
         }

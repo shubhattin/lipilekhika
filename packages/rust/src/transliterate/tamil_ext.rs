@@ -9,7 +9,7 @@ use super::helpers::{is_superscript, is_vedic_svara};
 use crate::script_data::ListKind;
 use alloc::string::String;
 
-impl<E: Encoding> Run<'_, E> {
+impl<E: Encoding, const TYPING: bool> Run<'_, E, TYPING> {
     /// The character at `pos` if it is one that `is` tells, `pos` is then moved after it
     fn take_char(&self, pos: &mut usize, is: impl Fn(char) -> bool) -> Option<char> {
         let c = E::char_at(self.text, *pos).filter(|&c| is(c))?;

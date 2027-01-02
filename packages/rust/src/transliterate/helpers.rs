@@ -14,28 +14,37 @@ pub(crate) fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
     words + rest.take_while(|(a, b)| a == b).count()
 }
 
-const KIND_MASK: u32 = 0x0F;
-const VYANJANA: u32 = ListKind::Vyanjana as u32;
-const NUQTA_BIT: u32 = 0x10;
-const COUNT_SHIFT: u32 = 24;
+const KIND_MASK: u16 = 0x7;
+const VYANJANA: u16 = ListKind::Vyanjana as u16;
+const NUQTA_BIT: u16 = 0x8;
+const ITEM_BITS: u32 = 4;
+const COUNT_SHIFT: u32 = 12;
 
-/// Packed 32-bit history of the last (at most 3) items read, stored in one integer so copying it
-/// into/out of a `Checkpoint` is a single register move:
+/// Packed 16-bit history of the last (at most 3) items read, in one integer so that a `Checkpoint`
+/// has room for it in its 8 bytes:
 ///
-///   byte 3 (bits 24..31): count (0..=3) — typing clears external context when this is 0
-///   byte 2 (bits 16..23): 3rd-most-recent item
-///   byte 1 (bits  8..15): 2nd-most-recent item
-///   byte 0 (bits  0.. 7): most-recent item
+///   bits 12..14: count (0..=3) — typing clears external context when this is 0
+///   bits  8..12: 3rd-most-recent item
+///   bits  4.. 8: 2nd-most-recent item
+///   bits  0.. 4: most-recent item
 ///
-/// Each item byte encodes: `ListKind` in bits 0..=3 (`KIND_MASK`), and `NUQTA_BIT` in bit 4.
-/// Pushing a new item shifts the 3 item bytes left by 8 and inserts the new byte at bits 0..=7.
+/// Each item encodes: `ListKind` in bits 0..=2 (`KIND_MASK`), and `NUQTA_BIT` in bit 3.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct PrevItems(u32);
+pub struct PrevItems(u16);
 
 impl PrevItems {
+    /// The number they are in, and back
+    pub fn to_bits(self) -> u16 {
+        self.0
+    }
+
+    pub fn from_bits(bits: u16) -> Self {
+        PrevItems(bits)
+    }
+
     /// How many there are. Typing: if this is 0, the external context can be cleared
     pub fn count(self) -> usize {
-        (self.0 >> COUNT_SHIFT) as usize
+        usize::from(self.0 >> COUNT_SHIFT)
     }
 
     pub fn clear(&mut self) {
@@ -43,9 +52,9 @@ impl PrevItems {
     }
 
     pub fn push(&mut self, kind: ListKind, is_nuqta: bool) {
-        let item = kind as u32 | if is_nuqta { NUQTA_BIT } else { 0 };
-        let count = (self.count() as u32 + 1).min(3);
-        self.0 = count << COUNT_SHIFT | (self.0 << 8) & 0x00FF_FFFF | item;
+        let item = kind as u16 | if is_nuqta { NUQTA_BIT } else { 0 };
+        let count = (self.count() as u16 + 1).min(3);
+        self.0 = count << COUNT_SHIFT | (self.0 << ITEM_BITS) & 0x0FFF | item;
     }
 
     pub fn last_is_vyanjana(self) -> bool {
@@ -59,13 +68,13 @@ impl PrevItems {
     /// applies after `vyanjana + nuqta`.
     pub fn ends_with_vyanjana(self) -> bool {
         self.last_is_vyanjana()
-            || self.0 & (KIND_MASK << 8 | NUQTA_BIT) == VYANJANA << 8 | NUQTA_BIT
+            || self.0 & (KIND_MASK << ITEM_BITS | NUQTA_BIT) == VYANJANA << ITEM_BITS | NUQTA_BIT
     }
 
     /// Clears them if they are a vyanjana (+ nuqta) + mAtrA: the syllable is complete
     pub fn clear_if_syllable(&mut self) {
-        let is_matra = self.0 & KIND_MASK == ListKind::Matra as u32;
-        if is_matra && PrevItems(self.0 >> 8).ends_with_vyanjana() {
+        let is_matra = self.0 & KIND_MASK == ListKind::Matra as u16;
+        if is_matra && PrevItems(self.0 >> ITEM_BITS).ends_with_vyanjana() {
             self.clear();
         }
     }

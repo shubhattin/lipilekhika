@@ -1,9 +1,10 @@
 use alloc::boxed::Box;
+use alloc::vec;
 use alloc::vec::Vec;
 use once_cell::race::OnceBox;
 
 use super::char_table::{CharIndexTable, EMPTY};
-use super::usual_chars::UsualChars;
+use super::usual_chars::{AFTER_VYANJANA, FIRST_COPIED, UsualChars};
 use crate::scripts::ScriptListEnum;
 use crate::transliterate::encoding::Encoding;
 
@@ -119,11 +120,19 @@ pub struct Krama<U> {
     pub units: [U; TEXT_UNITS],
     /// The length of the text, more than [`TEXT_UNITS`] if it is not in `units`
     pub len: u8,
-    /// The krama that is written after a vyanjana (to a brahmic script): of a svara its mAtrA
-    pub after_vyanjana: u8,
+    /// `len`, or [`NOT_USUAL`] if the loop of the usual characters has to look at it: the text is
+    /// not in `units`, or ends with a superscript
+    pub usual_len: u8,
     /// The text ends with a Tamil-Extended superscript
     pub ends_with_superscript: bool,
+    /// After a vyanjana: the krama whose text this is or ends with (of a svara its mAtrA), and
+    /// whether the joiner is before it
+    pub written: u8,
+    pub has_joiner: bool,
 }
+
+/// See [`Krama::usual_len`]
+pub const NOT_USUAL: u8 = u8::MAX;
 
 /// The data of a script, with the tables used to look things up in it
 #[derive(Debug)]
@@ -190,31 +199,54 @@ impl ScriptData {
             .get_or_init(|| Box::new(UsualChars::of(self)))
     }
 
-    /// The kramas in the encoding `E`.
+    /// The kramas in the encoding `E`: on their own, and from [`AFTER_VYANJANA`] on as they are
+    /// written after a vyanjana that still needs its joiner (the inherent vowel from a brahmic
+    /// script, the halant to one): the joiner and the krama, or of a vowel its mAtrA. So what is
+    /// written for a character is always one of them, and the loop of the usual characters only
+    /// chooses the half. Both start with the kramas, and have the ASCII characters as they are
+    /// copied from [`FIRST_COPIED`] on.
     ///
     /// In the canonical krama layout (`1..=44`), every svara sits at an odd index `i` and its
     /// corresponding mAtrA sits at `i + 1`. When a script writes a short and long vowel identically
     /// (so `krama_texts[i] == krama_texts[i - 2]`, e.g. Devanagari short `e`/`o` reusing `E`/`O`),
-    /// `after_vyanjana` points back to the earlier mAtrA at `i - 1` (`(i + 1) - 2`).
+    /// it is the earlier mAtrA at `i - 1`.
     pub(crate) fn make_kramas<E: Encoding>(&self) -> Vec<Krama<E::Unit>> {
-        let kramas = self.krama_texts.iter().enumerate().map(|(i, &text)| {
-            let is_svara = self.krama_kind(i as i16) == ListKind::Svara;
-            // (a short and a long vowel written the same have the mAtrA of the short one)
-            let is_same = i >= 3 && text == self.krama_texts[i - 2];
-            let krama = E::krama_of(text);
-            // (`read_usual` does not check it)
-            assert!(
-                E::HAS_LONG_KRAMAS || usize::from(krama.len) <= TEXT_UNITS,
-                "{}: krama {i} is longer than {TEXT_UNITS} units",
-                self.script_name
-            );
-            Krama {
-                after_vyanjana: (i + usize::from(is_svara)) as u8
-                    - 2 * u8::from(is_svara && is_same),
-                ..krama
-            }
-        });
-        kramas.collect()
+        let mut ascii = [0; 0x80];
+        for (c, byte) in (0..).zip(&mut ascii) {
+            *byte = c;
+        }
+        let ascii = core::str::from_utf8(&ascii).unwrap_or_default();
+        // (the places without a krama are never read)
+        let mut kramas = vec![E::krama_of("", ""); 2 * AFTER_VYANJANA];
+        let (alone, after) = kramas.split_at_mut(AFTER_VYANJANA);
+        for (i, &text) in self.krama_texts.iter().enumerate() {
+            alone[i] = E::krama_of("", text);
+            let kind = ListKind::of_krama(i as i16);
+            let (written, has_joiner) = match kind {
+                ListKind::Svara if self.is_brahmic => {
+                    let is_same = i >= 3 && text == self.krama_texts[i - 2];
+                    (if is_same { i - 1 } else { i + 1 }, false)
+                }
+                ListKind::Matra if !self.is_brahmic => (i, false),
+                _ => (i, self.is_brahmic || i != KRAMA_HALANT as usize),
+            };
+            let joiner = if has_joiner { self.joiner } else { "" };
+            after[i] = Krama {
+                written: written as u8,
+                has_joiner,
+                ..E::krama_of(joiner, self.krama_texts[written])
+            };
+        }
+        for i in 0..ascii.len() {
+            let at = FIRST_COPIED + i;
+            alone[at] = E::krama_of("", &ascii[i..=i]);
+            after[at] = Krama {
+                written: at as u8,
+                has_joiner: true,
+                ..E::krama_of(self.joiner, &ascii[i..=i])
+            };
+        }
+        kramas
     }
 }
 
