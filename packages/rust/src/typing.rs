@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use crate::script_data::{ListKind, get_script_data, get_typing_map};
 use crate::transliterate::encoding::Utf8;
-use crate::transliterate::engine::{Checkpoints, Config, MAX_TYPED_LEN, Run};
+use crate::transliterate::engine::{Checkpoints, Config, Run};
 use crate::transliterate::helpers::{
     common_prefix_len, is_in_word, is_om_only_at_word_start, typing_alias,
 };
@@ -278,10 +278,6 @@ impl TypingContext {
             // whole milliseconds, like JS `Date.now()`, so that `0` behaves the same
             && now.duration_since(last).as_millis() > u128::from(self.auto_context_clear_time_ms)
         {
-            self.clear_context();
-        }
-
-        if self.curr_input.len() > MAX_TYPED_LEN {
             self.clear_context();
         }
 

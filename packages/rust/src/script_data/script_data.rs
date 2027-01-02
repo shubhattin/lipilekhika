@@ -227,8 +227,10 @@ impl ScriptData {
                     let is_same = i >= 3 && text == self.krama_texts[i - 2];
                     (if is_same { i - 1 } else { i + 1 }, false)
                 }
-                ListKind::Matra if !self.is_brahmic => (i, false),
-                _ => (i, self.is_brahmic || i != KRAMA_HALANT as usize),
+                // Neither a mAtrA nor the halant takes a joiner before it (in `Other -> Brahmic`,
+                // `usual_chars::krama_item` also marks them `SLOW` so `Run::step` handles them).
+                ListKind::Matra => (i, false),
+                _ => (i, i != KRAMA_HALANT as usize),
             };
             let joiner = if has_joiner { self.joiner } else { "" };
             after[i] = Krama {

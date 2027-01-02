@@ -148,6 +148,17 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn join_with_zwj_disables_usual_loop() {
+        let from = get_script_data(ScriptListEnum::Normal);
+        let to = get_script_data(ScriptListEnum::Sinhala);
+        let mut config = Config::<Utf8, false>::new(from, to);
+        config.join_with_zwj();
+        // Even without custom rules, `read_usual` must not use the default halant table.
+        let out = String::from_utf8(Run::transliterate(&config, "kt")).unwrap();
+        assert_eq!(out, "ක්\u{200D}ත්\u{200D}");
+    }
+
+    #[test]
     fn usual_loop_gives_what_step_gives_for_random_texts() {
         for_random_texts(60, check_usual_loop);
     }

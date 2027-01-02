@@ -63,6 +63,8 @@ pub(crate) struct Config<'a, E: Encoding, const TYPING: bool> {
     pub(super) customs: Option<&'static [CustomChar]>,
     /// What joins the items: the halant (to a brahmic script), else the inherent vowel
     pub(super) joiner: Krama<E::Unit>,
+    /// `joiner` differs from the default one baked into `kramas[AFTER_VYANJANA..]`
+    has_custom_joiner: bool,
     kramas: &'static [Krama<E::Unit>],
     pub use_native_numerals: bool,
     pub include_inherent_vowel: bool,
@@ -100,6 +102,7 @@ impl<'a, E: Encoding, const TYPING: bool> Config<'a, E, TYPING> {
             } else {
                 KRAMA_SCHWA
             } as usize],
+            has_custom_joiner: false,
             kramas,
             use_native_numerals: true,
             include_inherent_vowel: false,
@@ -129,6 +132,7 @@ impl<'a, E: Encoding, const TYPING: bool> Config<'a, E, TYPING> {
     /// The `all_to_sinhala:use_conjunct_enabling_halant` option
     pub fn join_with_zwj(&mut self) {
         self.joiner = E::krama_of(self.to.halant, "\u{200D}");
+        self.has_custom_joiner = true;
         self.check_joiner();
     }
 
@@ -147,6 +151,7 @@ impl<'a, E: Encoding, const TYPING: bool> Config<'a, E, TYPING> {
         self.custom_rules.is_empty()
             && self.preserved_chars.is_none()
             && self.customs.is_none()
+            && !self.has_custom_joiner
             && !self.is_from_tamil_ext()
             && !(self.mode == Mode::OtherToBrahmic && self.include_inherent_vowel)
     }
@@ -169,38 +174,15 @@ struct Item<'a> {
     kramas: &'a [i16],
 }
 
-/// Where typing can resume: a place between two tokens of the input.
-///
-/// In one integer, as the next key reads what this one wrote: the CPU has to wait when it reads at
-/// once what was written in parts.
-///
-///   bits 40..64: position in the input
-///   bits 16..40: length of the output for the input before it, which is settled
-///   bits  0..16: the context there (`PrevItems`)
+/// Where typing can resume: a place between two tokens of the input
 #[derive(Debug, Clone, Copy, Default)]
-struct Checkpoint(u64);
-
-/// The input of a typing context can not be longer, so that a [`Checkpoint`] has room for it. (Its
-/// start is committed long before.)
-pub(crate) const MAX_TYPED_LEN: usize = 1 << 20;
-
-impl Checkpoint {
-    fn new(in_pos: usize, out_len: usize, prev: PrevItems) -> Self {
-        debug_assert!(in_pos < 1 << 24 && out_len < 1 << 24);
-        Checkpoint((in_pos as u64) << 40 | (out_len as u64) << 16 | u64::from(prev.to_bits()))
-    }
-
-    fn in_pos(self) -> usize {
-        (self.0 >> 40) as usize
-    }
-
-    fn out_len(self) -> usize {
-        (self.0 >> 16 & 0xff_ffff) as usize
-    }
-
-    fn prev(self) -> PrevItems {
-        PrevItems::from_bits(self.0 as u16)
-    }
+struct Checkpoint {
+    /// position in the input
+    in_pos: usize,
+    /// length of the output for the input before it, which is settled
+    out_len: usize,
+    /// the context there
+    prev: PrevItems,
 }
 
 /// The two places where the next key can resume in O(1) per keystroke.
@@ -231,7 +213,7 @@ impl Checkpoints {
         let is_changed_by = |key: char| {
             is_latin_combining_mark(key) || entry.is_some_and(|entry| entry.next(key).is_some())
         };
-        match E::char_at(text, self.end.in_pos()) {
+        match E::char_at(text, self.end.in_pos) {
             Some(key) if !is_changed_by(key) => self.end,
             _ => self.before_last,
         }
@@ -270,7 +252,11 @@ impl<'a, E: Encoding> Run<'a, E, false> {
         let has_usual_loop = config.has_usual_loop();
         while run.pos < len {
             if has_usual_loop && !run.is_after_superscript() {
-                run.read_usual();
+                if config.mode == Mode::None {
+                    run.read_usual::<false>();
+                } else {
+                    run.read_usual::<true>();
+                }
             }
             run.step();
         }
@@ -299,9 +285,9 @@ impl<'a, E: Encoding> Run<'a, E, true> {
         out.clear();
         let mut run = Run::new(config, text, out);
         run.starts_in_word = starts_in_word;
-        run.pos = start.in_pos();
-        run.prev = start.prev();
-        let settled = start.out_len();
+        run.pos = start.in_pos;
+        run.prev = start.prev;
+        let settled = start.out_len;
         let mut before_last = start;
         while run.pos < E::units(text).len() {
             if let Some(checkpoint) = run.checkpoint(settled) {
@@ -340,8 +326,11 @@ impl<'a, E: Encoding, const TYPING: bool> Run<'a, E, TYPING> {
     ///   extends it: after one at the end of the text.
     /// - Tamil-Extended: a mAtrA goes before a superscript that is already written: after one.
     fn checkpoint(&self, settled_len: usize) -> Option<Checkpoint> {
-        (!self.is_om_split_at_end && !self.is_after_superscript())
-            .then(|| Checkpoint::new(self.pos, settled_len + self.out.len(), self.prev))
+        (!self.is_om_split_at_end && !self.is_after_superscript()).then(|| Checkpoint {
+            in_pos: self.pos,
+            out_len: settled_len + self.out.len(),
+            prev: self.prev,
+        })
     }
 
     fn start_piece(&mut self) {
@@ -697,23 +686,25 @@ impl<'a, E: Encoding, const TYPING: bool> Run<'a, E, TYPING> {
     ///   `nuqta`, custom rules, typing context length) either disables this loop or has the `SLOW`
     ///   bit set in `UsualChars`.
     #[inline(never)]
-    fn read_usual(&mut self) {
+    fn read_usual<const HAS_CONTEXT: bool>(&mut self) {
         let config = self.config;
         let kramas = config.kramas;
         assert!(kramas.len() == 2 * usual::AFTER_VYANJANA);
         let table = config.from.usual_chars();
+        let items = &table.items;
         let block = table.block;
         let mut slow_bits = usual::SLOW;
         if !config.use_native_numerals {
             slow_bits |= usual::IS_ASCII_DIGIT;
         }
-        let state_mask = if config.mode == Mode::None {
-            0
-        } else {
-            usual::AFTER_VYANJANA
+        let state_after = |item: usual::Item| {
+            if HAS_CONTEXT {
+                (item >> usual::KRAMA_SHIFT) as usize & usual::AFTER_VYANJANA
+            } else {
+                0
+            }
         };
-        let state_after = |item: usual::Item| (item >> usual::KRAMA_SHIFT) as usize & state_mask;
-        let mut state = if self.needs_joiner() {
+        let mut state = if HAS_CONTEXT && self.needs_joiner() {
             usual::AFTER_VYANJANA
         } else {
             0
@@ -729,10 +720,10 @@ impl<'a, E: Encoding, const TYPING: bool> Run<'a, E, TYPING> {
         // `TEXT_UNITS`. A `UsualChar::index` is at most `NO_INDEX`, and the index of a krama is
         // below `2 * AFTER_VYANJANA` (8 bits and that of the state), which is their number.
         unsafe {
-            let mut item = *table.items.get_unchecked(first.index);
+            let mut item = *items.get_unchecked(first.index);
             loop {
                 let mut next = E::usual_char(units, end, block);
-                let mut next_item = *table.items.get_unchecked(next.index);
+                let mut next_item = *items.get_unchecked(next.index);
                 if item & (next_item >> usual::CLASS_SHIFT | slow_bits) != 0 {
                     cold();
                     // (only a character that the next one seems to continue is in the map, and a
@@ -749,10 +740,10 @@ impl<'a, E: Encoding, const TYPING: bool> Run<'a, E, TYPING> {
                         break;
                     }
                     next = E::usual_char(units, end, block);
-                    next_item = *table.items.get_unchecked(next.index);
+                    next_item = *items.get_unchecked(next.index);
                 }
                 let index = (item >> usual::KRAMA_SHIFT) as usize & 0xff;
-                let krama = kramas.get_unchecked(state | index);
+                let krama = kramas.get_unchecked(if HAS_CONTEXT { state | index } else { index });
                 if at > limit {
                     cold();
                     buffer.set_len(at.offset_from(buffer.as_ptr()) as usize);
@@ -760,7 +751,7 @@ impl<'a, E: Encoding, const TYPING: bool> Run<'a, E, TYPING> {
                 }
                 if krama.usual_len == NOT_USUAL {
                     cold();
-                    let after_vyanjana = state != 0;
+                    let after_vyanjana = HAS_CONTEXT && state != 0;
                     let written = &kramas[if after_vyanjana {
                         krama.written.into()
                     } else {
@@ -800,7 +791,7 @@ impl<'a, E: Encoding, const TYPING: bool> Run<'a, E, TYPING> {
         if pos != self.pos {
             self.pos = pos;
             self.prev.clear();
-            if state != 0 {
+            if HAS_CONTEXT && state != 0 {
                 self.prev.push(ListKind::Vyanjana, false);
             }
         }
