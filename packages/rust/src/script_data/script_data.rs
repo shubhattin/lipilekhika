@@ -112,26 +112,23 @@ pub struct TypingMap {
 /// The units of a text that are stored in place (and written with one store)
 pub const TEXT_UNITS: usize = 8;
 
-/// A krama as it is written, in UTF-8 or UTF-16. (Also the text that joins the items.)
+/// Krama encoded for fast emission (inline up to [`TEXT_UNITS`], plus post-vyanjana metadata)
 #[derive(Debug, Clone, Copy)]
 #[repr(C, align(8))]
 pub struct Krama<U> {
-    /// The text, then zeros
     pub units: [U; TEXT_UNITS],
-    /// The length of the text, more than [`TEXT_UNITS`] if it is not in `units`
+    /// Output length in units (`> TEXT_UNITS` means read from `ScriptData::krama_texts` instead)
     pub len: u8,
-    /// `len`, or [`NOT_USUAL`] if the loop of the usual characters has to look at it: the text is
-    /// not in `units`, or ends with a superscript
+    /// `len`, or [`NOT_USUAL`] when `read_usual` must take the fallback path (`len > TEXT_UNITS`
+    /// or `ends_with_superscript`)
     pub usual_len: u8,
-    /// The text ends with a Tamil-Extended superscript
     pub ends_with_superscript: bool,
-    /// After a vyanjana: the krama whose text this is or ends with (of a svara its mAtrA), and
-    /// whether the joiner is before it
+    /// Base krama index emitted (alone: its own index; after a Brahmic vyanjana: a svara's mAtrA)
     pub written: u8,
+    /// Whether the joiner precedes `written` (always `false` in the `alone` half)
     pub has_joiner: bool,
 }
 
-/// See [`Krama::usual_len`]
 pub const NOT_USUAL: u8 = u8::MAX;
 
 /// The data of a script, with the tables used to look things up in it
@@ -220,7 +217,10 @@ impl ScriptData {
         let mut kramas = vec![E::krama_of("", ""); 2 * AFTER_VYANJANA];
         let (alone, after) = kramas.split_at_mut(AFTER_VYANJANA);
         for (i, &text) in self.krama_texts.iter().enumerate() {
-            alone[i] = E::krama_of("", text);
+            alone[i] = Krama {
+                written: i as u8,
+                ..E::krama_of("", text)
+            };
             let kind = ListKind::of_krama(i as i16);
             let (written, has_joiner) = match kind {
                 ListKind::Svara if self.is_brahmic => {
@@ -241,7 +241,10 @@ impl ScriptData {
         }
         for i in 0..ascii.len() {
             let at = FIRST_COPIED + i;
-            alone[at] = E::krama_of("", &ascii[i..=i]);
+            alone[at] = Krama {
+                written: at as u8,
+                ..E::krama_of("", &ascii[i..=i])
+            };
             after[at] = Krama {
                 written: at as u8,
                 has_joiner: true,

@@ -50,8 +50,7 @@ func (c *Config) setOptions(transOptions map[string]bool) {
 		case "all_to_normal:preserve_specific_chars":
 			c.preservedChars = c.from.TypingMap()
 		case "all_to_sinhala:use_conjunct_enabling_halant":
-			joiner := scriptdata.NewKrama(c.to.Halant + string(zwj))
-			c.joiner = &joiner
+			c.joinWithZWJ()
 		case "normal_to_brahmic:include_inherent_vowel":
 			c.IncludeInherentVowel = true
 		case "normal_to_brahmic:keep_ascii_numerals":

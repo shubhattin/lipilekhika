@@ -46,7 +46,6 @@ import type { script_list_type } from '../utils/lang_list';
 import { set_options, type CustomOptionType } from './options';
 import { apply_custom_rules } from './custom_rules';
 import {
-  clear_context,
   create_ctx,
   is_after_superscript,
   join,
@@ -66,6 +65,7 @@ import {
   is_superscript,
   krama_text,
   next_text,
+  prev_count,
   KIND_MASK,
   ZWJ,
   ZWNJ
@@ -90,7 +90,7 @@ const NO_KRAMA: readonly number[] = [];
 function copy(ctx: Ctx, text: string, has_next: boolean, keeps_context: boolean) {
   // (first what the context still needs, a pending halant goes before the text: k0 -> क्0)
   join(ctx, text, LIST_KIND_NONE, text === ctx.brahmic.halant, -1, has_next);
-  if (!keeps_context) clear_context(ctx);
+  if (!keeps_context) ctx.prev_items = 0;
   put_text(text);
 }
 
@@ -114,10 +114,13 @@ function step(ctx: Ctx) {
     // (unless it starts a longer text, the Sinhala ZWJ + al-lakuna `‍්` is a halant)
     const { custom_chars, texts } = ctx.preserved_chars_map;
     const char = String.fromCodePoint(cp);
-    const custom_char = custom_chars.filter((item) => item[0] === char).pop();
-    if (custom_char !== undefined && !only_read_in_longer_text(from, text, pos)) {
-      join(ctx, char, custom_char[2]);
-      return put_text(texts[custom_char[1] ?? -1] ?? '');
+    for (let i = custom_chars.length - 1; i >= 0; i--) {
+      if (custom_chars[i][0] !== char) continue;
+      if (!only_read_in_longer_text(from, text, pos)) {
+        join(ctx, char, custom_chars[i][2]);
+        return put_text(texts[custom_chars[i][1] ?? -1] ?? '');
+      }
+      break;
     }
   }
 
@@ -259,12 +262,11 @@ function transliterate_usual(ctx: Ctx) {
         }
         after_vyanjana = item & vyanjana_bit;
         pos = end;
-        if (written !== 0) units[at++] = written; // (the low half of it)
+        if (written !== 0) units[at++] = written; // low 16 bits
         const second_unit = written >>> 16;
         if (second_unit !== 0) {
           units[at++] = second_unit;
-          // A Tamil-Extended superscript was just emitted: break after advancing `pos` so the
-          // next char goes to `step` + `move_before_superscript` if it is a mAtrA/halant/svara.
+          // Tamil-Extended superscript written: let `step` handle a following mAtrA/halant/svara.
           if (is_tamil_ext && is_superscript(second_unit)) break;
         }
         state = next_index;
@@ -278,8 +280,11 @@ function transliterate_usual(ctx: Ctx) {
       ctx.pos = pos;
       // If we exited only because the buffer filled (`at > limit`), grow it and re-enter the fast
       // loop directly instead of falling through to `step(ctx)`.
-      if (at > limit) make_room(ROOM);
-      if (pos > last || at > limit) continue;
+      if (at > limit) {
+        make_room(ROOM);
+        continue;
+      }
+      if (pos > last) continue;
     }
     step(ctx);
   }
@@ -322,15 +327,12 @@ export function transliterate_text(
   return transliterate_with(ctx, text);
 }
 
-/** Where typing can resume: a place between two tokens of the text that was given */
 export type Checkpoint = {
-  /** position in the text */
   in_pos: number;
-  /** length of the output for the text before it, which is settled */
+  /** Settled output length before `in_pos` */
   out_pos: number;
-  /** the context there */
+  /** Packed context history and count there */
   prev_items: number;
-  prev_count: number;
 };
 
 /**
@@ -344,40 +346,33 @@ export type Checkpoint = {
  *   is read with `prev = Vyanjana` (turning `क्` into `क`).
  */
 export type Checkpoints = {
-  /** before the last token */
   before_last: Checkpoint;
-  /** after it */
+  /** After the last token, or equal to `before_last` if every key can change it */
   end: Checkpoint;
-  /** Every key can change the last token, `end` is not one to resume at */
-  is_open: boolean;
-  /** The entry of the map of the last token, `-1` for a character without one */
   last_entry: number;
 };
 
-const new_checkpoint = (): Checkpoint => ({ in_pos: 0, out_pos: 0, prev_items: 0, prev_count: 0 });
+const new_checkpoint = (): Checkpoint => ({ in_pos: 0, out_pos: 0, prev_items: 0 });
 
 export const new_checkpoints = (): Checkpoints => ({
   before_last: new_checkpoint(),
   end: new_checkpoint(),
-  is_open: false,
   last_entry: -1
 });
 
 /** Sets the checkpoints to the start of a text */
 export function reset_checkpoints(checkpoints: Checkpoints) {
   const { before_last, end } = checkpoints;
-  before_last.in_pos = before_last.out_pos = before_last.prev_items = before_last.prev_count = 0;
-  end.in_pos = end.out_pos = end.prev_items = end.prev_count = 0;
-  checkpoints.is_open = false;
+  before_last.in_pos = before_last.out_pos = before_last.prev_items = 0;
+  end.in_pos = end.out_pos = end.prev_items = 0;
   checkpoints.last_entry = -1;
 }
 
 /** The one for the key `cp`. The last token is only read again if the key continues it, or is a
  * combining mark (which can split it, see `split_before_mark`). */
 export function checkpoint_for({ map }: Ctx, checkpoints: Checkpoints, cp: number): Checkpoint {
-  const { last_entry, is_open } = checkpoints;
-  const is_changed = is_open || is_latin_combining_mark(cp);
-  return is_changed || (last_entry !== -1 && next_text(map, last_entry, cp) !== -1)
+  const { last_entry } = checkpoints;
+  return is_latin_combining_mark(cp) || (last_entry !== -1 && next_text(map, last_entry, cp) !== -1)
     ? checkpoints.before_last
     : checkpoints.end;
 }
@@ -396,7 +391,6 @@ function set_checkpoint(checkpoint: Checkpoint, ctx: Ctx): boolean {
   checkpoint.in_pos = ctx.pos;
   checkpoint.out_pos = output.at;
   checkpoint.prev_items = ctx.prev_items;
-  checkpoint.prev_count = ctx.prev_count;
   return true;
 }
 
@@ -416,13 +410,16 @@ export function transliterate_typing(
   start(ctx, text);
   ctx.is_om_split_at_end = false;
   ctx.prev_items = from.prev_items;
-  ctx.prev_count = from.prev_count;
   while (ctx.pos < text.length) {
     set_checkpoint(before_last, ctx);
     step(ctx);
   }
-  checkpoints.is_open = !set_checkpoint(end, ctx);
+  if (!set_checkpoint(end, ctx)) {
+    end.in_pos = before_last.in_pos;
+    end.out_pos = before_last.out_pos;
+    end.prev_items = before_last.prev_items;
+  }
   checkpoints.last_entry = ctx.last_entry;
   finish(ctx);
-  return ctx.prev_count;
+  return prev_count(ctx.prev_items);
 }

@@ -17,8 +17,7 @@ import {
   is_vedic_svara,
   krama_text,
   push_item,
-  KIND_MASK,
-  MAX_PREV_ITEMS
+  KIND_MASK
 } from './helpers';
 import { output, put_text } from './output_buffer';
 
@@ -60,11 +59,9 @@ export type Ctx = {
   text: string;
   /** UTF-16 index in `text` of the next character to read */
   pos: number;
-  /** The last items read, see `push_item`. The kinds are the ones of the brahmic script of the
-   * pair (in both directions), the texts were the ones of the input. */
+  /** Packed history (and count in bits 24..31) of the last items read, see `push_item`. The kinds
+   * are those of the brahmic script of the pair (in both directions). */
   prev_items: number;
-  /** How many of them there are. Typing: if this is 0, the external context can be cleared */
-  prev_count: number;
   /** The entry of the map that was read last, `-1` for a character without one */
   last_entry: number;
   /** Typing: the text starts inside a word (what was before it is not in the input any more) */
@@ -97,7 +94,6 @@ export function create_ctx(from: ScriptData, to: ScriptData, typing_mode: boolea
     text: '',
     pos: 0,
     prev_items: 0,
-    prev_count: 0,
     last_entry: -1,
     starts_in_word: false,
     is_om_split_at_end: false,
@@ -110,11 +106,6 @@ export function create_ctx(from: ScriptData, to: ScriptData, typing_mode: boolea
 /** The keys of the target script are read */
 export function read_typing_chars(ctx: Ctx) {
   ctx.typing_map = ctx.map = typing_map_of(ctx.to);
-}
-
-export function clear_context(ctx: Ctx) {
-  ctx.prev_items = 0;
-  ctx.prev_count = 0;
 }
 
 /** The output ends with a Tamil-Extended superscript: a mAtrA, halant or Vedic svara written next
@@ -167,22 +158,24 @@ export function join(
 ): boolean {
   const { mode, to } = ctx;
   if (mode === MODE_NONE) return false;
-  if (mode === MODE_TYPING_TO_OTHER) kind = LIST_KIND_NONE;
+  if (mode === MODE_TYPING_TO_OTHER) {
+    ctx.prev_items = has_next ? push_item(ctx.prev_items, LIST_KIND_NONE, false) : 0;
+    return false;
+  }
   // the syllable is complete, an `anya` after it starts with an empty context
-  if (kind === LIST_KIND_ANYA && ends_with_vyanjana_matra(ctx.prev_items)) clear_context(ctx);
+  if (kind === LIST_KIND_ANYA && ends_with_vyanjana_matra(ctx.prev_items)) ctx.prev_items = 0;
   const { prev_items } = ctx;
   const { nuqta } = ctx.brahmic;
   let is_written = false;
   if (mode === MODE_BRAHMIC_TO_OTHER) {
     if (kind !== LIST_KIND_MATRA && !is_halant && ends_with_vyanjana(prev_items) && text !== nuqta)
       put_text(ctx.joiner);
-  } else if (mode === MODE_OTHER_TO_BRAHMIC) {
+  } else {
     const start = output.at;
     const after_vyanjana = (prev_items & KIND_MASK) === LIST_KIND_VYANJANA;
     is_written = after_vyanjana && (kind === LIST_KIND_MATRA || kind === LIST_KIND_SVARA);
     if (is_written) {
-      if (kind === LIST_KIND_SVARA) put_text(krama_text(to, matra));
-      else put_text(text);
+      put_text(kind === LIST_KIND_SVARA ? krama_text(to, matra) : text);
     } else if (
       ctx.include_inherent_vowel
         ? // the skipped halant is added when a vyanjana follows
@@ -194,17 +187,13 @@ export function join(
     }
     move_before_superscript(to, start, LIST_KIND_MATRA);
   }
-  if (
+  ctx.prev_items =
     ctx.typing_mode &&
     !has_next &&
     kind !== LIST_KIND_VYANJANA &&
     !ends_with_superscript &&
     !is_after_superscript(to)
-  ) {
-    clear_context(ctx);
-  } else {
-    ctx.prev_items = push_item(prev_items, kind, text === nuqta);
-    if (ctx.prev_count < MAX_PREV_ITEMS) ctx.prev_count++;
-  }
+      ? 0
+      : push_item(prev_items, kind, text === nuqta);
   return is_written;
 }

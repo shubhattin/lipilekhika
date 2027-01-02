@@ -4,7 +4,7 @@
  * superscript (க்² is ख्, கி⁴ is घि). So the superscript is read with the consonant before these.
  * (Going to it these are written before the superscript, see `move_before_superscript`.)
  */
-import { LIST_KIND_MATRA } from '../utils/get_script_data';
+import { KRAMA_HALANT_IDX, LIST_KIND_MATRA } from '../utils/get_script_data';
 import type { Ctx } from './context';
 import {
   cp_at,
@@ -13,6 +13,7 @@ import {
   is_superscript,
   is_vedic_svara,
   krama_kind,
+  krama_of_cp,
   next_text
 } from './helpers';
 
@@ -40,7 +41,7 @@ function match_with_later_superscript(ctx: Ctx, match_index: number): number {
   const { text, from, pos, skipped_superscript } = ctx;
   let index = pos;
   let sign_cp = cp_at(text, index);
-  if (sign_cp !== -1 && String.fromCodePoint(sign_cp) === from.halant) index += cp_width(sign_cp);
+  if (krama_of_cp(from, sign_cp) === KRAMA_HALANT_IDX) index += cp_width(sign_cp);
   else
     // Up to 2 mAtrA code points for split/two-part vowel signs (e.g. கொ⁴ = க + ெ + ா + ⁴)
     for (let i = 0; i < 2 && is_matra_cp(from, sign_cp); i++) {
@@ -80,19 +81,27 @@ function split_before_halant_matra(ctx: Ctx, matched_text: string): number {
   const { by_text, kramas } = from.map;
   const halant_back =
     matched_text.at(-1) === from.halant ? 1 : matched_text.at(-2) === from.halant ? 2 : 0;
-  // the longest text from the halant up to the superscript (after Vedic svaras)
-  let tail = matched_text.slice(-halant_back);
+  const tail = matched_text.slice(-halant_back);
   let end = ctx.pos;
+  // Ensure `tail` sits verbatim right before `ctx.pos` (no skipped superscript in between)
   if (
     halant_back === 0 ||
     matched_text.length <= halant_back ||
     text.substring(end - halant_back, end) !== tail
   )
     return -1;
-  while (!is_superscript(cp_at(text, end)) && by_text.has(tail + text[end])) tail += text[end++];
+  // Walk from the halant through the trie to the superscript (past any Vedic svaras)
+  let matra_idx = by_text.get(tail) ?? -1;
+  if (matra_idx === -1) return -1;
+  for (let cp = cp_at(text, end); !is_superscript(cp); cp = cp_at(text, end)) {
+    const next = next_text(from.map, matra_idx, cp);
+    if (next === -1) break;
+    matra_idx = next;
+    end += cp_width(cp);
+  }
   const superscript = cp_at(text, skip_vedic_svaras(text, end));
-  if (!is_superscript(superscript)) return -1;
-  const matra = kramas[by_text.get(tail + String.fromCharCode(superscript)) ?? -1];
+  const matra =
+    kramas[is_superscript(superscript) ? next_text(from.map, matra_idx, superscript) : -1];
   if (matra?.length !== 1 || krama_kind(from, matra[0]) !== LIST_KIND_MATRA) return -1;
   const head = by_text.get(matched_text.slice(0, -halant_back)) ?? -1;
   if (head !== -1) ctx.pos -= halant_back;

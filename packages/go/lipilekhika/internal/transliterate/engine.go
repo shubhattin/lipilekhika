@@ -65,8 +65,11 @@ type Config struct {
 	// the custom characters of the target script, if its keys are read
 	customs []scriptdata.CustomChar
 	// what joins the items: the halant (to a brahmic script), else the inherent vowel
-	joiner     *scriptdata.Krama
-	typingMode bool
+	joiner *scriptdata.Krama
+	// joiner differs from the default one baked into kramas[AfterVyanjana:]
+	hasCustomJoiner bool
+	kramas          *[scriptdata.KramasLen]scriptdata.Krama
+	typingMode      bool
 
 	UseNativeNumerals    bool
 	IncludeInherentVowel bool
@@ -82,9 +85,10 @@ type Config struct {
 func (c *Config) Init(from, to *scriptdata.ScriptData, typingMode bool) {
 	c.from, c.to, c.brahmic, c.readMap = from, to, to, &from.Map
 	c.UseNativeNumerals = true
-	c.joiner = &to.Kramas[scriptdata.KramaSchwa]
+	c.kramas = to.Kramas()
+	c.joiner = &c.kramas[scriptdata.KramaSchwa]
 	if to.IsBrahmic {
-		c.joiner = &to.Kramas[scriptdata.KramaHalant]
+		c.joiner = &c.kramas[scriptdata.KramaHalant]
 	}
 	switch {
 	case from.IsBrahmic && !to.IsBrahmic:
@@ -106,46 +110,43 @@ func (c *Config) readTypingChars() {
 	c.readMap, c.customs = &typingMap.Map, typingMap.Customs
 }
 
+// joinWithZWJ enables the `all_to_sinhala:use_conjunct_enabling_halant` option.
+func (c *Config) joinWithZWJ() {
+	joiner := scriptdata.NewKrama(c.to.Halant, string(zwj))
+	c.joiner = &joiner
+	c.hasCustomJoiner = true
+}
+
 // hasUsualLoop reports that readUsual can read the text
 func (c *Config) hasUsualLoop() bool {
-	return len(c.customRules) == 0 && c.preservedChars == nil && c.customs == nil && !c.from.IsTamilExt &&
+	return len(c.customRules) == 0 && c.preservedChars == nil && c.customs == nil &&
+		!c.hasCustomJoiner && !c.from.IsTamilExt &&
 		!(c.mode == modeOtherToBrahmic && c.IncludeInherentVowel)
 }
 
 // item is what is read at a position: a krama, or a text that is copied
 type item struct {
-	// the text read
-	text string
-	// its kind in the brahmic script of the pair
-	kind     scriptdata.ListKind
-	isHalant bool
-	// typing: longer keys start with this one, the context is kept while they can follow
-	hasNext bool
-	// nothing before it matters for what comes after it
-	endsContext bool
-	// what is written for it: the text, if it has no kramas
-	output string
-	kramas []int16
+	text        string
+	kind        scriptdata.ListKind // in the brahmic script of the pair
+	isHalant    bool
+	hasNext     bool // typing: longer keys start with this one
+	endsContext bool // nothing before it affects what comes after it
+	output      string
+	kramas      []int16
 }
 
-// checkpoint is where typing can resume: a place between two tokens of the input
+// checkpoint is a boundary between two input tokens where typing can resume.
 type checkpoint struct {
-	// position in the input
-	inPos int
-	// length of the output for the input before it, which is settled
-	outLen int
-	// the context there
-	prev prevItems
+	inPos  int
+	outLen int // settled output length before inPos
+	prev   prevItems
 }
 
-// Checkpoints are the two places where the next key can resume
+// Checkpoints holds the two places where the next key can resume in O(1).
 type Checkpoints struct {
-	// before the last token
 	beforeLast checkpoint
-	// after it, or the same as beforeLast if every key can change it
-	end checkpoint
-	// the entry of the map of the last token, nil for a character without one
-	lastEntry *scriptdata.Entry
+	end        checkpoint        // after the last token, or equal to beforeLast if any key can change it
+	lastEntry  *scriptdata.Entry // nil for a character without a map entry
 }
 
 // forText is the one for `text`, which goes on after `end`. The last token is only read again if the
@@ -203,11 +204,11 @@ func (r *Run) transliterate(text string) string {
 	}
 	for r.pos < len(text) {
 		if r.usual != nil && !r.isAfterSuperscript() {
-			if config.mode == modeNone {
-				r.readUsual()
-			} else {
-				r.readUsualJoined()
+			stateMask := uint32(0)
+			if config.mode != modeNone {
+				stateMask = scriptdata.AfterVyanjana
 			}
+			r.readUsual(stateMask)
 			if r.pos == len(text) {
 				break
 			}
@@ -287,8 +288,10 @@ func (r *Run) put(krama *scriptdata.Krama) {
 
 // putKrama writes the text of a krama of the target script, nothing if there is none (-1)
 func (r *Run) putKrama(index int16) {
-	krama := &r.Config.to.Kramas[uint16(index)%scriptdata.KramasLen]
-	if krama.Len <= scriptdata.WordLen {
+	if index < 0 {
+		return
+	}
+	if krama := &r.Config.kramas[uint8(index)]; krama.Len <= scriptdata.WordLen {
 		r.put(krama)
 	} else {
 		r.putText(r.Config.to.KramaTexts[index])
@@ -317,17 +320,21 @@ func (r *Run) moveBeforeSuperscript(start int, kind scriptdata.ListKind) {
 	if !endsWithSuperscript(r.out[:start]) {
 		return
 	}
-	item, halant, moved := r.out[start:], r.Config.to.Halant, 0
+	item, halant := r.out[start:], r.Config.to.Halant
 	last, _ := utf8.DecodeLastRune(item)
+	moved := 0
 	if strings.HasPrefix(string(item), halant) && (kind == kindMatra || len(item) == len(halant)) {
 		moved = len(halant)
 	} else if kind == kindMatra || isVedicSvara(last) {
 		moved = len(item)
+	} else {
+		return
 	}
 	_, size := utf8.DecodeLastRune(r.out[:start])
-	superscript := string(r.out[start-size : start])
+	var superscript [4]byte
+	copy(superscript[:size], r.out[start-size:start])
 	copy(r.out[start-size:], item[:moved])
-	copy(r.out[start-size+moved:], superscript)
+	copy(r.out[start-size+moved:], superscript[:size])
 }
 
 // needsJoiner reports that the last item is a vyanjana that still needs the inherent vowel or halant
@@ -346,41 +353,45 @@ func (r *Run) needsJoiner() bool {
 //
 // It returns true when the item was written here.
 func (r *Run) join(item *item) (isWritten bool) {
-	config, kind := &r.Config, item.kind
+	config := &r.Config
 	switch config.mode {
 	case modeNone:
 		return false
 	case modeTypingToOther:
-		kind = kindNone
+		if item.hasNext {
+			r.prev.push(kindNone, false)
+		} else {
+			r.prev.clear()
+		}
+		return false
 	}
+	kind := item.kind
 	// the syllable is complete, an `anya` after it starts with an empty context
 	if kind == kindAnya {
 		r.prev.clearIfSyllable()
 	}
 	isNuqta := item.text == config.brahmic.Nuqta
 	if config.mode == modeBrahmicToOther {
-		if kind != kindMatra && !item.isHalant && !isNuqta && r.needsJoiner() {
+		if kind != kindMatra && !item.isHalant && !isNuqta && r.prev.endsWithVyanjana() {
 			r.put(config.joiner)
 		}
-	} else if config.mode == modeOtherToBrahmic {
+	} else {
 		start, afterVyanjana := len(r.out), r.prev.lastIsVyanjana()
-		// default transliteration behavior (without schwa deletion)
-		owesHalant := afterVyanjana && !item.isHalant
-		if config.IncludeInherentVowel {
-			// the skipped halant is added when a vyanjana follows
-			owesHalant = kind == kindVyanjana && r.prev.endsWithVyanjana()
-		}
 		isWritten = afterVyanjana && (kind == kindSvara || kind == kindMatra)
 		switch {
 		case isWritten && kind == kindSvara:
-			svara := int16(-1)
-			if len(item.kramas) > 0 {
-				svara = item.kramas[0]
+			if len(item.kramas) > 0 && item.kramas[0] >= 0 {
+				r.putKrama(int16(config.kramas[scriptdata.AfterVyanjana|int(uint8(item.kramas[0]))].Written))
 			}
-			r.putKrama(int16(config.to.Kramas[uint16(svara)%scriptdata.KramasLen].AfterVyanjana))
 		case isWritten:
 			r.putText(item.text)
-		case owesHalant:
+		case config.IncludeInherentVowel:
+			// the skipped halant is added when a vyanjana follows
+			if kind == kindVyanjana && r.prev.endsWithVyanjana() {
+				r.put(config.joiner)
+			}
+		case afterVyanjana && !item.isHalant:
+			// default transliteration behavior (without schwa deletion)
 			r.put(config.joiner)
 		}
 		if config.to.IsTamilExt {
@@ -388,7 +399,7 @@ func (r *Run) join(item *item) (isWritten bool) {
 		}
 	}
 	if config.typingMode && !item.hasNext && kind != kindVyanjana && !r.isAfterSuperscript() &&
-		!(config.to.IsTamilExt && item.endsWithSuperscript(config.to)) {
+		!(config.to.IsTamilExt && item.endsWithSuperscript(config.kramas)) {
 		r.prev.clear()
 	} else {
 		// (Typing: the context is also kept after a superscript, so that a Vedic svara typed next goes
@@ -398,8 +409,12 @@ func (r *Run) join(item *item) (isWritten bool) {
 	return isWritten
 }
 
-func (i *item) endsWithSuperscript(to *scriptdata.ScriptData) bool {
-	return len(i.kramas) > 0 && to.Kramas[uint16(i.kramas[len(i.kramas)-1])%scriptdata.KramasLen].EndsWithSuperscript
+func (i *item) endsWithSuperscript(kramas *[scriptdata.KramasLen]scriptdata.Krama) bool {
+	if len(i.kramas) == 0 {
+		return false
+	}
+	last := i.kramas[len(i.kramas)-1]
+	return last >= 0 && kramas[last].EndsWithSuperscript
 }
 
 // write writes an item, which was read from `start` on
@@ -500,7 +515,11 @@ func (r *Run) read(item *item) bool {
 	} else {
 		// Step 2: Search for it in the krama texts
 		krama := int16(-1)
-		if !isKeptDigit {
+		switch {
+		case isKeptDigit || first >= scriptdata.SkipCharTag:
+		case first >= scriptdata.DirectKramaFlag:
+			krama = int16(first &^ scriptdata.DirectKramaFlag)
+		default:
 			krama = from.KramaOfChar(ch)
 		}
 		item.text = r.text[start : start+size]
@@ -529,7 +548,7 @@ func (r *Run) read(item *item) bool {
 }
 
 // oneKrama[i:i+1] is the list of one krama
-var oneKrama = func() (kramas [scriptdata.KramasLen]int16) {
+var oneKrama = func() (kramas [128]int16) {
 	for i := range kramas {
 		kramas[i] = int16(i)
 	}
@@ -552,96 +571,66 @@ func (r *Run) finish() {
 // texts of 8 bytes
 const room = 32
 
-// readUsual reads the usual characters from `pos` on, up to one that is left to step (or to the end of
-// the output, which is made longer in the next call). No item depends on the one before.
+// readUsual reads the usual characters from `pos` on, up to one that is left to step (or until the
+// output buffer needs to grow).
 //
-// The text is read and the output is written with pointers: with the slices and their bounds checks there
-// are not enough registers for the loop.
-func (r *Run) readUsual() {
+// `stateMask` is 0 when no inter-character joiner context is needed (modeNone), or AfterVyanjana when
+// post-vyanjana forms are selected from the upper half of kramas (`AfterVyanjana..`).
+// The text is read and written with pointers so the hot loop stays in registers without slice bounds checks.
+func (r *Run) readUsual(stateMask uint32) {
 	r.out = slices.Grow(r.out, room)
 	text, pos, at, lastAt := r.text, r.pos, len(r.out), cap(r.out)-room
 	in, out := unsafe.Pointer(unsafe.StringData(text)), unsafe.Pointer(unsafe.SliceData(r.out))
-	table, kramas, slow := r.usual, r.Config.to.Kramas, r.usualSlow
+	table, kramas, slow := r.usual, r.Config.kramas, r.usualSlow
+	state := uint32(0)
+	if stateMask != 0 && r.needsJoiner() {
+		state = scriptdata.AfterVyanjana
+	}
 	index, size := usualChar(load(text, in, pos), table.Block)
 	for at <= lastAt {
 		item, end := table.Items[index%scriptdata.UsualItemsLen], pos+size
 		next, nextSize := usualChar(load(text, in, end), table.Block)
 		if isUnusual(item, next, slow) {
-			break
-		}
-		krama := &kramas[item>>scriptdata.UsualKramaShift%scriptdata.KramasLen]
-		if krama.Len > scriptdata.WordLen {
-			break
-		}
-		pos = end
-		if item&scriptdata.UsualCopy != 0 {
-			storeAt(out, at, uint64(index))
-			at++
-		} else {
-			storeAt(out, at, krama.Word)
-			at += int(krama.Len)
-			if krama.EndsWithSuperscript {
+			if stateMask == 0 {
 				break
 			}
-		}
-		index, size = next, nextSize
-	}
-	r.pos, r.out = pos, r.out[:at]
-}
-
-// readUsualJoined is readUsual with the joiner after a vyanjana (the inherent vowel or the halant, see
-// join)
-func (r *Run) readUsualJoined() {
-	r.out = slices.Grow(r.out, room)
-	text, pos, at, lastAt := r.text, r.pos, len(r.out), cap(r.out)-room
-	in, out := unsafe.Pointer(unsafe.StringData(text)), unsafe.Pointer(unsafe.SliceData(r.out))
-	table, kramas, slow := r.usual, r.Config.to.Kramas, r.usualSlow
-	toBrahmic := r.Config.to.IsBrahmic
-	joiner, joinerLen, afterVyanjana := r.Config.joiner.Word, int(r.Config.joiner.Len), uint32(0)
-	if r.needsJoiner() {
-		afterVyanjana = 1
-	}
-	index, size := usualChar(load(text, in, pos), table.Block)
-	for at <= lastAt {
-		item, end := table.Items[index%scriptdata.UsualItemsLen], pos+size
-		next, nextSize := usualChar(load(text, in, end), table.Block)
-		if isUnusual(item, next, slow) {
 			if item, end = r.followUsual(pos); item&slow != 0 {
 				break
 			}
 			next, nextSize = usualChar(load(text, in, end), table.Block)
 		}
-		// (there is no branch to mispredict on what depends on the item before: a svara after a vyanjana is
-		// its mAtrA, and the joiner is always stored, only its length depends on the condition)
-		i := item >> scriptdata.UsualKramaShift & 0xff
-		if toBrahmic {
-			i ^= (i ^ uint32(kramas[i%scriptdata.KramasLen].AfterVyanjana)) & -(afterVyanjana & (item >> 29))
-		}
-		krama := &kramas[i%scriptdata.KramasLen]
-		if krama.Len > scriptdata.WordLen {
-			break
-		}
-		storeAt(out, at, joiner)
-		at += joinerLen & -int(afterVyanjana&(item>>24))
-		afterVyanjana = item >> 25 & 1
-		pos = end
-		if item&scriptdata.UsualCopy != 0 {
-			storeAt(out, at, uint64(index))
-			at++
-		} else {
-			storeAt(out, at, krama.Word)
-			at += int(krama.Len)
-			if krama.EndsWithSuperscript {
+		krama := &kramas[(state|item>>scriptdata.UsualKramaShift&0xff)%scriptdata.KramasLen]
+		if krama.UsualLen == scriptdata.NotUsual {
+			written := &kramas[krama.Written]
+			if written.Len > scriptdata.WordLen {
 				break
 			}
+			if stateMask != 0 && krama.HasJoiner {
+				storeAt(out, at, r.Config.joiner.Word)
+				at += int(r.Config.joiner.Len)
+			}
+			storeAt(out, at, written.Word)
+			at += int(written.Len)
+			state = item >> scriptdata.UsualKramaShift & stateMask
+			pos = end
+			if written.EndsWithSuperscript {
+				break
+			}
+		} else {
+			storeAt(out, at, krama.Word)
+			at += int(krama.UsualLen)
+			state = item >> scriptdata.UsualKramaShift & stateMask
+			pos = end
 		}
 		index, size = next, nextSize
 	}
 	if pos != r.pos {
 		r.pos, r.out = pos, r.out[:at]
-		r.prev.clear()
-		if afterVyanjana != 0 {
-			r.prev.push(kindVyanjana, false)
+		if stateMask != 0 {
+			r.prev.clear()
+			if state != 0 {
+				r.prev.push(kindVyanjana, false)
+			}
 		}
 	}
 }
@@ -668,16 +657,19 @@ func (r *Run) followUsual(pos int) (uint32, int) {
 	return entry.Usual, pos
 }
 
-// isUnusual reports that the character with the index `next` can make a longer text with the one of
-// `item`, or that `item` is one for step (`slow`)
+// isUnusual reports whether `next` can continue `item` or `item` must fall back to step.
+// Branchless trick: UsualNoIndex is 1<<8 (256), so `next<<18 & UsualNextNoIndex` is 1<<26 iff
+// `next == UsualNoIndex`, testing slow/digit and out-of-block continuations in one mask.
 func isUnusual(item, next, slow uint32) bool {
 	return next == item&scriptdata.UsualNext0Mask ||
 		next == item>>scriptdata.UsualNext1Shift&0xff ||
 		item&(slow|next<<18&scriptdata.UsualNextNoIndex) != 0
 }
 
-// usualChar is the index in scriptdata.UsualChars.Items of the character which starts with the bytes `c`,
-// and its length (not used without an index)
+// usualChar classifies a little-endian 4-byte UTF-8 load `c` into its index in UsualChars.Items.
+// For a 3-byte BMP Brahmic block (`blockID = cp >> 7`), `b1` bit 0 holds bit 6 of `cp` (`c>>2&0x40`)
+// and `b2` bits 0..5 hold bits 0..5 of `cp` (`c>>16&0x3f`); `UsualBlockMask` (`0xc0feff`) validates
+// all fixed header and continuation bits (including invalid-UTF-8 detection on Go strings).
 func usualChar(c, block uint32) (index uint32, size int) {
 	if c&scriptdata.UsualBlockMask == block {
 		return 0x80 | c>>2&0x40 | c>>16&0x3f, 3

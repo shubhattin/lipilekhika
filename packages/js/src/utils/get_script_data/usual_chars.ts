@@ -49,10 +49,8 @@ export const index_of = (cp: number, block_id: number): number =>
 // `transliterate_usual` breaks if `next === 0`, so a NUL in input never falsely matches an empty
 // continuation slot.
 export const NEXT_1_SHIFT = 8;
-/** The krama that is written */
 export const KRAMA_SHIFT = 16;
-/** Not a vowel (sign) or halant that goes with a vyanjana before it: that one takes its joiner (the
- * inherent vowel to an `other` script, the halant to a brahmic one) */
+/** Not a vowel (sign) or halant that goes with a vyanjana before it: takes its joiner */
 export const TAKES_JOINER = 1 << 24;
 export const IS_VYANJANA = 1 << 25;
 /** A character without an index (`NO_INDEX = 256`) can continue this entry (e.g. a combining mark
@@ -62,13 +60,10 @@ export const IS_VYANJANA = 1 << 25;
  * `1 << 26` iff `next_index === NO_INDEX`, and `0` for every indexed char `0..=255`. That lets
  * `transliterate_usual` test `SLOW`, `IS_ASCII_DIGIT`, and `NEXT_NO_INDEX` in a single bitmask. */
 export const NEXT_NO_INDEX = 1 << 26;
-/** An ASCII digit (kept as it is when the native numerals are off) */
 export const IS_ASCII_DIGIT = 1 << 27;
-/** Copied as it is, there is no krama */
 export const COPY = 1 << 28;
 /** From an `other` script: a svara, after a vyanjana it is its mAtrA */
 export const IS_VOWEL_KEY = 1 << 29;
-/** Everything else, see above */
 export const SLOW = 1 << 30;
 
 const build = (script_data: ScriptData): UsualChars => {

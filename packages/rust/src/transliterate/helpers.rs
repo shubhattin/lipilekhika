@@ -72,13 +72,13 @@ impl PrevItems {
 }
 
 /// A Tamil-Extended superscript number: ² ³ ⁴
-pub fn is_superscript(c: Option<char>) -> bool {
-    matches!(c, Some('²' | '³' | '⁴'))
+pub fn is_superscript(c: char) -> bool {
+    matches!(c, '²' | '³' | '⁴')
 }
 
-/// ॒ ॑ ᳚ ᳛
-pub fn is_vedic_svara(c: Option<char>) -> bool {
-    matches!(c, Some('\u{0952}' | '\u{0951}' | '\u{1CDA}' | '\u{1CDB}'))
+/// A Vedic accent mark: ॒ ॑ ᳚ ᳛
+pub fn is_vedic_svara(c: char) -> bool {
+    matches!(c, '\u{0952}' | '\u{0951}' | '\u{1CDA}' | '\u{1CDB}')
 }
 
 /// What a key is typed as: the keys of the Vedic svaras in Tamil-Extended.

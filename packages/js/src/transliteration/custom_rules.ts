@@ -1,27 +1,21 @@
 import type { ScriptData } from '../utils/get_script_data';
 import { prev_index } from '../utils/get_script_data/char_table';
 import type { Ctx } from './context';
-import { cp_at, find_krama, krama_text, ZWJ, ZWNJ } from './helpers';
+import { cp_at, find_krama, krama_of_cp, krama_text, ZWJ, ZWNJ } from './helpers';
 import { last_piece, output, put_text } from './output_buffer';
 
 /** The krama of the character of the input at `index`, `-1` if none */
-const krama_at = (ctx: Ctx, index: number): number =>
-  index < 0 || index >= ctx.text.length
-    ? -1
-    : find_krama(ctx.from, String.fromCodePoint(cp_at(ctx.text, index)));
+const krama_at = (ctx: Ctx, index: number): number => krama_of_cp(ctx.from, cp_at(ctx.text, index));
 
 /**
- * Rolls back the last `count` emitted pieces in `output.units` and writes `texts` in their place.
+ * Rolls back the last `count` emitted pieces in `output.units` and writes `krama` in their place.
  * (`output.pieces` records the starting UTF-16 offset of each emitted piece so rollback works
  * regardless of each piece's UTF-16 length.)
  */
-function replace_last_pieces(count: number, texts: string[]) {
+function replace_last_pieces(count: number, krama: readonly number[], to: ScriptData) {
   output.at = output.pieces!.splice(-count)[0] ?? output.at;
-  texts.forEach(put_text);
+  for (const k of krama) put_text(krama_text(to, k));
 }
-
-const texts_of = (krama: readonly number[], script_data: ScriptData): string[] =>
-  krama.map((krama_index) => krama_text(script_data, krama_index));
 
 /**
  * Whether `prev` (krama indexes) is what was read before the end of the match.
@@ -36,14 +30,17 @@ function was_read(
   match_krama: readonly number[],
   match_start: number
 ): boolean {
-  const from_match = match_krama.filter((krama_index) => krama_index >= 0);
-  let index = match_start;
-  return [...prev].reverse().every((expected) => {
-    if (from_match.length > 0) return from_match.pop() === expected;
+  let i = prev.length - 1;
+  for (let m = match_krama.length - 1; m >= 0 && i >= 0; m--) {
+    if (match_krama[m] < 0) continue;
+    if (match_krama[m] !== prev[i--]) return false;
+  }
+  for (let index = match_start; i >= 0; i--) {
     // step back by characters, not UTF-16 units (non-BMP scripts like Brahmi)
     index = prev_index(ctx.text, index);
-    return krama_at(ctx, index) === expected;
-  });
+    if (krama_at(ctx, index) !== prev[i]) return false;
+  }
+  return true;
 }
 
 /**
@@ -67,18 +64,17 @@ export function apply_custom_rules(
         rule.following.includes(next_in_match ?? krama_at(ctx, pos)) &&
         was_read(ctx, rule.prev, match_krama, match_start)
       )
-        replace_last_pieces(rule.prev.length, texts_of(rule.replace_with, to));
+        replace_last_pieces(rule.prev.length, rule.replace_with, to);
       continue;
     }
     // a joiner is not added next to one already in the text (the Sinhala conjunct ZWJ before a
     // ZWJ, or before a ZWNJ asking for no conjunct)
     if (rule.replace_text?.endsWith(ZWJ) && (next_char === ZWJ || next_char === ZWNJ)) continue;
     const piece = last_piece();
-    if (piece !== '' && rule.to_replace.includes(find_krama(to, piece)))
-      replace_last_pieces(
-        1,
-        // (a text is not krama specific for a certain script)
-        rule.replace_text ? [rule.replace_text] : texts_of(rule.replace_with, to)
-      );
+    if (piece !== '' && rule.to_replace.includes(find_krama(to, piece))) {
+      // (`replace_text` takes precedence over `replace_with` when present)
+      replace_last_pieces(1, rule.replace_text ? [] : rule.replace_with, to);
+      if (rule.replace_text) put_text(rule.replace_text);
+    }
   }
 }

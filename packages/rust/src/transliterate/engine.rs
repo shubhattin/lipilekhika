@@ -85,6 +85,11 @@ impl<'a, E: Encoding, const TYPING: bool> Config<'a, E, TYPING> {
             _ => Mode::None,
         };
         let kramas = E::kramas(to);
+        let joiner_idx = if to.is_brahmic {
+            KRAMA_HALANT
+        } else {
+            KRAMA_SCHWA
+        };
         let mut config = Config {
             from,
             to,
@@ -97,11 +102,7 @@ impl<'a, E: Encoding, const TYPING: bool> Config<'a, E, TYPING> {
             is_to_tamil_ext: to.script == ScriptListEnum::TamilExtended,
             map: &from.map,
             customs: None,
-            joiner: kramas[if to.is_brahmic {
-                KRAMA_HALANT
-            } else {
-                KRAMA_SCHWA
-            } as usize],
+            joiner: kramas[joiner_idx as usize],
             has_custom_joiner: false,
             kramas,
             use_native_numerals: true,
@@ -118,8 +119,7 @@ impl<'a, E: Encoding, const TYPING: bool> Config<'a, E, TYPING> {
 
     /// The joiner is written like a krama of at most `TEXT_UNITS`, without a check for it
     fn check_joiner(&self) {
-        let len = usize::from(self.joiner.len);
-        assert!(len <= TEXT_UNITS, "the joiner has {len} units");
+        assert!(usize::from(self.joiner.len) <= TEXT_UNITS);
     }
 
     /// The keys of the target script are read
@@ -160,28 +160,25 @@ impl<'a, E: Encoding, const TYPING: bool> Config<'a, E, TYPING> {
 /// What is read at a position: a krama, or a text that is copied
 #[derive(Debug, Clone, Copy, Default)]
 struct Item<'a> {
-    /// The text read
     text: &'a str,
-    /// Its kind in the brahmic script of the pair
+    /// Kind in the brahmic script of the pair
     kind: ListKind,
     is_halant: bool,
-    /// Typing: longer keys start with this one, the context is kept while they can follow
+    /// Typing: longer keys start with this one, so context stays live while they can follow
     has_next: bool,
-    /// Nothing before it matters for what comes after it
+    /// Nothing before this item affects what comes after it
     ends_context: bool,
-    /// What is written for it: the text, if it has no kramas
+    /// Literal output text when `kramas` is empty
     output: &'a str,
     kramas: &'a [i16],
 }
 
-/// Where typing can resume: a place between two tokens of the input
+/// Where typing can resume: a boundary between two input tokens
 #[derive(Debug, Clone, Copy, Default)]
 struct Checkpoint {
-    /// position in the input
     in_pos: usize,
-    /// length of the output for the input before it, which is settled
+    /// Settled output length before `in_pos`
     out_len: usize,
-    /// the context there
     prev: PrevItems,
 }
 
@@ -196,11 +193,9 @@ struct Checkpoint {
 ///   `k` settled and only reading `a` with `prev = Vyanjana` (turning `क्` into `क`).
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Checkpoints {
-    /// before the last token
     before_last: Checkpoint,
-    /// after it, or the same as `before_last` if every key can change it
+    /// After the last token, or equal to `before_last` if every key can change it
     end: Checkpoint,
-    /// The entry of the map of the last token
     last_entry: Option<usize>,
 }
 
@@ -220,27 +215,22 @@ impl Checkpoints {
     }
 }
 
-/// A pass over an input
 pub(crate) struct Run<'a, E: Encoding, const TYPING: bool> {
     pub(super) config: &'a Config<'a, E, TYPING>,
     pub(super) text: &'a E::Text,
-    /// The unit of `text` that is read next
     pub(super) pos: usize,
     pub(super) out: Vec<E::Unit>,
-    /// Where each text written starts, only kept when there are custom rules (which replace the
-    /// last ones)
+    /// Start offsets in `out` of each emitted piece (populated only when custom rules are active)
     pub(super) pieces: Vec<usize>,
-    /// The last items read. The kinds are the ones of the brahmic script of the pair (in both
-    /// directions), the texts were the ones of the input.
+    /// Packed history of the last items read (kinds are from the brahmic script of the pair)
     pub(super) prev: PrevItems,
-    /// The entry of the map that was read last, `None` for a character without one
     last_entry: Option<usize>,
-    /// Typing: the text starts inside a word, whose start is not in the context any more
+    /// Typing: `text` begins mid-word (prior letters are no longer in the context)
     pub(super) starts_in_word: bool,
-    /// Typing: ॐ at the end of the text was split (`split_om`)
+    /// Typing: ॐ at the end of `text` was split (`split_om`)
     pub(super) is_om_split_at_end: bool,
-    /// From Tamil-Extended: the superscript that was read with the match before it (the halant,
-    /// mAtrA or Vedic svaras in between are read next), it is skipped
+    /// From Tamil-Extended: position of a superscript already consumed with an earlier consonant
+    /// across intervening halant/mAtrA/Vedic svaras, skipped when `pos` reaches it
     pub(super) skipped_superscript: Option<usize>,
 }
 
@@ -256,6 +246,9 @@ impl<'a, E: Encoding> Run<'a, E, false> {
                     run.read_usual::<false>();
                 } else {
                     run.read_usual::<true>();
+                }
+                if run.pos == len {
+                    break;
                 }
             }
             run.step();
@@ -374,7 +367,7 @@ impl<'a, E: Encoding, const TYPING: bool> Run<'a, E, TYPING> {
     /// next goes before it
     #[inline(always)]
     fn is_after_superscript(&self) -> bool {
-        self.config.is_to_tamil_ext && is_superscript(E::last_char(&self.out))
+        self.config.is_to_tamil_ext && E::last_char(&self.out).is_some_and(is_superscript)
     }
 
     /// To Tamil-Extended, after an item was written from `start` on: if a superscript is before it,
@@ -383,20 +376,19 @@ impl<'a, E: Encoding, const TYPING: bool> Run<'a, E, TYPING> {
     #[inline(never)]
     fn move_before_superscript(&mut self, start: usize, kind: ListKind) {
         let (before, item) = self.out.split_at(start);
-        let superscript = E::last_char(before);
-        if !is_superscript(superscript) {
+        let Some(superscript) = E::last_char(before).filter(|&c| is_superscript(c)) else {
             return;
-        }
-        let superscript_at = start - superscript.map_or(0, E::char_len);
+        };
         let halant = &self.config.joiner.units[..usize::from(self.config.joiner.len)];
         let is_matra = kind == ListKind::Matra;
         let moved = if item.starts_with(halant) && (is_matra || item.len() == halant.len()) {
             halant.len()
-        } else if is_matra || is_vedic_svara(E::last_char(item)) {
+        } else if is_matra || E::last_char(item).is_some_and(is_vedic_svara) {
             item.len()
         } else {
-            0
+            return;
         };
+        let superscript_at = start - E::char_len(superscript);
         self.out[superscript_at..start + moved].rotate_left(start - superscript_at);
     }
 
@@ -419,59 +411,71 @@ impl<'a, E: Encoding, const TYPING: bool> Run<'a, E, TYPING> {
     #[inline(always)]
     fn join(&mut self, item: &Item) -> bool {
         let config = self.config;
-        if config.mode == Mode::None {
-            return false;
+        match config.mode {
+            Mode::None => return false,
+            Mode::TypingToOther => {
+                if item.has_next {
+                    self.prev.push(ListKind::None, false);
+                } else {
+                    self.prev.clear();
+                }
+                return false;
+            }
+            Mode::BrahmicToOther | Mode::OtherToBrahmic => {}
         }
-        let kind = match config.mode {
-            Mode::TypingToOther => ListKind::None,
-            _ => item.kind,
-        };
-        // the syllable is complete, an `anya` after it starts with an empty context
+        let kind = item.kind;
         if kind == ListKind::Anya {
+            // The syllable is complete, so an `anya` starts with an empty context.
             self.prev.clear_if_syllable();
         }
         let is_nuqta = item.text == config.brahmic.nuqta;
         let mut is_written = false;
         if config.mode == Mode::BrahmicToOther {
-            if kind != ListKind::Matra && !item.is_halant && !is_nuqta && self.needs_joiner() {
+            if kind != ListKind::Matra
+                && !item.is_halant
+                && !is_nuqta
+                && self.prev.ends_with_vyanjana()
+            {
                 self.put(&config.joiner);
             }
-        } else if config.mode == Mode::OtherToBrahmic {
+        } else {
             let start = self.out.len();
             let after_vyanjana = self.prev.last_is_vyanjana();
-            let owes_halant = if config.include_inherent_vowel {
-                // the skipped halant is added when a vyanjana follows
-                kind == ListKind::Vyanjana && self.prev.ends_with_vyanjana()
-            } else {
-                // default transliteration behavior (without schwa deletion)
-                after_vyanjana && !item.is_halant
-            };
             is_written = after_vyanjana && matches!(kind, ListKind::Svara | ListKind::Matra);
             if is_written && kind == ListKind::Svara {
-                let svara = item.kramas.first().map_or(-1, |&krama| krama);
-                if let Ok(svara) = usize::try_from(svara) {
-                    let matra = config.kramas[usual::AFTER_VYANJANA + svara].written;
+                if let Some(&svara) = item.kramas.first()
+                    && svara >= 0
+                {
+                    let matra = config.kramas[usual::AFTER_VYANJANA + svara as usize].written;
                     self.put_krama(matra.into());
                 }
             } else if is_written {
                 self.put_text(item.text);
-            } else if owes_halant {
+            } else if if config.include_inherent_vowel {
+                // The skipped halant is added when a vyanjana follows.
+                kind == ListKind::Vyanjana && self.prev.ends_with_vyanjana()
+            } else {
+                after_vyanjana && !item.is_halant
+            } {
                 self.put(&config.joiner);
             }
             if config.is_to_tamil_ext {
                 self.move_before_superscript(start, ListKind::Matra);
             }
         }
-        // Typing: the context is also kept after a superscript, so that a Vedic svara typed next
-        // goes before it (eg `RR` -> `ரூ²`)
-        let last = item
-            .kramas
-            .last()
-            .and_then(|&krama| config.kramas.get(krama as usize));
+        // Typing: also keep context after a superscript so a following Vedic svara moves before it
+        // (eg `RR` -> `ரூ²`).
+        let ends_with_superscript = TYPING
+            && config.is_to_tamil_ext
+            && item
+                .kramas
+                .last()
+                .and_then(|&k| config.kramas.get(k as usize))
+                .is_some_and(|k| k.ends_with_superscript);
         if TYPING
             && !item.has_next
             && kind != ListKind::Vyanjana
-            && !last.is_some_and(|krama| krama.ends_with_superscript)
+            && !ends_with_superscript
             && !self.is_after_superscript()
         {
             self.prev.clear();
@@ -591,7 +595,9 @@ impl<'a, E: Encoding, const TYPING: bool> Run<'a, E, TYPING> {
                 ..Item::default()
             }
         } else {
-            // Step 2: Search for it in the krama texts
+            // Step 2: Search for it in the krama texts.
+            // (`SKIP_CHAR_TAG` = 0xFFFE and `EMPTY` = 0xFFFF mask to 0x7FFE/0x7FFF, which
+            // `one_krama` maps to `&[]`.)
             let krama = match first_index {
                 _ if is_kept_digit => -1,
                 0..DIRECT_KRAMA_FLAG => from.krama_of_char(c),
@@ -751,16 +757,11 @@ impl<'a, E: Encoding, const TYPING: bool> Run<'a, E, TYPING> {
                 }
                 if krama.usual_len == NOT_USUAL {
                     cold();
-                    let after_vyanjana = HAS_CONTEXT && state != 0;
-                    let written = &kramas[if after_vyanjana {
-                        krama.written.into()
-                    } else {
-                        index
-                    }];
+                    let written = &kramas[usize::from(krama.written)];
                     if usize::from(written.len) > TEXT_UNITS {
                         break;
                     }
-                    if after_vyanjana && krama.has_joiner {
+                    if HAS_CONTEXT && krama.has_joiner {
                         put_units(at, config.joiner.units);
                         at = at.add(config.joiner.len.into());
                     }

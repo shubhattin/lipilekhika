@@ -9,6 +9,7 @@ package scriptdata
 // each.
 
 import (
+	"maps"
 	"slices"
 	"sort"
 	"strconv"
@@ -66,21 +67,28 @@ func kindOfNumber(text string) ListKind { return ListKind(max(number(text), 0)) 
 
 // kindOfKramas is the kind of a text which is read as `kramas`
 func kindOfKramas(kramas []int16) ListKind {
-	var kinds []ListKind
+	first, last, count := ListKindNone, ListKindNone, 0
+	hasMatra, hasVyanjana, hasNone := false, false, false
 	for _, krama := range kramas {
-		if krama != -1 {
-			kinds = append(kinds, KindOfKrama(krama))
+		if krama == -1 {
+			continue
 		}
+		kind := KindOfKrama(krama)
+		if count == 0 {
+			first = kind
+		}
+		last, count = kind, count+1
+		hasMatra = hasMatra || kind == ListKindMatra
+		hasVyanjana = hasVyanjana || kind == ListKindVyanjana
+		hasNone = hasNone || kind == ListKindNone
 	}
 	switch {
-	case len(kinds) == 0:
-		return ListKindNone
-	case slices.Contains(kinds, ListKindMatra) && slices.Contains(kinds, ListKindVyanjana):
+	case hasMatra && hasVyanjana:
 		return ListKindAnya
-	case slices.Contains(kinds, ListKindNone):
-		return kinds[len(kinds)-1]
+	case hasNone:
+		return last
 	}
-	return kinds[0]
+	return first
 }
 
 func singleRune(text string) (rune, bool) {
@@ -158,10 +166,9 @@ func firstIndexes(kramaTexts []string) map[string]int16 {
 	return indexes
 }
 
-// newMap makes the map of the entries. `kramaTexts` are of the script that the texts are in (Normal for
-// the keys of a typing map).
-func newMap(byText map[string]Entry, kramaTexts []string, block uint32) Map {
-	kramas := firstIndexes(kramaTexts)
+// newMap makes the map of the entries. `kramaTexts` and `kramas` are of the script that the texts
+// are in (Normal for the keys of a typing map).
+func newMap(byText map[string]Entry, kramaTexts []string, kramas map[string]int16, block uint32) Map {
 	entries := make([]Entry, 0, len(byText))
 	for _, entry := range byText {
 		entries = append(entries, entry)
@@ -218,12 +225,14 @@ func readScript(index int) *ScriptData {
 		IsBrahmic:         flags != "0",
 		DeadConsonantSign: -1,
 		KramaTexts:        strings.Split(decode(f[3], block), ","),
-		Kramas:            &[KramasLen]Krama{},
 		typingMap:         number(f[2]),
 	}
 	s.IsTamilExt = s.ScriptName == "Tamil-Extended"
 	if s.IsBrahmic {
 		s.Halant, s.Nuqta = s.KramaTexts[KramaHalant], s.KramaTexts[kramaNuqta]
+		s.Joiner = s.Halant
+	} else {
+		s.Joiner = s.KramaTexts[KramaSchwa]
 	}
 
 	entries := map[string]Entry{}
@@ -248,7 +257,7 @@ func readScript(index int) *ScriptData {
 		}
 	}
 	// ...and the starts of longer texts
-	for _, text := range sortedKeys(entries) {
+	for _, text := range slices.Collect(maps.Keys(entries)) {
 		for head, _ := withoutLast(text); head != ""; head, _ = withoutLast(head) {
 			add(head)
 		}
@@ -257,7 +266,7 @@ func readScript(index int) *ScriptData {
 	if block == 0 {
 		block = defaultBlock
 	}
-	s.Map = newMap(entries, s.KramaTexts, uint32(block))
+	s.Map = newMap(entries, s.KramaTexts, kramas, uint32(block))
 	s.kramaChars = newCharIndexTable(uint32(block))
 	for i, text := range s.KramaTexts {
 		if r, ok := singleRune(text); ok {
@@ -267,28 +276,7 @@ func readScript(index int) *ScriptData {
 	if s.IsBrahmic {
 		s.DeadConsonantSign = slices.IndexFunc(s.Map.Entries, s.isDeadConsonantSign)
 	}
-	for i := range s.Kramas {
-		krama := NewKrama(s.KramaText(int16(i)))
-		krama.AfterVyanjana = uint8(i)
-		if s.KramaKind(int16(i)) == ListKindSvara {
-			krama.AfterVyanjana++
-			// (a short and a long vowel written the same have the mAtrA of the short one)
-			if i >= 3 && s.KramaTexts[i] == s.KramaTexts[i-2] {
-				krama.AfterVyanjana -= 2
-			}
-		}
-		s.Kramas[i] = krama
-	}
 	return s
-}
-
-func sortedKeys(entries map[string]Entry) []string {
-	keys := make([]string, 0, len(entries))
-	for text := range entries {
-		keys = append(keys, text)
-	}
-	sort.Strings(keys)
-	return keys
 }
 
 func (s *ScriptData) isDeadConsonantSign(e Entry) bool {
@@ -318,7 +306,8 @@ func readTypingMap(index int) *TypingMap {
 			t.Customs = append(t.Customs, CustomChar{Text: f[0], Key: number(f[1]), Kind: kindOfNumber(f[2])})
 		}
 	}
-	t.Map = newMap(entries, scriptOf(slices.Index(scriptList.Scripts, "Normal")).KramaTexts, defaultBlock)
+	normalTexts := scriptOf(slices.Index(scriptList.Scripts, "Normal")).KramaTexts
+	t.Map = newMap(entries, normalTexts, firstIndexes(normalTexts), defaultBlock)
 	return t
 }
 

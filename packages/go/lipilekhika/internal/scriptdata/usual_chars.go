@@ -17,20 +17,14 @@ const (
 	// the map), 0 none. (0 is the index of NUL, which is always UsualSlow.)
 	UsualNext0Mask  = 0xff
 	UsualNext1Shift = 8
-	// The krama that is written
+	// Bits 16..24: the krama to write (0..116, or FirstCopied + ASCII code for copied ASCII)
 	UsualKramaShift = 16
-	// Not a vowel (sign) or halant that goes with a vyanjana before it: that one takes its joiner (the
-	// inherent vowel to an `other` script, the halant to a brahmic one)
-	UsualTakesJoiner = 1 << 24
-	UsualIsVyanjana  = 1 << 25
+	// Bit 24: this item is a vyanjana (shifted right by UsualKramaShift, yields AfterVyanjana)
+	UsualIsVyanjana = AfterVyanjana << UsualKramaShift
 	// A character without an index can continue this one. The bit is UsualNoIndex << 18.
 	UsualNextNoIndex = 1 << 26
-	// An ASCII digit (kept as it is when the native numerals are off)
+	// An ASCII digit (kept as it is when native numerals are off)
 	UsualIsASCIIDigit = 1 << 27
-	// An ASCII character that is copied as it is, there is no krama
-	UsualCopy = 1 << 28
-	// From an `other` script: a svara, after a vyanjana it is its mAtrA
-	UsualIsVowelKey = 1 << 29
 	// Everything else
 	UsualSlow = 1 << 30
 
@@ -105,7 +99,7 @@ func newUsualChars(s *ScriptData) *UsualChars {
 		case i == 0: // (NUL, 0 is no character in an item)
 		case i < blockSize:
 			if raw := chars.ascii[i]; raw >= SkipCharTag {
-				u.Items[i] = UsualCopy | UsualTakesJoiner
+				u.Items[i] = uint32(FirstCopied+i) << UsualKramaShift
 			} else {
 				u.Items[i] = itemOf(raw)
 			}
@@ -123,20 +117,19 @@ func newUsualChars(s *ScriptData) *UsualChars {
 
 // usualKrama is the item of a character which is read as `krama`
 func (s *ScriptData) usualKrama(krama int16) uint32 {
-	item := uint32(krama) << UsualKramaShift
 	text := s.KramaTexts[krama]
-	switch kind := KindOfKrama(krama); {
-	case len(text) > 0 && text == s.Nuqta:
-		return UsualSlow
-	case kind == ListKindVyanjana:
-		return item | UsualTakesJoiner | UsualIsVyanjana
-	case kind == ListKindSvara && !s.IsBrahmic:
-		return item | UsualIsVowelKey
-	case kind == ListKindMatra || krama == KramaHalant:
-		if s.IsBrahmic {
-			return item
+	kind := KindOfKrama(krama)
+	if s.IsBrahmic {
+		// Only KramaHalant is written without a joiner (see makeKramas).
+		if len(text) > 0 && (text == s.Nuqta || (krama != KramaHalant && text == s.Halant)) {
+			return UsualSlow
 		}
+	} else if kind == ListKindMatra || krama == KramaHalant {
 		return UsualSlow
 	}
-	return item | UsualTakesJoiner
+	item := uint32(krama) << UsualKramaShift
+	if kind == ListKindVyanjana {
+		item |= UsualIsVyanjana
+	}
+	return item
 }

@@ -133,32 +133,48 @@ type TypingMap struct {
 	Customs []CustomChar
 }
 
-// Krama is a krama as it is written. (Also the text that joins the items.)
+// Krama encodes a krama's output bytes for fast emission (inline up to WordLen = 8 bytes).
 type Krama struct {
-	// Word is the text (little-endian), then zeros: it is written with one store of 8 bytes. Only the
-	// start of a longer text.
-	Word uint64
-	// Len is the length of the text
-	Len uint8
-	// AfterVyanjana is the krama that is written after a vyanjana (to a brahmic script): of a svara its
-	// mAtrA
-	AfterVyanjana uint8
-	// EndsWithSuperscript: the text ends with a Tamil-Extended superscript
+	Word uint64 // little-endian output bytes (zero-padded)
+	Len  uint8  // byte length, capped at 255
+	// UsualLen is Len, or NotUsual when readUsual must take the fallback path (Len > WordLen
+	// or EndsWithSuperscript).
+	UsualLen uint8
+	// Written is the base krama index emitted (alone: own index; after a Brahmic vyanjana: a
+	// svara's mAtrA index). HasJoiner is always false in the alone half.
+	Written             uint8
+	HasJoiner           bool
 	EndsWithSuperscript bool
 }
 
-// WordLen is the length of the texts that a Krama has in its Word
-const WordLen = 8
+const (
+	WordLen  = 8
+	NotUsual = 0xff
+)
 
-// NewKrama makes the krama of a text, which is not a svara
-func NewKrama(text string) Krama {
+// NewKrama encodes joiner+text into a Krama entry.
+func NewKrama(joiner, text string) Krama {
+	return makeKrama(joiner, text, 0, false)
+}
+
+func makeKrama(joiner, text string, written uint8, hasJoiner bool) Krama {
 	var word [WordLen]byte
-	copy(word[:], text)
+	n := copy(word[:], joiner)
+	copy(word[n:], text)
+	total := len(joiner) + len(text)
 	last, _ := utf8.DecodeLastRuneInString(text)
+	endsWithSup := IsSuperscript(last)
+	usualLen := uint8(total)
+	if total > WordLen || endsWithSup {
+		usualLen = NotUsual
+	}
 	return Krama{
 		Word:                binary.LittleEndian.Uint64(word[:]),
-		Len:                 uint8(len(text)),
-		EndsWithSuperscript: IsSuperscript(last),
+		Len:                 uint8(min(total, 255)),
+		UsualLen:            usualLen,
+		Written:             written,
+		HasJoiner:           hasJoiner,
+		EndsWithSuperscript: endsWithSup,
 	}
 }
 
@@ -172,26 +188,31 @@ type ScriptData struct {
 	IsTamilExt bool
 	Halant     string // empty if it is not a brahmic script
 	Nuqta      string // empty if it has none
-	Map        Map
+	// Joiner is what joins items when writing this script: Halant (Brahmic) or inherent vowel (other)
+	Joiner string
+	Map    Map
 	// DeadConsonantSign is the index in Map of a sign written as a consonant + halant (the Tamil
 	// anusvAra ம்), -1 if none. Where the sign cannot be it is that consonant + halant.
 	DeadConsonantSign int
 	// KramaTexts is the text of each krama. The same index is the same letter in every script.
 	KramaTexts []string
-	// Kramas are the kramas as they are written. (Its length is a power of two: no bounds check for
-	// `krama % KramasLen`. The one of -1 is empty.)
-	Kramas *[KramasLen]Krama
 
 	kramaChars *CharIndexTable
 	// the line of its typing map, -1 for Normal
 	typingMap int
 
+	kramasOnce sync.Once
+	kramas     *[KramasLen]Krama
+
 	usualOnce  sync.Once
 	usualChars *UsualChars
 }
 
-// KramasLen is the length of ScriptData.Kramas
-const KramasLen = 128
+const (
+	FirstCopied   = 0x80 // copied ASCII slots in Kramas (`0x80 + byte`)
+	AfterVyanjana = 0x100
+	KramasLen     = 2 * AfterVyanjana // power of two for mask/mod in readUsual
+)
 
 // KramaText is the text of a krama, empty if there is none (-1)
 func (s *ScriptData) KramaText(krama int16) string {
@@ -212,6 +233,50 @@ func (s *ScriptData) KramaKind(krama int16) ListKind {
 // KramaOfChar is the first krama with the text `r`, -1 if none
 func (s *ScriptData) KramaOfChar(r rune) int16 {
 	return int16(s.kramaChars.Get(r)) // (EmptyChar is -1 as well)
+}
+
+// Kramas returns the precomputed krama output table (built on first use): `[0..AfterVyanjana)`
+// standalone and `[AfterVyanjana..2*AfterVyanjana)` after a vyanjana needing its joiner.
+func (s *ScriptData) Kramas() *[KramasLen]Krama {
+	s.kramasOnce.Do(func() { s.kramas = s.makeKramas() })
+	return s.kramas
+}
+
+// makeKramas populates standalone and post-vyanjana kramas (plus copied ASCII at FirstCopied+).
+//
+// In the canonical krama layout (`1..=44`), every svara sits at an odd index `i` and its mAtrA
+// sits at `i + 1`. When a script writes a short and long vowel identically (`KramaTexts[i] ==
+// KramaTexts[i-2]`, e.g. Devanagari short e/o), the earlier mAtrA at `i - 1` is used.
+func (s *ScriptData) makeKramas() *[KramasLen]Krama {
+	kramas := &[KramasLen]Krama{}
+	for i, text := range s.KramaTexts {
+		kramas[i] = makeKrama("", text, uint8(i), false)
+		written, hasJoiner := i, i != KramaHalant
+		switch KindOfKrama(int16(i)) {
+		case ListKindSvara:
+			if s.IsBrahmic {
+				written, hasJoiner = i+1, false
+				if i >= 3 && text == s.KramaTexts[i-2] {
+					written = i - 1
+				}
+			}
+		case ListKindMatra:
+			// Neither a mAtrA nor the halant takes a joiner before it (in Other -> Brahmic,
+			// usualKrama also marks them UsualSlow so step handles them).
+			hasJoiner = false
+		}
+		joiner := ""
+		if hasJoiner {
+			joiner = s.Joiner
+		}
+		kramas[AfterVyanjana+i] = makeKrama(joiner, s.KramaTexts[written], uint8(written), hasJoiner)
+	}
+	for i := range 0x80 {
+		ch, at := string(byte(i)), FirstCopied+i
+		kramas[at] = makeKrama("", ch, uint8(at), false)
+		kramas[AfterVyanjana+at] = makeKrama(s.Joiner, ch, uint8(at), true)
+	}
+	return kramas
 }
 
 // UsualChars is the action table of the usual characters when reading this script (not for typing).
