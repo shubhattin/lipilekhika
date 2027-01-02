@@ -10,7 +10,6 @@ use super::engine::{Mode, Run};
 use super::helpers::{
     OM_KRAMA_INDEX, is_in_word, is_latin_combining_mark, is_om_only_at_word_start, is_vedic_svara,
 };
-use crate::ScriptListEnum;
 use crate::script_data::{ListKind, Map};
 use alloc::string::String;
 
@@ -36,7 +35,7 @@ fn split_om(map: &Map, om: &str) -> Option<usize> {
     parts.find(|&part| map.entries[part].is_fully_read())
 }
 
-impl<E: Encoding> Run<'_, E> {
+impl<E: Encoding, const TYPING: bool> Run<'_, E, TYPING> {
     /// The characters before the unit `end`, the last one first
     pub(super) fn chars_before(&self, mut end: usize) -> impl Iterator<Item = char> {
         let units = E::units(self.text);
@@ -142,7 +141,7 @@ impl<E: Encoding> Run<'_, E> {
         let (map, from) = (self.config.map, self.config.from);
         let first_end = self.pos;
         let mut index = first_index;
-        if from.script == ScriptListEnum::TamilExtended {
+        if self.config.is_from_tamil_ext() {
             index = self.ta_ext_walk(first_index).unwrap_or(usize::MAX);
         } else {
             while !map.entries[index].next.is_empty()

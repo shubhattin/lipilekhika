@@ -88,7 +88,7 @@ pub struct TypingDiff {
 /// [`Self::clear_context`] yourself.
 #[derive(Debug)]
 pub struct TypingContext {
-    config: Config<'static, Utf8>,
+    config: Config<'static, Utf8, true>,
 
     curr_input: String,
     curr_output: String,
@@ -123,7 +123,7 @@ impl TypingContext {
     pub fn new(typing_script: Script, options: Option<TypingContextOptions>) -> Self {
         let opts = options.unwrap_or_default();
         let from = get_script_data(ScriptListEnum::Normal);
-        let mut config = Config::new(from, get_script_data(typing_script.into()), true);
+        let mut config = Config::new(from, get_script_data(typing_script.into()));
         config.use_native_numerals = opts.use_native_numerals;
         config.include_inherent_vowel = opts.include_inherent_vowel;
         Self {
