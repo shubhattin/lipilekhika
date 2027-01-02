@@ -1,9 +1,4 @@
 use flutter_rust_bridge::frb;
-use std::sync::RwLock;
-
-fn lock_poisoned(operation: &str) -> String {
-    format!("TypingContext lock poisoned during {operation}")
-}
 
 /// Default time in milliseconds after which the context will be cleared automatically.
 #[frb(sync)]
@@ -23,7 +18,7 @@ pub fn default_include_inherent_vowel() -> bool {
     lipilekhika::typing::DEFAULT_INCLUDE_INHERENT_VOWEL
 }
 
-/// Options for configuring a typing context.
+/// Options for configuring a typing context (its functions are in `direct.rs`).
 #[frb(dart_metadata = ("freezed"))]
 pub struct TypingContextOptions {
     /// The time in milliseconds after which the context will be cleared automatically.
@@ -41,128 +36,6 @@ impl Default for TypingContextOptions {
             use_native_numerals: lipilekhika::typing::DEFAULT_USE_NATIVE_NUMERALS,
             include_inherent_vowel: lipilekhika::typing::DEFAULT_INCLUDE_INHERENT_VOWEL,
         }
-    }
-}
-
-impl From<TypingContextOptions> for lipilekhika::typing::TypingContextOptions {
-    fn from(opts: TypingContextOptions) -> Self {
-        Self {
-            auto_context_clear_time_ms: opts.auto_context_clear_time_ms,
-            use_native_numerals: opts.use_native_numerals,
-            include_inherent_vowel: opts.include_inherent_vowel,
-        }
-    }
-}
-
-/// Result of processing a single key in a typing context.
-#[frb(dart_metadata = ("freezed"))]
-pub struct TypingDiff {
-    /// Number of characters that should be deleted from the current input state.
-    pub to_delete_chars_count: usize,
-    /// Text that should be inserted into the current input state.
-    pub diff_add_text: String,
-    /// Remaining internal context length (0 means context was cleared).
-    pub context_length: usize,
-}
-
-/// Stateful isolated context for character-by-character input typing.
-///
-/// This is wrapped in RwLock to make it thread-safe for flutter_rust_bridge.
-#[frb(opaque)]
-pub struct TypingContext {
-    inner: RwLock<lipilekhika::typing::TypingContext>,
-}
-
-impl TypingContext {
-    /// Creates a new typing context for the given script/language.
-    #[frb(sync)]
-    pub fn new(typing_lang: String, options: Option<TypingContextOptions>) -> Result<Self, String> {
-        let script = super::parse_script("typing_lang", &typing_lang)?;
-        let rust_options = options.map(|o| o.into());
-        Ok(TypingContext {
-            inner: RwLock::new(lipilekhika::typing::TypingContext::new(
-                script,
-                rust_options,
-            )),
-        })
-    }
-
-    /// Clears all internal state and contexts.
-    #[frb(sync)]
-    pub fn clear_context(&self) -> Result<(), String> {
-        let mut inner = self
-            .inner
-            .write()
-            .map_err(|_| lock_poisoned("clear_context"))?;
-        inner.clear_context();
-        Ok(())
-    }
-
-    /// Accepts character-by-character input and returns the diff relative to the previous output.
-    #[frb(sync)]
-    pub fn take_key_input(&self, key: String) -> Result<TypingDiff, String> {
-        let mut inner = self
-            .inner
-            .write()
-            .map_err(|_| lock_poisoned("take_key_input"))?;
-        let diff = inner.take_key_input(&key);
-        Ok(TypingDiff {
-            to_delete_chars_count: diff.to_delete_chars_count,
-            diff_add_text: diff.diff_add_text,
-            context_length: diff.context_length,
-        })
-    }
-
-    /// Updates whether native numerals should be used for subsequent typing.
-    #[frb(sync)]
-    pub fn update_use_native_numerals(&self, use_native_numerals: bool) -> Result<(), String> {
-        let mut inner = self
-            .inner
-            .write()
-            .map_err(|_| lock_poisoned("update_use_native_numerals"))?;
-        inner.update_use_native_numerals(use_native_numerals);
-        Ok(())
-    }
-
-    /// Updates whether inherent vowels should be included for subsequent typing.
-    #[frb(sync)]
-    pub fn update_include_inherent_vowel(
-        &self,
-        include_inherent_vowel: bool,
-    ) -> Result<(), String> {
-        let mut inner = self
-            .inner
-            .write()
-            .map_err(|_| lock_poisoned("update_include_inherent_vowel"))?;
-        inner.update_include_inherent_vowel(include_inherent_vowel);
-        Ok(())
-    }
-
-    /// Gets whether native numerals are currently enabled.
-    #[frb(sync)]
-    pub fn get_use_native_numerals(&self) -> Result<bool, String> {
-        self.inner
-            .read()
-            .map(|inner| inner.get_use_native_numerals())
-            .map_err(|_| lock_poisoned("get_use_native_numerals"))
-    }
-
-    /// Gets whether inherent vowels are currently included.
-    #[frb(sync)]
-    pub fn get_include_inherent_vowel(&self) -> Result<bool, String> {
-        self.inner
-            .read()
-            .map(|inner| inner.get_include_inherent_vowel())
-            .map_err(|_| lock_poisoned("get_include_inherent_vowel"))
-    }
-
-    /// Returns the normalized script name.
-    #[frb(sync)]
-    pub fn get_normalized_script(&self) -> Result<String, String> {
-        self.inner
-            .read()
-            .map(|inner| inner.get_normalized_script().to_string())
-            .map_err(|_| lock_poisoned("get_normalized_script"))
     }
 }
 

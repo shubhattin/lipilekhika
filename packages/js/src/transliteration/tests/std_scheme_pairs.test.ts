@@ -26,13 +26,9 @@ describe('Between the romanizations like through Devanagari', () => {
       it(`${from} -> ${to}`, async () => {
         const mismatches: string[] = [];
         for (const input of inputs) {
-          const text = await transliterate(input, 'Devanagari', from);
-          const direct = await transliterate(text, from, to);
-          const through = await transliterate(
-            await transliterate(text, from, 'Devanagari'),
-            'Devanagari',
-            to
-          );
+          const text = transliterate(input, 'Devanagari', from);
+          const direct = transliterate(text, from, to);
+          const through = transliterate(transliterate(text, from, 'Devanagari'), 'Devanagari', to);
           if (direct !== through) {
             const words = text.split(/\s+/);
             const i = through.split(/\s+/).findIndex((w, j) => w !== direct.split(/\s+/)[j]);

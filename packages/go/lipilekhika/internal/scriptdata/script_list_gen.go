@@ -2,39 +2,47 @@
 
 package scriptdata
 
+// The keys of the custom options in the order of the data, their rules are applied in this order.
+var customOptionKeys = []string{
+	"all_to_normal:replace_pancham_varga_varna_with_n",
+	"brahmic_to_brahmic:replace_pancham_varga_varna_with_anusvAra",
+	"all_to_sinhala:use_conjunct_enabling_halant",
+	"all_to_normal:remove_virAma_and_double_virAma",
+	"all_to_normal:replace_avagraha_with_a",
+	"normal_to_all:use_typing_chars",
+	"all_to_normal:preserve_specific_chars",
+	"normal_to_brahmic:include_inherent_vowel",
+	"normal_to_brahmic:keep_ascii_numerals",
+}
+
 func generatedScriptListData() ScriptListData {
-	scripts := []string{
-		"Devanagari",
-		"Telugu",
-		"Tamil",
-		"Tamil-Extended",
-		"Bengali",
-		"Kannada",
-		"Gujarati",
-		"Malayalam",
-		"Odia",
-		"Sinhala",
-		"Normal",
-		"Romanized",
-		"Gurumukhi",
-		"Assamese",
-		"Purna-Devanagari",
-		"Brahmi",
-		"Granth",
-		"Modi",
-		"Sharada",
-		"Siddham",
-		"SLP1",
-		"Harvard-Kyoto",
-		"ITRANS",
-		"IAST",
-	}
-	scriptSet := make(map[string]struct{}, len(scripts))
-	for _, s := range scripts {
-		scriptSet[s] = struct{}{}
-	}
 	return ScriptListData{
-		Scripts: scripts,
+		Scripts: []string{
+			"Devanagari",
+			"Telugu",
+			"Tamil",
+			"Tamil-Extended",
+			"Bengali",
+			"Kannada",
+			"Gujarati",
+			"Malayalam",
+			"Odia",
+			"Sinhala",
+			"Normal",
+			"Romanized",
+			"Gurumukhi",
+			"Assamese",
+			"Purna-Devanagari",
+			"Brahmi",
+			"Granth",
+			"Modi",
+			"Sharada",
+			"Siddham",
+			"SLP1",
+			"Harvard-Kyoto",
+			"ITRANS",
+			"IAST",
+		},
 		Langs: []string{
 			"English",
 			"Sanskrit",
@@ -113,6 +121,5 @@ func generatedScriptListData() ScriptListData {
 			"te":      "Telugu",
 			"tel":     "Telugu",
 		},
-		scriptSet: scriptSet,
 	}
 }

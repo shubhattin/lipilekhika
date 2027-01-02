@@ -213,8 +213,8 @@ describe('transliterate rejects Object prototype keys as script names (#155)', (
     ['Normal', 'constructor'],
     ['__proto__', 'Devanagari'],
     ['Devanagari', 'toString']
-  ])('%s -> %s', async (from, to) => {
+  ])('%s -> %s', (from, to) => {
     // @ts-ignore
-    await expect(transliterate('ka', from, to)).rejects.toThrow('Invalid script name');
+    expect(() => transliterate('ka', from, to)).toThrow('Invalid script name');
   });
 });

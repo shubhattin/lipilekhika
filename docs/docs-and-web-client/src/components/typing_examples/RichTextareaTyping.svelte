@@ -44,10 +44,6 @@
 
   let debounceId: ReturnType<typeof setTimeout> | undefined;
 
-  $effect(() => {
-    ctx.ready;
-  });
-
   function runShikiMirror(src: string) {
     const hl = shikiHighlighter;
     if (!hl || !shikiMarkdown) return;

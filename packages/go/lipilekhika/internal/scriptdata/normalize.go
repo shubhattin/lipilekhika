@@ -5,66 +5,38 @@ import (
 	"strings"
 )
 
+// GetNormalizedScriptName returns the script that a script name, language name or alias refers to.
 func GetNormalizedScriptName(input string) (string, error) {
-	data, err := GetScriptListData()
-	if err != nil {
-		return "", err
-	}
-
-	// fast path: already a normalized script name (the common case for internal calls)
-	if _, ok := data.scriptSet[input]; ok {
+	// (already the name of a script, the usual case)
+	if _, ok := scriptIndexes[input]; ok {
 		return input, nil
 	}
-
-	candidate := capitalizeFirstAndAfterDash(input)
-	for _, script := range data.Scripts {
-		if script == candidate {
-			return candidate, nil
-		}
+	name := capitalizeFirstAndAfterDash(input)
+	if _, ok := scriptIndexes[name]; ok {
+		return name, nil
 	}
-
-	for _, lang := range data.Langs {
-		if lang == candidate {
-			target, ok := data.LangScriptMap[candidate]
-			if !ok {
-				break
-			}
-			return target, nil
-		}
+	if script, ok := scriptList.LangScriptMap[name]; ok {
+		return script, nil
 	}
-
-	lower := strings.ToLower(input)
-	if aliasTarget, ok := data.ScriptAlternatesMap[lower]; ok {
-		return aliasTarget, nil
+	if script, ok := scriptList.ScriptAlternatesMap[strings.ToLower(input)]; ok {
+		return script, nil
 	}
 	return "", fmt.Errorf("invalid script/lang name: %q", input)
 }
 
+// capitalizeFirstAndAfterDash is `tamil-EXTENDED` -> `Tamil-Extended`
 func capitalizeFirstAndAfterDash(input string) string {
-	var b strings.Builder
-	b.Grow(len(input))
-	capitalizeNext := true
-	for _, ch := range input {
-		if ch == '-' {
-			capitalizeNext = true
-			b.WriteRune(ch)
-			continue
+	isStart := true
+	return strings.Map(func(r rune) rune {
+		isLetter := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')
+		switch {
+		case !isLetter:
+			isStart = r == '-'
+			return r
+		case isStart:
+			isStart = false
+			return r &^ 0x20
 		}
-		if capitalizeNext && ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) {
-			if ch >= 'a' && ch <= 'z' {
-				b.WriteRune(ch - 32)
-			} else {
-				b.WriteRune(ch)
-			}
-			capitalizeNext = false
-			continue
-		}
-		if ch >= 'A' && ch <= 'Z' {
-			b.WriteRune(ch + 32)
-		} else {
-			b.WriteRune(ch)
-		}
-		capitalizeNext = false
-	}
-	return b.String()
+		return r | 0x20
+	}, input)
 }

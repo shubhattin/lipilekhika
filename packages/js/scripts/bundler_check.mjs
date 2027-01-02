@@ -13,6 +13,9 @@
 //     fails); with `LIPILEKHIKA_NATIVE_LIBRARY_PATH` it uses the native binary (transliteration and
 //     typing), with `LIPILEKHIKA_NATIVE_FALLBACK=js` and no binary the JS engine
 //   - `lipilekhika/wasm` and `lipilekhika` (`transliterate_wasm`): the embedded module, bundled
+//   - `lipilekhika/effect`, `/effect/wasm` and `/effect/typing` (`import` only, with `effect`): they
+//     import the package by its name (`lipilekhika/wasm`), which every bundler resolves
+//   - none of the other bundles has any code of `effect` in it (it is installed in the project)
 // - deployments (Vite SSR and SvelteKit adapter-node, run where `node_modules` is installed; Next.js
 //   standalone, SvelteKit adapter-vercel, Netlify Functions and Nitro, copied out of the project and
 //   run with the project's package hidden, as on a server that only has the deployment): the native
@@ -78,6 +81,10 @@ const TOOLS = {
   '@sveltejs/vite-plugin-svelte': '7.3.3',
   svelte: '5.60.2'
 };
+/** `effect` (an optional peer dependency), the repo's exact version */
+const EFFECT_VERSION = JSON.parse(
+  readFileSync(path.join(PACKAGE_ROOT, 'package.json'), 'utf8')
+).devDependencies.effect.replace(/^[\^~]/, '');
 /** the pnpm (isolated layout) project: Next.js and the file tracer (the repo's exact version) */
 const STRICT_TOOLS = {
   next: TOOLS.next,
@@ -141,15 +148,53 @@ const wasmReport = (setup = '') => `
   }
   return out;`;
 const WASM_REPORT = wasmReport();
+/** What the `lipilekhika/effect` consumer reports (`e`, `ew` of `lipilekhika/effect/wasm`) */
+const EFFECT_REPORT = `
+  const out = {};
+  try {
+    const text = ${JSON.stringify(TEXT)};
+    out.result = Effect.runSync(e.transliterate(text, 'Normal', 'Devanagari'));
+    out.wasm = await Effect.runPromise(ew.transliterate_wasm(text, 'Normal', 'Devanagari'));
+    const program = Effect.gen(function* () {
+      return yield* (yield* e.Transliterator).transliterate(text, 'Normal', 'Devanagari');
+    });
+    out.service = await Effect.runPromise(program.pipe(Effect.provide(ew.WasmLayer)));
+    out.typing = Effect.runSync(et.getScriptInputTexts('ITRANS')).includes('R^i');
+    out.caught = Effect.runSync(e.transliterate(text, 'Normal', 'x').pipe(
+      Effect.catchTag('InvalidScriptError', (error) => Effect.succeed(error._tag))));
+  } catch (error) {
+    out.error = String(error && error.message);
+  }
+  return out;`;
+/** a bundle with code of `effect` in it (its type ids, eg. `~effect/Fiber`) or an import of it */
+const EFFECT_CODE =
+  /~effect\/|(?:from\s*|\bimport\s*\(?\s*|require\(\s*)["']effect(?:\/[^"']*)?["']/;
+const effectInBundle = (dir) =>
+  readdirSync(dir).find(
+    (f) => /\.(c|m)?js$/.test(f) && EFFECT_CODE.test(readFileSync(path.join(dir, f), 'utf8'))
+  );
 const asResponse = (body) => body.replace(/return out;$/, 'return Response.json(out);');
 
 /** The consumers: `node` (`lipilekhika/node`), `wasm` (`lipilekhika/wasm`), `wasm-root` */
 const KINDS = {
   node: { specifier: 'lipilekhika/node', ns: 'm', body: NODE_REPORT, file: 'entry' },
   wasm: { specifier: 'lipilekhika/wasm', ns: 'w', body: WASM_REPORT, file: 'wasm' },
-  'wasm-root': { specifier: 'lipilekhika', ns: 'w', body: WASM_REPORT, file: 'wasm-root' }
+  'wasm-root': { specifier: 'lipilekhika', ns: 'w', body: WASM_REPORT, file: 'wasm-root' },
+  effect: {
+    specifier: 'lipilekhika/effect',
+    ns: 'e',
+    head: "import { Effect } from 'effect';\nimport * as ew from 'lipilekhika/effect/wasm';\nimport * as et from 'lipilekhika/effect/typing';\n",
+    body: EFFECT_REPORT,
+    file: 'effect',
+    importOnly: true
+  }
 };
-const esmEntry = ({ specifier, ns, body }) => `import * as ${ns} from '${specifier}';
+const esmEntry = ({
+  specifier,
+  ns,
+  body,
+  head = ''
+}) => `${head}import * as ${ns} from '${specifier}';
 async function report() {${body}
 }
 report().then((out) => console.log('REPORT ' + JSON.stringify(out)));
@@ -531,6 +576,15 @@ function deploymentResult(label, report, required, known, note) {
   if (!required && report.error?.includes(MISSING)) return pass(label, known);
   return failure(label, problem);
 }
+const effectResult = (label, report) => {
+  const ok =
+    report.result === EXPECTED &&
+    report.wasm === EXPECTED &&
+    report.service === EXPECTED &&
+    report.caught === 'InvalidScriptError' &&
+    report.typing === true;
+  return ok ? pass(label, 'pure JS, WASM, typed errors') : failure(label, JSON.stringify(report));
+};
 const wasmResult = (label, report, note) => {
   const problem = wasmProblem(report);
   return problem ? failure(label, problem) : pass(label, note);
@@ -614,6 +668,8 @@ function bundlerChecks(app, hasBun) {
       ['esm', cjs, 'mjs']
     ]) {
       const from = entry === esm ? 'import' : 'require';
+      // `lipilekhika/effect*` are ES modules (as `effect` is)
+      if (from === 'require' && KINDS[kind].importOnly) continue;
       const id = `${kind}-${from}-${format}`;
       const esbuildArgs = (outDir, splitting) => [
         entry,
@@ -1175,7 +1231,10 @@ function strictPnpmLanes(strict, tmp, shipped) {
 
 /** Installs the tarball and the tools into `app` with Bun, pnpm or npm */
 function install(pm, app, tarball) {
-  const specs = Object.entries(TOOLS).map(([name, version]) => `${name}@${version}`);
+  const specs = [
+    ...Object.entries(TOOLS).map(([name, version]) => `${name}@${version}`),
+    `effect@${EFFECT_VERSION}`
+  ];
   if (pm === 'bun') return runOrThrow('bun', ['add', '--no-summary', tarball, ...specs], app);
   if (pm === 'pnpm') {
     // the npm (hoisted) layout, like the other two: the tools resolve their own dependencies (the
@@ -1275,9 +1334,9 @@ try {
   const binaryPath = path.join(mkdirP(tmp, 'native'), path.basename(hostBinary));
   copyFileSync(hostBinary, binaryPath);
 
-  for (const [kind, { file }] of Object.entries(KINDS)) {
+  for (const [kind, { file, importOnly }] of Object.entries(KINDS)) {
     writeFileSync(path.join(app, `${file}.mjs`), esmEntry(KINDS[kind]));
-    writeFileSync(path.join(app, `${file}.cjs`), cjsEntry(KINDS[kind]));
+    if (!importOnly) writeFileSync(path.join(app, `${file}.cjs`), cjsEntry(KINDS[kind]));
   }
   for (const [file, content] of [
     ['rollup.config.mjs', ROLLUP_CONFIG],
@@ -1343,6 +1402,9 @@ try {
       pool(
         bundles.map(({ check, file }) => async () => {
           if (typeof file !== 'string') return failure(check.label, `build failed:\n${file.error}`);
+          if (check.kind === 'effect') return effectResult(check.label, await runReport(file));
+          const leak = effectInBundle(path.dirname(file));
+          if (leak) return failure(check.label, `effect is in the bundle (${leak})`);
           if (check.kind === 'node') return checkNodeBundle(check.label, file, binaryPath);
           return wasmResult(check.label, await runReport(file), 'embedded module, bundled');
         }),

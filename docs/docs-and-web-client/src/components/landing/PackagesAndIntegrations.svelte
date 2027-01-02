@@ -83,7 +83,7 @@
   const QUICK_START_HTML = [
     `${kw('import')} { ${fn('transliterate')} } ${kw('from')} ${str('lipilekhika')};`,
     '',
-    `${kw('const')} text = ${kw('await')} ${fn('transliterate')}(`,
+    `${kw('const')} text = ${fn('transliterate')}(`,
     `  ${str('namaste')}, ${str('Normal')}, ${str('Devanagari')}`,
     `);`,
     `${comment('// → <span class="font-devanagari">नमस्ते</span>')}`

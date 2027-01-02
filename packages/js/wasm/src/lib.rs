@@ -1,121 +1,88 @@
+//! The WASM binding, made to be small: `no_std` (the panic hook of `std` and the formatting of its
+//! messages stay out of the binary), an allocator of its own, and one entry which takes numbers
+//! only. The texts go through two buffers in the linear memory that `core.ts` reads and writes, in
+//! UTF-16 like the strings of JS: nothing is converted, by wasm-bindgen or by the engine.
+
+#![cfg_attr(target_arch = "wasm32", no_std)]
+
+extern crate alloc;
+
+#[cfg(target_arch = "wasm32")]
+mod allocator;
+
+use alloc::vec::Vec;
+use core::cell::UnsafeCell;
 use lipilekhika::CustomOptions;
 use lipilekhika::scripts::Script;
-use std::cell::RefCell;
-use std::sync::atomic::{AtomicU32, Ordering};
 use wasm_bindgen::prelude::*;
 
-thread_local! {
-    static SCRATCH_IN: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-    static SCRATCH_OUT: RefCell<String> = const { RefCell::new(String::new()) };
+/// A panic is a bug (the arguments are checked by `core.ts`): it traps, a `RuntimeError` in JS
+#[cfg(target_arch = "wasm32")]
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    core::arch::wasm32::unreachable()
 }
 
-static SCRATCH_OUT_PTR: AtomicU32 = AtomicU32::new(0);
-
-#[inline]
-fn options_from_mask(mask: u32) -> Option<CustomOptions> {
-    (mask != 0).then(|| CustomOptions::from_bitmask(mask))
+struct Buffers {
+    input: Vec<u16>,
+    output: Vec<u16>,
+    /// Address of the output, read by `core.ts` from the memory (see [`output_address`])
+    output_ptr: *const u16,
 }
 
-/// Returns the fixed address in linear memory holding the pointer to the latest scratch output.
+struct Global(UnsafeCell<Buffers>);
+
+// SAFETY: the module has no threads (it is built without `atomics`), and the functions below do
+// not call each other or back into JS.
+unsafe impl Sync for Global {}
+
+static BUFFERS: Global = Global(UnsafeCell::new(Buffers {
+    input: Vec::new(),
+    output: Vec::new(),
+    output_ptr: core::ptr::null(),
+}));
+
+fn buffers() -> &'static mut Buffers {
+    // SAFETY: only one of the functions below runs at a time, each takes the reference once and
+    // does not keep it (see `Global`).
+    unsafe { &mut *BUFFERS.0.get() }
+}
+
+/// The address of the pointer to the output of the last call. It is always the same.
 #[wasm_bindgen]
-pub fn wasm_out_ptr_addr() -> *const u32 {
-    SCRATCH_OUT_PTR.as_ptr().cast()
+pub fn output_address() -> *const *const u16 {
+    &raw const buffers().output_ptr
 }
 
-/// Ensures the reusable scratch input buffer has at least `min_cap` bytes and returns its pointer.
+/// Makes the input buffer `size` UTF-16 units long and returns its address
 #[wasm_bindgen]
-pub fn wasm_in_buf(min_cap: usize) -> *mut u8 {
-    SCRATCH_IN.with(|cell| {
-        let mut buf = cell.borrow_mut();
-        if buf.len() < min_cap {
-            buf.resize(min_cap, 0);
-        }
-        buf.as_mut_ptr()
-    })
+pub fn input_buffer(size: usize) -> *mut u16 {
+    let input = &mut buffers().input;
+    // (the old one is freed first)
+    *input = Vec::new();
+    input.resize(size, 0);
+    input.as_mut_ptr()
 }
 
-/// Transliterates `SCRATCH_IN[..in_len]` into `SCRATCH_OUT`, storing the output pointer in
-/// `SCRATCH_OUT_PTR` and returning the output UTF-8 byte length (or `u32::MAX` on error).
-#[wasm_bindgen]
-pub fn wasm_transliterate_buf(in_len: usize, from_id: u8, to_id: u8, options_mask: u32) -> u32 {
-    let Some(from) = Script::from_id(from_id) else {
-        return u32::MAX;
-    };
-    let Some(to) = Script::from_id(to_id) else {
-        return u32::MAX;
-    };
-    let options = options_from_mask(options_mask);
-    SCRATCH_IN.with(|in_cell| {
-        let in_buf = in_cell.borrow();
-        let Some(bytes) = in_buf.get(..in_len) else {
-            return u32::MAX;
-        };
-        let Ok(text) = std::str::from_utf8(bytes) else {
-            return u32::MAX;
-        };
-        let out = lipilekhika::transliterate(text, from, to, options.as_ref());
-        SCRATCH_OUT.with(|out_cell| {
-            let mut out_buf = out_cell.borrow_mut();
-            *out_buf = out.into_owned();
-            SCRATCH_OUT_PTR.store(out_buf.as_ptr() as u32, Ordering::Relaxed);
-            u32::try_from(out_buf.len()).unwrap_or(u32::MAX)
-        })
-    })
-}
-
-/// Transliterate a single string directly (used when input exceeds the scratch buffer).
+/// Transliterates the first `length` units of the input buffer. Returns the length of the output in
+/// units, its address is at [`output_address`] until the next call.
 ///
-/// Caller contract (`core.ts`): `from_id` and `to_id` are pre-validated script IDs; invalid IDs
-/// return an empty string to avoid pulling `JsError` formatting into the WASM binary.
+/// Called by `core.ts` with the ids of two (different) scripts.
 #[wasm_bindgen]
-pub fn transliterate_str(text: &str, from_id: u8, to_id: u8, options_mask: u32) -> String {
-    let Some(from) = Script::from_id(from_id) else {
-        debug_assert!(false, "invalid from_id: {from_id}");
-        return String::new();
+pub fn transliterate(length: usize, from_id: u8, to_id: u8, options_mask: u32) -> usize {
+    let buffers = buffers();
+    let (Some(from), Some(to), Some(text)) = (
+        Script::from_id(from_id),
+        Script::from_id(to_id),
+        buffers.input.get(..length),
+    ) else {
+        panic!();
     };
-    let Some(to) = Script::from_id(to_id) else {
-        debug_assert!(false, "invalid to_id: {to_id}");
-        return String::new();
-    };
-    let options = options_from_mask(options_mask);
-    lipilekhika::transliterate(text, from, to, options.as_ref()).into_owned()
-}
-
-/// Bulk transliterate. `offsets` is `[start0, end0, start1, end1, ...]`.
-///
-/// Caller contract (`core.ts`): `from_id`/`to_id` are valid script IDs and every `(start, end)`
-/// pair is a valid UTF-8 slice of `joined_text`.
-#[wasm_bindgen]
-pub fn transliterate_many(
-    joined_text: &str,
-    offsets: &[u32],
-    from_id: u8,
-    to_id: u8,
-    options_mask: u32,
-) -> Vec<String> {
-    let count = offsets.len() / 2;
-    let mut out = Vec::with_capacity(count);
-    let Some(from) = Script::from_id(from_id) else {
-        debug_assert!(false, "invalid from_id: {from_id}");
-        return out;
-    };
-    let Some(to) = Script::from_id(to_id) else {
-        debug_assert!(false, "invalid to_id: {to_id}");
-        return out;
-    };
-    let options = options_from_mask(options_mask);
-    for i in 0..count {
-        let start = offsets[i * 2] as usize;
-        let end = offsets[i * 2 + 1] as usize;
-        let Some(piece) = joined_text.get(start..end) else {
-            debug_assert!(false, "invalid piece slice {start}..{end}");
-            return Vec::new();
-        };
-        if from_id == to_id {
-            out.push(piece.to_owned());
-        } else {
-            out.push(lipilekhika::transliterate(piece, from, to, options.as_ref()).into_owned());
-        }
-    }
-    out
+    let options = (options_mask != 0).then(|| CustomOptions::from_bitmask(options_mask));
+    // (the last output is freed first)
+    buffers.output = Vec::new();
+    buffers.output =
+        lipilekhika::transliterate_utf16(text, from, to, options.as_ref()).into_owned();
+    buffers.output_ptr = buffers.output.as_ptr();
+    buffers.output.len()
 }

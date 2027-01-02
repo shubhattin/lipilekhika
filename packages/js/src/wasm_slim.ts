@@ -4,6 +4,7 @@ import type { TransliterateInput, TransliterateOutput } from './types';
 import { createWasmApi } from './wasm_api';
 import * as backend from '../wasm/bind_slim';
 import type { WasmSource } from './wasm_api';
+export type { LipiErrorCode } from './utils/errors';
 
 export type { WasmSource };
 
@@ -23,7 +24,7 @@ const api = createWasmApi(() => backend);
  * await initWasm(wasmModule);
  * // any runtime, from a CDN
  * // (the same version as the installed package)
- * await initWasm(fetch('https://cdn.jsdelivr.net/npm/lipilekhika@1.1.0/dist/lipilekhika.wasm'));
+ * await initWasm(fetch('https://cdn.jsdelivr.net/npm/lipilekhika@2.0.0/dist/lipilekhika.wasm'));
  * ```
  * @param wasm - A `WebAssembly.Module`, the bytes, a `Response`, or a URL to fetch (or a promise of one)
  */

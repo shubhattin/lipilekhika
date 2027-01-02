@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watchEffect } from 'vue';
+import { ref, computed } from 'vue';
 import { SCRIPT_LIST, type ScriptListType } from 'lipilekhika';
 import {
   createTypingContext,
@@ -11,12 +11,6 @@ const text = ref('');
 const script = ref<ScriptListType>('Devanagari');
 
 const ctx = computed(() => createTypingContext(script.value));
-
-// Eagerly access contexts to trigger background preloading
-// to avoid lazy evaluation of `computed`
-watchEffect(() => {
-  ctx.value.ready;
-});
 </script>
 
 <template>

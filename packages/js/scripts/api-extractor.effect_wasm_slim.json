@@ -1,0 +1,17 @@
+{
+  "$schema": "https://developer.microsoft.com/json-schemas/api-extractor/v7/api-extractor.schema.json",
+  "compiler": {
+    "tsconfigFilePath": "<projectFolder>/scripts/tsconfig.api-extractor.json"
+  },
+  "mainEntryPointFilePath": "../dist/types/src/effect/wasm_slim.d.ts",
+  "dtsRollup": {
+    "enabled": true,
+    "untrimmedFilePath": "../dist/effect_wasm_slim.d.ts"
+  },
+  "docModel": {
+    "enabled": false
+  },
+  "apiReport": {
+    "enabled": false
+  }
+}

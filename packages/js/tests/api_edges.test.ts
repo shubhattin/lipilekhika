@@ -10,7 +10,8 @@ import { initWasm, transliterate_wasm as transliterate_wasm_slim } from '../src/
 import { bytesFromBase64 } from '../wasm/bind';
 
 const TRANSLITERATE = {
-  js: transliterate,
+  // synchronous (it throws, the others reject): called in an async function to compare them
+  js: async (...args: Parameters<typeof transliterate>) => transliterate(...args),
   wasm: transliterate_wasm,
   napi: transliterate_node
 } as const;
@@ -176,7 +177,6 @@ describe('Typing auto clear time, measured like the Rust context', () => {
     // the wall clock changing (eg. a time sync) does not clear the context
     vi.spyOn(Date, 'now').mockImplementation(() => 0);
     const ctx = createTypingContext('Devanagari', { autoContextClearTimeMs: 0 });
-    await ctx.ready;
     // the context is kept: `kh` is ख्
     ctx.takeKeyInput('k');
     now = 1000.9; // < 1 ms later (Rust: `as_millis()` is 0, not > 0)
@@ -257,7 +257,6 @@ describe('Runtimes without newer globals (review)', () => {
   it('typing works without the `performance` global', async () => {
     vi.stubGlobal('performance', undefined);
     const ctx = createTypingContext('Devanagari');
-    await ctx.ready;
     expect(ctx.takeKeyInput('k').diff_add_text).toBe('क्');
     expect(ctx.takeKeyInput('a').diff_add_text).toBe('');
   });
@@ -268,7 +267,7 @@ describe('Runtimes without newer globals (review)', () => {
     delete proto.isWellFormed;
     delete proto.toWellFormed;
     try {
-      expect(await transliterate('ka\ud800kha\udc00😀', 'Normal', 'Devanagari')).toBe('क�ख�😀');
+      expect(transliterate('ka\ud800kha\udc00😀', 'Normal', 'Devanagari')).toBe('क�ख�😀');
     } finally {
       proto.isWellFormed = isWellFormed;
       proto.toWellFormed = toWellFormed;

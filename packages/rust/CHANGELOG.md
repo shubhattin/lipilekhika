@@ -1,15 +1,18 @@
 # Changelog
 
-## Unreleased
+## rust-lib@2.0.0 (Unreleased)
 
-<!-- TODO before release: document `typing::get_script_input_texts(script)` in the README and on the docs site (Realtime Typing page) -->
-
-- Smaller `lipi_data.bin` (v4, `225.8 → 81.8 KiB`, −64%): shared typing maps, compact SoA map columns, inline single-krama encoding, dropped `list_meta`, and WASM size reductions (`lipilekhika.wasm` `365 → 188 KB` raw, `96.6 → 74.0 KB` gzip) with no steady-state performance regression
-- New `typing::get_script_input_texts(script)`: every text a script reads, with the other spellings of its letters (ITRANS `R^i` for `RRi`)
+- Transliteration in half the time (criterion: `11.8` → `5.2 ms`, multi-thread `2.95` → `1.38 ms`) and faster typing (`26.3` → `21.6 ms`, into Tamil-Extended about 2.7×): one table per script with everything the loop has to know about each usual character, output written through registers with 8-byte stores and no branch on what the item before was, also for Tamil-Extended as the target
+- New `transliterate_utf16(&[u16], ...)`: reads and writes UTF-16 directly, for languages whose strings are UTF-16 (the JavaScript, Kotlin, Python and Dart bindings use it: a conversion to UTF-8 and back took longer than the transliteration). For typing there are `TypingContext::take_key_input_char_utf16`, which counts what to delete in UTF-16 units, and `last_diff_text`
+- `Other → Other` (between Normal, Romanized, IAST, ITRANS, Harvard-Kyoto and SLP1) in less than half the time
+- One engine for everything: the custom options, Tamil-Extended and typing have the same general step as a plain transliteration, the usual characters have a loop of their own. The core is 2,600 lines instead of 6,500 at the same speed ([#265](https://github.com/shubhattin/lipilekhika/pull/265))
+- The script data is embedded as compact text (`script_data.txt`, 15 KB instead of 84 KB), a script is decoded on its first use (about 0.03 ms, the first call takes ~0.1 ms). A minimal program is 372 KB instead of 486 KB. `bincode`, `bytemuck` and `hashbrown` are no longer dependencies
+- Fix: the option `brahmic_to_brahmic:replace_pancham_varga_varna_with_anusvAra` also applies right after a superscript of Tamil-Extended (Sinhala `ඛඦ`)
+- Fix: typing `AUM` inside a word into Harvard-Kyoto, ITRANS, IAST or SLP1 after a key like `l`, `Th` or `bh` no longer gives ॐ: `lAUM` -> `lAUM` / `lāūṃ` (was `lOM` / `loṃ`), as when transliterating ([#267](https://github.com/shubhattin/lipilekhika/issues/267))
+- Internal: the limits that the `unsafe` loop relies on (the length of a krama and of the joiner, the number of kramas) are checked when the script data is read ([#266](https://github.com/shubhattin/lipilekhika/issues/266))
+- New `typing::get_script_input_texts(script)`: returns every input token a script recognizes, including alternate spellings (e.g., ITRANS `R^i` for `RRi`)
 - Faster transliteration (~2.1×, 25.3 → 11.9 ms; multi-thread 5.7 → 2.8 ms) and typing (~2.0×, 112 → 56.8 ms) via combined char tables, inline compact trie, flat krama metadata, packed 3-byte context, and zero-cursor streaming fast paths ([#247](https://github.com/shubhattin/lipilekhika/pull/247))
-- Script data is read in place: `lipi_data.bin` now holds every lookup table in the layout the engine uses, so loading a script decodes nothing and builds no tables (first call 24,960 allocations / 1.72 MB → 5 / 17 KB, ~2.4 → ~0.1 ms; WASM gzip 108 → 96 KB). `bincode` is no longer a dependency
-- **Breaking:** the `ScriptData` returned by `preload_script_data` no longer implements `Serialize` / `Deserialize`, and its fields are views into the embedded data (`krama_text_arr`, `list` and `text_to_krama_map` as `Vec`s are gone, `String` fields are `&'static str`). Use it only to preload a script
-- **Breaking:** big-endian targets are not supported (the data is read in place as little-endian, a big-endian build fails with a compile error)
+- **Breaking:** `ScriptData` (returned by `preload_script_data`) no longer implements `Serialize` / `Deserialize`, and its fields are internal. Use it only to preload a script
 - Faster typing (~2.2×, 57.3 → 25.6 ms): `TypingContext` resumes from a checkpoint before the last unsettled token instead of transliterating the whole word again on every key, and diffs the output 8 bytes at a time. Faster transliteration (~6%, 11.9 → 11.2 ms): a streaming `Other → Other` fast path (IAST / ITRANS / HK / SLP1 / Normal pairs), Brahmic-first char lookup and a 3-byte UTF-8 fast path for the Indic blocks ([#252](https://github.com/shubhattin/lipilekhika/pull/252))
 
 ## rust-lib@1.2.0

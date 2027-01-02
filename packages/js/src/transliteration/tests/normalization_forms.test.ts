@@ -26,10 +26,10 @@ describe('Canonically equivalent (NFD / NFC) forms are read the same', () => {
     it(`${script} -> ${target}`, async () => {
       const data = await getScriptData(script);
       const texts = new Set<string>();
-      const trie = data.compact_map;
-      for (let i = 0; i < trie.texts.length; i++) {
-        const krama = trie.kramas[i];
-        if (krama && krama.length > 0 && !krama.includes(-1)) texts.add(trie.texts[i]);
+      const { map } = data;
+      for (let i = 0; i < map.texts.length; i++) {
+        const krama = map.kramas[i];
+        if (krama && krama.length > 0 && !krama.includes(-1)) texts.add(map.texts[i]);
       }
       for (const text of data.krama_texts) if (text) texts.add(text);
       for (const text of EXCEPTIONS[script] ?? []) texts.delete(text);
@@ -43,8 +43,8 @@ describe('Canonically equivalent (NFD / NFC) forms are read the same', () => {
           const variant = text.normalize(form);
           if (variant === text) continue;
           for (const before of ['', consonant]) {
-            const expected = await transliterate(before + text, script, target);
-            const actual = await transliterate(before + variant, script, target);
+            const expected = transliterate(before + text, script, target);
+            const actual = transliterate(before + variant, script, target);
             if (actual !== expected)
               mismatches.push(
                 `${form} of ${JSON.stringify(before + text)}: ${actual} (expected ${expected})`

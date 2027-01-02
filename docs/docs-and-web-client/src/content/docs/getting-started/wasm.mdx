@@ -9,7 +9,9 @@ import { Tabs, TabItem } from '@astrojs/starlight/components';
 import { LinkCard } from '@astrojs/starlight/components';
 import { Aside } from '@astrojs/starlight/components';
 
-`transliterate_wasm` runs the 🦀 Rust implementation compiled to WebAssembly. It has the same API as `transliterate` and is about 2.5–3× faster. It is part of the `lipilekhika` package, no extra install needed.
+`transliterate_wasm` runs the 🦀 Rust implementation compiled to WebAssembly. It shares the same API as `transliterate` (but returns a promise) and ships inside the `lipilekhika` package with no extra install required.
+
+In 2.0 the pure JavaScript `transliterate` got about as fast as the WASM module (one is ahead or the other, depending on the scripts and the runtime), and it is smaller and synchronous: prefer it unless you want the Rust engine itself. On Node.js, the [native module](/getting-started/javascript/#nodejs-native-module) is the fastest.
 
 ## Usage
 
@@ -55,7 +57,7 @@ await preloadWasm();
 
 ## Cloudflare Workers and Vercel Edge
 
-These runtimes do not allow compiling WebAssembly from bytes, so the embedded module of `lipilekhika` can not load there (it throws an error pointing to `lipilekhika/wasm`). Use `lipilekhika/wasm`:
+These runtimes disallow compiling WebAssembly from raw bytes, so the embedded module in `lipilekhika` cannot load there (it throws an error directing you to `lipilekhika/wasm`). Import from `lipilekhika/wasm` instead:
 
 ```typescript
 import { transliterate_wasm } from 'lipilekhika/wasm';
@@ -71,21 +73,21 @@ export default {
 
 - **Cloudflare Workers** (`workerd`) — imports the `.wasm` file as a module. Works with `wrangler` and the Cloudflare Vite plugin (Astro, SvelteKit, React Router, Nuxt, ...), in dev and deployed.
 - **Vercel Edge / Next.js edge** (`edge-light`) — imports the `.wasm` file with `?module`.
-- **Browsers** (`browser`) — fetches the `.wasm` file, see below.
-- **Node.js, Bun, Deno** — the embedded module, as `lipilekhika`.
+- **Browsers** (`browser`) — fetches the `.wasm` file (see below).
+- **Node.js, Bun, Deno** — uses the embedded module, just like `lipilekhika`.
 
-So in a full stack app (eg. Astro on Cloudflare) the same import works on the server and in the browser.
+This means a full-stack app (e.g., Astro on Cloudflare) can use the same import on both the server and the browser.
 
 ### In the Browser
 
-`lipilekhika/wasm` fetches the `.wasm` file from `new URL('../lipilekhika.wasm', import.meta.url)`: 76 KB gzipped instead of 99 KB of base64, cached on its own and compiled while it downloads. If the file can not be loaded, it falls back to the embedded module and logs a warning.
+`lipilekhika/wasm` fetches the `.wasm` file via `new URL('../lipilekhika.wasm', import.meta.url)`—27 KB gzipped instead of 37 KB of base64, independently cacheable, and streaming-compiled as it downloads. If the file cannot be loaded, it falls back to the embedded module and logs a warning.
 
 | Setup | Extra config |
 | --- | --- |
 | Vite 8 (Astro 7, SvelteKit, ...), dev and build | None |
 | Vite 7 and older, build | None |
-| Vite 7 and older, dev | `optimizeDeps: { exclude: ['lipilekhika'] }` in `vite.config`, else the embedded module is used |
-| esbuild, Rollup, Rolldown | Copy `node_modules/lipilekhika/dist/lipilekhika.wasm` to the folder above your bundle, else the embedded module is used |
+| Vite 7 and older, dev | `optimizeDeps: { exclude: ['lipilekhika'] }` in `vite.config`, otherwise the embedded module is used |
+| esbuild, Rollup, Rolldown | Copy `node_modules/lipilekhika/dist/lipilekhika.wasm` to the folder above your bundle, otherwise the embedded module is used |
 | CDN, no bundler | None |
 
 ## Manual Loading (`lipilekhika/wasm/slim`)
@@ -132,19 +134,23 @@ Call `initWasm()` once with the `.wasm` file, exported as `lipilekhika/lipilekhi
     import { initWasm } from 'lipilekhika/wasm/slim';
 
     // the version must match the installed package
-    await initWasm(fetch('https://cdn.jsdelivr.net/npm/lipilekhika@1.1.0/dist/lipilekhika.wasm'));
+    await initWasm(fetch('https://cdn.jsdelivr.net/npm/lipilekhika@2.0.0/dist/lipilekhika.wasm'));
     ```
   </TabItem>
 </Tabs>
 
-`slim` loads the same file as `lipilekhika/wasm`, so it is not smaller: use it to decide where the file comes from.
+`slim` loads the exact same `.wasm` binary as `lipilekhika/wasm` (so the binary size is identical); use it when you want full control over where the file is loaded from.
 
 <Aside type="note">
-  All three entries share one WASM instance: the first one used loads the module and the others reuse it. If it is already loaded, `initWasm()` loads nothing.
+  All three entry points share a single WASM instance: whichever one is used first loads the module,
+  and the others reuse it. If the module is already loaded, `initWasm()` is a no-op.
 </Aside>
 
 <Aside type="caution">
-  **Content Security Policy:** WebAssembly in a browser needs `'wasm-unsafe-eval'` in `script-src`, with every entry (the embedded `lipilekhika` too). `lipilekhika/wasm` and `slim` also fetch the `.wasm` file, so `connect-src` must allow its origin: the embedded `lipilekhika` fetches nothing.
+  **Content Security Policy:** Running WebAssembly in a browser requires `'wasm-unsafe-eval'` in
+  `script-src` for every entry point (including the embedded `lipilekhika`). `lipilekhika/wasm` and
+  `lipilekhika/wasm/slim` also fetch the `.wasm` file, so `connect-src` must allow its origin; the
+  embedded `lipilekhika` entry makes no network requests.
 </Aside>
 
 ## Other Environments
@@ -200,14 +206,18 @@ Loads the module from `wasm`: a `WebAssembly.Module`, bytes (`BufferSource`), a 
 
 ## WASM or JavaScript?
 
-In the benchmarks WASM transliterates the test corpus in 65 ms on Node.js and 51 ms on Bun, against 198 ms and 130 ms for `transliterate`.
+In benchmarks, WASM transliterates the test corpus (2.4 MB) in 10 ms on Node.js and 11.5 ms on Bun, compared to 16 ms and 14 ms for `transliterate`. In browsers, where strings are copied to the module in a slower way, the difference is about 1.2×. Both are fast enough for most apps, so choose WASM for bulk transliteration, and `transliterate` when you want a synchronous API with nothing to load.
 
 <Aside type="tip" title="One load, every script ready">
-  The WASM module contains the data of all scripts, so it is loaded once (one cold start) and after that any script pair is instant, including when the user switches scripts. `transliterate` instead loads each script's data on its first use, a separate fetch per script in the browser (see `preloadScriptData` and `preloadAllScriptData`).
+  The WASM module bundles all script data, so it loads once (a single asynchronous cold start),
+  after which any script pair is instant—even when switching scripts. `transliterate` also bundles
+  all script data and runs synchronously with nothing to fetch; it builds a script's lookup tables
+  on first use (about a millisecond). _(As of 2.0; in 1.x `transliterate` loaded each script's data
+  on first use, requiring a separate fetch per script in the browser.)_
 </Aside>
 
-- **WASM** — large texts, many or repeated calls, switching between many scripts, servers.
-- **JavaScript** (`transliterate`) — a few small calls, where loading the module first is not worth it; environments without WebAssembly.
+- **WASM** — Best for large texts, frequent or repeated calls, switching across many scripts, and server workloads.
+- **JavaScript** (`transliterate`) — Best for a few small calls where WASM startup overhead isn't worth it, or environments without WebAssembly.
 
 WebAssembly is supported by Chrome/Edge 57+, Firefox 52+, Safari 11+, Node.js, Deno and Bun. In very old browsers (IE11) use `transliterate`.
 
