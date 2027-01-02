@@ -10,10 +10,6 @@
   let textarea_text = $state('');
 
   let textarea_typing_context = $derived(createTypingContext(DEFAULT_SCRIPT));
-
-  $effect(() => {
-    textarea_typing_context.ready;
-  });
 </script>
 
 <Textarea

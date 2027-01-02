@@ -24,6 +24,9 @@ export type Glyph = {
   alternates: string[];
 };
 
+/** A letter of the compared script, with its mAtrA sign for a svara */
+export type OtherForm = { text: string; sign?: string };
+
 export type Cell = {
   id: string;
   /** the character in the selected script */
@@ -31,7 +34,14 @@ export type Cell = {
   /** the vowel sign (mAtrA) of a svara */
   sign?: Glyph;
   /** compare mode: the same position in the compared script, with its other spellings */
-  other?: { text: string; sign?: string; alternates?: string[] };
+  other?: OtherForm & {
+    /**
+     * the other positions with the same letter here, which the compared script tells apart
+     * (ए is both e and ē in Telugu), shown after `text` and `sign` with a comma
+     */
+    more?: OtherForm[];
+    alternates?: string[];
+  };
   /** a short description, for the invisible or special characters */
   label?: string;
 };
@@ -178,17 +188,17 @@ function splitKeys(keys: string[], normal_text?: string): Pick<Glyph, 'primary' 
   return { primary, alternates: keys.filter((k) => k !== primary) };
 }
 
-const kramaCache = new Map<string, Promise<KramaRow[]>>();
+const kramaCache = new Map<string, KramaRow[]>();
 const getKrama = (script: ScriptListType) => {
-  let prom = kramaCache.get(script);
-  if (!prom) {
-    prom = getScriptKramaData(script) as Promise<KramaRow[]>;
-    kramaCache.set(script, prom);
+  let krama = kramaCache.get(script);
+  if (!krama) {
+    krama = getScriptKramaData(script) as KramaRow[];
+    kramaCache.set(script, krama);
   }
-  return prom;
+  return krama;
 };
 
-const alternatesCache = new Map<string, Promise<Map<string, string[]>>>();
+const alternatesCache = new Map<string, Map<string, string[]>>();
 
 /**
  * The other spellings a romanization scheme reads for a text, keyed by what they convert to
@@ -197,33 +207,27 @@ const alternatesCache = new Map<string, Promise<Map<string, string[]>>>();
  * schemes, the Unicode duplicates, or the non-ASCII read back forms of an ASCII scheme (`è`).
  */
 const getAlternates = (script: ScriptListType) => {
-  let prom = alternatesCache.get(script);
-  if (!prom) {
-    prom = (async () => {
-      const candidates = await getScriptInputTexts(script);
-      const outputs = await Promise.all(
-        candidates.map((text) => transliterate(text, script, 'Devanagari'))
-      );
-      const by_output = new Map<string, string[]>();
-      candidates.forEach((text, i) => {
-        const list = by_output.get(outputs[i]) ?? [];
-        list.push(text);
-        by_output.set(outputs[i], list);
-      });
-      return by_output;
-    })();
-    alternatesCache.set(script, prom);
+  let by_output = alternatesCache.get(script);
+  if (!by_output) {
+    by_output = new Map<string, string[]>();
+    for (const text of getScriptInputTexts(script)) {
+      const output = transliterate(text, script, 'Devanagari');
+      const list = by_output.get(output) ?? [];
+      list.push(text);
+      by_output.set(output, list);
+    }
+    alternatesCache.set(script, by_output);
   }
-  return prom;
+  return by_output;
 };
 
 /** The same spelling up to case and Unicode composition (`Ā` is a capital of `ā`) */
 const foldKey = (text: string) => text.normalize('NFC').toLowerCase();
 
-const alternatesOf = async (script: ScriptListType, text: string) => {
+const alternatesOf = (script: ScriptListType, text: string) => {
   if (!text) return [];
-  const by_output = await getAlternates(script);
-  const output = await transliterate(text, script, 'Devanagari');
+  const by_output = getAlternates(script);
+  const output = transliterate(text, script, 'Devanagari');
   const ascii = isAscii(text);
   const seen = new Set([foldKey(text)]);
   // the lowercase form first, so `r̥` is shown rather than `R̥`
@@ -241,17 +245,16 @@ const alternatesOf = async (script: ScriptListType, text: string) => {
   return result;
 };
 
+/** Async for its callers (`{#await}`), the script data is read synchronously */
 export async function buildLayout(
   script: ScriptListType,
   compare?: ScriptListType
 ): Promise<Layout> {
-  const [krama, typing_map, normal, dev, cmp] = await Promise.all([
-    getKrama(script),
-    getScriptTypingDataMap(script),
-    getKrama('Normal'),
-    getKrama('Devanagari'),
-    compare ? getKrama(compare) : Promise.resolve(null)
-  ]);
+  const krama = getKrama(script);
+  const typing_map = getScriptTypingDataMap(script);
+  const normal = getKrama('Normal');
+  const dev = getKrama('Devanagari');
+  const cmp = compare ? getKrama(compare) : null;
   const comparing = cmp !== null;
 
   const indexOf = (id: string) =>
@@ -268,6 +271,11 @@ export async function buildLayout(
   const shown_entries = new Set<string>();
   /** the cells already shown, a second position with the same text (or text pair) is skipped */
   const seen_cells = new Set<string>();
+  /**
+   * compare mode: the cells of a group by their own letter, a second position with the same
+   * letter but another compared letter joins the first cell (`ए e, ē`), rather than repeating it
+   */
+  let group_cells: Map<string, Cell> | null = null;
 
   const glyphAt = (i: number): Glyph | null => {
     const row = krama[i];
@@ -308,11 +316,22 @@ export async function buildLayout(
     markShown(i);
     if (sign) markShown(i + 1);
 
-    return { id, main, sign, other, label: CHAR_LABELS[main.text] };
+    const own_key = [main.text, sign?.text].join('\u0000');
+    const first = group_cells?.get(own_key);
+    if (first?.other && other) {
+      (first.other.more ??= []).push(other);
+      return null;
+    }
+    const cell: Cell = { id, main, sign, other, label: CHAR_LABELS[main.text] };
+    group_cells?.set(own_key, cell);
+    return cell;
   };
 
   const buildGroup = (spec: GroupSpec, with_sign = false): Group => {
+    // the columns of a varga are the letters of the compared script, so they are not joined
+    group_cells = comparing && !spec.columns ? new Map() : null;
     const cells = spec.items.map((id) => cellAt(id, with_sign));
+    group_cells = null;
     return {
       id: spec.id,
       title: spec.title,
@@ -332,16 +351,14 @@ export async function buildLayout(
   const rest_groups = VYANJANA_REST_SPECS.map((s) => buildGroup(s));
 
   // the inherent `a` gives the bare conjunct in the brahmic scripts, the romanized ones have none
-  const conjunctText = (seq: string, to: ScriptListType) =>
-    transliterate(seq + 'a', 'Normal', to).then((text) =>
-      to_brahmic.get(to) ? text : text.replace(/a$/, '')
-    );
+  const conjunctText = (seq: string, to: ScriptListType) => {
+    const text = transliterate(seq + 'a', 'Normal', to);
+    return to_brahmic.get(to) ? text : text.replace(/a$/, '');
+  };
   const to_brahmic = new Map<ScriptListType, boolean>([[script, brahmic]]);
   if (compare && cmp) to_brahmic.set(compare, cmp[indexOf('k')]?.[1] === 'vyanjana');
-  const [texts, other_texts] = await Promise.all([
-    Promise.all(CONJUNCTS.map(({ seq }) => conjunctText(seq, script))),
-    compare ? Promise.all(CONJUNCTS.map(({ seq }) => conjunctText(seq, compare))) : []
-  ]);
+  const texts = CONJUNCTS.map(({ seq }) => conjunctText(seq, script));
+  const other_texts = compare ? CONJUNCTS.map(({ seq }) => conjunctText(seq, compare)) : [];
   const conjunct_cells: Cell[] = CONJUNCTS.map(({ seq, keys }, idx) => {
     const text = texts[idx];
     const type: CharType = brahmic ? 'vyanjana' : 'anya';
@@ -412,7 +429,7 @@ export async function buildLayout(
   if (!comparing) {
     const specific = typing_map.script_specific_krama_map;
     const t = (text: string) => transliterate(text, 'Normal', script);
-    const [kha, k, ha, sha] = await Promise.all([t('kha'), t('k'), t('ha'), t('Sha')]);
+    const [kha, k, ha, sha] = [t('kha'), t('k'), t('ha'), t('Sha')];
     controls = {
       separator: brahmic
         ? { joined: 'kh', joined_text: kha, split: 'kqh', split_text: k + ha }
@@ -457,12 +474,13 @@ export async function buildLayout(
     const others = sections
       .flatMap((s) => s.groups.flatMap((g) => g.cells))
       .flatMap((c) => (c?.other?.text ? [c.other] : []));
-    await Promise.all(
-      others.map(async (other) => {
-        const alternates = await alternatesOf(compare, other.text);
-        if (alternates.length) other.alternates = alternates;
-      })
-    );
+    for (const other of others) {
+      const forms = otherForms(other).map((f) => f.text);
+      const lists = forms.map((text) => alternatesOf(compare, text));
+      // a spelling of one form is not shown again beside another form
+      const alternates = [...new Set(lists.flat())].filter((alt) => !forms.includes(alt));
+      if (alternates.length) other.alternates = alternates;
+    }
   }
 
   return {
@@ -473,6 +491,16 @@ export async function buildLayout(
     sections: sections.filter((s) => s.groups.length > 0)
   };
 }
+
+/** The compared letters of a cell, the first one and then the ones joined to it */
+export const otherForms = (other: Cell['other']): OtherForm[] =>
+  other ? [{ text: other.text, sign: other.sign }, ...(other.more ?? [])] : [];
+
+/** The compared letters as one line: `ఎ ె, ఏ ే` */
+export const otherFormsText = (other: Cell['other']) =>
+  otherForms(other)
+    .map((f) => (f.sign ? `${displayText(f.text)} ${displayText(f.sign)}` : displayText(f.text)))
+    .join(', ');
 
 /** What the typing help renders a layout with */
 export type HelpContext = {

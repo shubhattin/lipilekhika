@@ -1,5 +1,7 @@
 name: JS Package CI
 
+# `push` on every branch (like the Rust / Python / Go / Dart / Kotlin CIs): pushing a branch runs
+# CI before a PR is opened. Not restricted to `main`, that would skip the branches before their PR.
 on:
   push:
     paths:
@@ -11,6 +13,8 @@ on:
       - "packages/rust/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      # the musl rustflags (-crt-static) of the native binding
+      - ".cargo/**"
       - "test_data/**"
       - "scripts/**"
       - ".github/workflows/js_ci.yml"
@@ -22,6 +26,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  # pinned (the version of local development): a new Bun release does not change CI silently
+  BUN_VERSION: "1.4.5"
+  NODE_VERSION: "24"
   # CI builds compile fast: the release profile's fat LTO and single codegen unit (for the
   # published packages) only slow the build down here, and opt-level 2 compiles faster
   CARGO_PROFILE_RELEASE_LTO: "false"
@@ -31,16 +38,27 @@ env:
   CARGO_PROFILE_WASM_RELEASE_CODEGEN_UNITS: "16"
   CARGO_PROFILE_WASM_RELEASE_OPT_LEVEL: "2"
 
+# build_native ─┬─ tests
+#               └─ build_pack ─┬─ package_check (Node 22 / 24 / 26, + Bun and Deno on 24)
+#                              ├─ bundler_check (Bun + pnpm isolated layout)
+#                              ├─ browser_check
+#                              └─ workerd_check
+# The checks of the packed tarball run in parallel. Only the Linux x64 native binary is built here
+# (the Windows / macOS ones are built and checked, bundlers included, in release_js.yml).
+#
 # The cargo caches (Swatinem/rust-cache: the dependencies' builds) are saved on main
 # only; the other branches start from main's.
 jobs:
   # Build the Rust WASM and Node N-API bindings once and share them with downstream jobs
   build_native:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
         name: Setup Bun
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
       - name: Cache cargo
@@ -70,13 +88,20 @@ jobs:
             packages/js/binding/pkg
           retention-days: 1
 
-  type_build_check:
+  # Build, typecheck and runtime-check the package, then pack the tarball the checks below install
+  build_pack:
     needs: build_native
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
         name: Setup Bun
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
       - name: Cache bun packages
         uses: actions/cache@v6
         with:
@@ -93,46 +118,193 @@ jobs:
           bun install --frozen-lockfile
           bun run make-script-data
       - name: Typescript and Build Check
+        working-directory: packages/js
         run: |
-          cd packages/js
           bun run build
           bun run check
-
       # Loads the JS, WASM and N-API variants under Node and Bun (source and built dist).
       # Guards against a runtime exiting early while the WASM module loads (seen with Bun).
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
       - name: Runtime Check (source, vite-node + bun)
         working-directory: packages/js
         run: bun run test:runtime
       - name: Runtime Check (dist, node + bun)
         working-directory: packages/js
         run: bun run test:runtime:dist
-      # `lipilekhika/wasm` in the Cloudflare Workers runtime (workerd via `wrangler dev`), installed
-      # from the packed tarball like a user's Worker (export conditions + the shipped `.wasm` file)
-      - name: Workers Runtime Check (dist, workerd)
+      - name: Pack
         working-directory: packages/js
-        run: bun run test:workerd
-      # The packed tarball installed like a user's: every entry with `import` and `require` under
-      # Node and Bun (pure JS, WASM, N-API), and its types (ESM + CommonJS, bundler)
-      - name: Package Check (packed tarball, node + bun)
-        working-directory: packages/js
-        run: bun run test:package
-      # `lipilekhika/node` through bundlers (esbuild, Rollup, Rolldown, webpack, Vite SSR, Bun) and
-      # deployed servers (Next.js standalone with webpack and Turbopack, SvelteKit adapter-vercel and
-      # adapter-node, Nitro, Netlify Functions), installed with Bun, in parallel:
-      # builds, loads, and the native binary / env var / JS fallback work (scripts/bundler_check.mjs)
-      - name: Bundler Check (packed tarball)
-        working-directory: packages/js
-        run: bun run test:bundlers
+        run: |
+          mkdir -p ../../npm-package
+          npm pack --pack-destination ../../npm-package
+          ls -la ../../npm-package
+      - name: Upload the package tarball
+        uses: actions/upload-artifact@v7
+        with:
+          name: npm-package
+          path: npm-package/*.tgz
+          if-no-files-found: error
+          retention-days: 1
+
+  # The packed tarball installed like a user's: every entry with `import` and `require` (pure JS,
+  # WASM, N-API), its types (ESM + CommonJS, bundler) and @vercel/nft tracing, on each supported
+  # Node version; Bun and Deno on Node 24
+  package_check:
+    name: package_check (Node ${{ matrix.node }})
+    needs: build_pack
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - node: 22
+            runtimes: node
+          - node: 24
+            runtimes: node,bun,deno
+          - node: 26
+            runtimes: node
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+      - uses: oven-sh/setup-bun@v2
+        if: contains(matrix.runtimes, 'bun')
+        name: Setup Bun
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - uses: denoland/setup-deno@v2
+        if: contains(matrix.runtimes, 'deno')
+        name: Setup Deno
+        with:
+          deno-version: v2.x
+      - name: Cache npm packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.npm
+          key: ${{ runner.os }}-npm-pkg-check-${{ hashFiles('packages/js/scripts/package_check.mjs', 'packages/js/package.json') }}
+          restore-keys: ${{ runner.os }}-npm-pkg-check-
+      - name: Download the package tarball
+        uses: actions/download-artifact@v8
+        with:
+          name: npm-package
+          path: npm-package
+      - name: Package Check (${{ matrix.runtimes }})
+        run: |
+          TARBALL=$(ls npm-package/*.tgz)
+          node packages/js/scripts/package_check.mjs --tarball "$TARBALL" --runtimes ${{ matrix.runtimes }}
+
+  # `lipilekhika/node` and `lipilekhika/wasm` through bundlers (esbuild, Rollup, Rolldown, webpack,
+  # Vite, Bun), deployed servers (Next.js standalone + Edge with webpack and Turbopack, SvelteKit
+  # adapter-vercel and adapter-node, Nitro, Netlify Functions), and pnpm's isolated layout
+  # (`--pnpm-strict`, installed in parallel with the Bun project): builds, loads, and the native
+  # binary / env var / JS fallback / WASM work (scripts/bundler_check.mjs)
+  bundler_check:
+    needs: build_pack
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: oven-sh/setup-bun@v2
+        name: Setup Bun
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - uses: pnpm/action-setup@v4
+        name: Setup pnpm
+        with:
+          version: 10
+      - name: Get pnpm store directory
+        id: pnpm-cache
+        shell: bash
+        run: echo "STORE_PATH=$(pnpm store path)" >> "$GITHUB_OUTPUT"
+      - name: Cache bundler tool downloads
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.bun/install/cache
+            ${{ steps.pnpm-cache.outputs.STORE_PATH }}
+          key: ${{ runner.os }}-bundlers-${{ hashFiles('packages/js/scripts/bundler_check.mjs') }}
+          restore-keys: ${{ runner.os }}-bundlers-
+      - name: Download the package tarball
+        uses: actions/download-artifact@v8
+        with:
+          name: npm-package
+          path: npm-package
+      - name: Bundler Check (Bun + pnpm strict)
+        run: |
+          TARBALL=$(ls npm-package/*.tgz)
+          node packages/js/scripts/bundler_check.mjs --tarball "$TARBALL" --pnpm-strict
+
+  # `lipilekhika/wasm` (and the JS/UMD builds) bundled for the browser and run in headless Chrome
+  # (preinstalled on ubuntu-latest): the `browser` export condition and the shipped `.wasm` file
+  browser_check:
+    needs: build_pack
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: oven-sh/setup-bun@v2
+        name: Setup Bun
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - name: Cache browser tool downloads
+        uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-browser-${{ hashFiles('packages/js/scripts/browser_wasm_check.mjs') }}
+          restore-keys: ${{ runner.os }}-browser-
+      - name: Download the package tarball
+        uses: actions/download-artifact@v8
+        with:
+          name: npm-package
+          path: npm-package
+      - name: Browser WASM Check (headless Chrome)
+        run: |
+          TARBALL=$(ls npm-package/*.tgz)
+          node packages/js/scripts/browser_wasm_check.mjs --tarball "$TARBALL" --require-browser
+
+  # `lipilekhika/wasm` in the Cloudflare Workers runtime (workerd via `wrangler dev`,
+  # `wrangler deploy --dry-run` and `@cloudflare/vite-plugin`), installed from the packed tarball
+  workerd_check:
+    needs: build_pack
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Cache npm packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.npm
+          key: ${{ runner.os }}-npm-workerd-${{ hashFiles('packages/js/scripts/workerd_check.mjs') }}
+          restore-keys: ${{ runner.os }}-npm-workerd-
+      - name: Download the package tarball
+        uses: actions/download-artifact@v8
+        with:
+          name: npm-package
+          path: npm-package
+      - name: Workers Runtime Check (workerd)
+        run: |
+          TARBALL=$(ls npm-package/*.tgz)
+          node packages/js/scripts/workerd_check.mjs --tarball "$TARBALL"
 
   tests:
     needs: build_native
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
+        name: Setup Bun
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
       - name: Cache bun packages
         uses: actions/cache@v6
         with:
@@ -156,3 +328,6 @@ jobs:
       - name: Lint
         working-directory: packages/js
         run: bun lint
+      - name: Format Check
+        working-directory: packages/js
+        run: bunx oxfmt --check

@@ -1,4 +1,5 @@
 import type { TransliterateInput } from '../types';
+import { withCode } from './errors';
 
 /**
  * Checks the `text` of `transliterate`, `transliterate_wasm` and `transliterate_node` alike: a
@@ -12,7 +13,10 @@ export function validate_text(text: unknown): asserts text is TransliterateInput
     for (let i = 0; i < text.length && all_strings; i++) all_strings = typeof text[i] === 'string';
     if (all_strings) return;
   }
-  throw new TypeError('text must be a string or an array of strings');
+  throw withCode(
+    new TypeError('text must be a string or an array of strings'),
+    'ERR_LIPI_INVALID_TEXT'
+  );
 }
 
 /**

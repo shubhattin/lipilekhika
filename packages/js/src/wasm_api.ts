@@ -1,8 +1,9 @@
-import { getNormalizedScriptName } from './utils/lang_list/script_normalization';
+import { normalizeScriptOrThrow } from './utils/errors';
 import type { CustomOptionType } from './transliteration/transliterate';
 import type { ScriptLangType, TransliterateInput, TransliterateOutput } from './types';
 import { validate_trans_options } from './utils/validate_trans_options';
 import { validate_text } from './utils/validate_input';
+import { markWasmLoadFailure } from './utils/errors';
 import type { WasmBackend } from '../wasm/core';
 
 /**
@@ -28,10 +29,18 @@ export function createWasmApi(loadBackend: () => Promise<WasmBackend> | WasmBack
   const getBackend = () =>
     (backendPromise ??= Promise.resolve()
       .then(loadBackend)
-      .then((backend) => {
-        resolvedBackend = backend;
-        return backend;
-      }));
+      .then(
+        (backend) => {
+          resolvedBackend = backend;
+          return backend;
+        },
+        (error: unknown) => {
+          // eg. the chunk of the embedded module could not be imported: a later call tries again
+          backendPromise = null;
+          markWasmLoadFailure(error);
+          throw error;
+        }
+      ));
 
   async function transliterate_wasm<T extends TransliterateInput>(
     text: T,
@@ -41,14 +50,8 @@ export function createWasmApi(loadBackend: () => Promise<WasmBackend> | WasmBack
   ): Promise<TransliterateOutput<T>> {
     validate_text(text);
     const trans_options = validate_trans_options(trans_options_);
-    const normalized_from = getNormalizedScriptName(from);
-    if (!normalized_from) {
-      throw new Error(`Invalid script name: ${String(from)}`);
-    }
-    const normalized_to = getNormalizedScriptName(to);
-    if (!normalized_to) {
-      throw new Error(`Invalid script name: ${String(to)}`);
-    }
+    const normalized_from = normalizeScriptOrThrow(from);
+    const normalized_to = normalizeScriptOrThrow(to);
 
     if (normalized_from === normalized_to) {
       return (typeof text === 'string' ? text : [...text]) as TransliterateOutput<T>;

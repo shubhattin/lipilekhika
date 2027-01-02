@@ -1,8 +1,9 @@
 package data
 
-import "embed"
+import _ "embed"
 
-// FS contains generated binary artifacts committed to git.
+// ScriptData is the script data, written by `bun run make-script-data`. (It is read by
+// internal/scriptdata/decode.go.)
 //
-//go:embed gob/*
-var FS embed.FS
+//go:embed script_data.txt
+var ScriptData string

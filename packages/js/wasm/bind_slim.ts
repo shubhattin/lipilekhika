@@ -3,13 +3,17 @@
 import init from './pkg/lipilekhika_wasm.js';
 import { createWasmBackend } from './core';
 import type { WasmSource } from '../src/wasm_api';
+import { withCode } from '../src/utils/errors';
 
 let source: WasmSource | null = null;
 
 const backend = createWasmBackend(async () => {
   if (source === null) {
-    throw new Error(
-      "The WASM module is not initialized: call `initWasm(...)` from 'lipilekhika/wasm/slim' first."
+    throw withCode(
+      new Error(
+        "The WASM module is not initialized: call `initWasm(...)` from 'lipilekhika/wasm/slim' first."
+      ),
+      'ERR_LIPI_WASM_NOT_INITIALIZED'
     );
   }
   try {
@@ -29,23 +33,35 @@ const asBytes = <T>(wasm: T) =>
     ? new Uint8Array(wasm.buffer, wasm.byteOffset, wasm.byteLength)
     : wasm;
 
+/**
+ * A `WebAssembly.Module`, also one of another realm: in the Next.js edge sandbox the module
+ * imported with `?module` comes from outside the sandbox, `instanceof` is `false` there
+ */
+const isWasmModule = (wasm: unknown) =>
+  wasm instanceof WebAssembly.Module ||
+  Object.prototype.toString.call(wasm) === '[object WebAssembly.Module]';
+
 /** A `WasmSource`: a module, bytes, a `Response`, a URL, or a promise (checked when awaited) */
 const isWasmSource = (wasm: unknown) =>
   typeof wasm === 'string' ||
-  wasm instanceof WebAssembly.Module ||
+  isWasmModule(wasm) ||
   wasm instanceof ArrayBuffer ||
   ArrayBuffer.isView(wasm) ||
   wasm instanceof URL ||
-  (typeof Response !== 'undefined' && wasm instanceof Response) ||
-  typeof (wasm as PromiseLike<unknown> | null)?.then === 'function';
+  // before `Response`: in Node.js its first access loads `undici` (~20 ms)
+  typeof (wasm as PromiseLike<unknown> | null)?.then === 'function' ||
+  (typeof Response !== 'undefined' && wasm instanceof Response);
 
 export function initWasm(wasm: WasmSource): Promise<void> {
   if (!isWasmSource(wasm)) {
     return Promise.reject(
-      new TypeError(
-        'initWasm needs the WASM module: a WebAssembly.Module, its bytes, a Response or a URL ' +
-          '(eg. of the file `lipilekhika/lipilekhika.wasm`), got ' +
-          String(wasm)
+      withCode(
+        new TypeError(
+          'initWasm needs the WASM module: a WebAssembly.Module, its bytes, a Response or a URL ' +
+            '(eg. of the file `lipilekhika/lipilekhika.wasm`), got ' +
+            String(wasm)
+        ),
+        'ERR_LIPI_INVALID_WASM_SOURCE'
       )
     );
   }

@@ -11,7 +11,7 @@ const VARGAS = {
 
 // Input types
 type ReplacePrevKramaKeysRule = {
-  /** in this we check if the string prev_krama_keys combines string appears before any one of the following_krama_keys */
+  /** Checked in the input: whether the `prev` krama keys come before any one of the `following` ones */
   type: 'replace_prev_krama_keys';
   prev: KramaKeysExtendedType[];
   following: KramaKeysExtendedType[];
@@ -21,40 +21,23 @@ type ReplacePrevKramaKeysRule = {
   replace_with: KramaKeysExtendedType[];
 };
 type DirectReplaceRule = {
+  /** Checked in the output, after every krama that is written */
   type: 'direct_replace';
-  /** set of individual krama key combinations to replace */
-  to_replace: KramaKeysExtendedType[][];
+  /** the krama keys to replace */
+  to_replace: KramaKeysExtendedType[];
   replace_with: (KramaKeysExtendedType | null)[];
   /** If this is present it will take precedence over the replace_with array.
    * Text here will be directly without any krama mappings
    */
   replace_text?: string;
 };
-type CommonRuleTypeAttributes = {
-  /** Specifies if the pattern has to checked in input or output text */
-  check_in: 'input' | 'output';
-  /** Use `replaceAll` to directly replace the pattern with the replace_with string
-   *
-   * **Note** :- Avoid using this pattern as much as possible it can be slower for large inputs
-   *
-   * When the `check_in` is `input` then we replace before the process and
-   * when it is `output` then we replace after the process.
-   *
-   * Always fall back to `use_replace` only when implementation becomes too complex or otherwise.
-   * The *Aim* should be to develop techniques so we dont have to rely on it too much.
-   */
-  use_replace?: boolean;
-};
-type InputRuleTypes = Omit<CommonRuleTypeAttributes, 'check_in'> & {
-  check_in?: CommonRuleTypeAttributes['check_in'];
-} & (ReplacePrevKramaKeysRule | DirectReplaceRule);
 type CustomOptionsRecordType = {
   from_script_name?: script_list_type[];
   from_script_type?: 'brahmic' | 'other' | 'all';
   to_script_name?: script_list_type[];
   to_script_type?: 'brahmic' | 'other' | 'all';
-  rules: InputRuleTypes[];
-} & CommonRuleTypeAttributes;
+  rules: (ReplacePrevKramaKeysRule | DirectReplaceRule)[];
+};
 type InputCustomOptionsType = Record<`${string}:${string}`, CustomOptionsRecordType>;
 
 // Output types
@@ -64,7 +47,7 @@ type out_ReplacePrevKramaKeysRule = Pick<ReplacePrevKramaKeysRule, 'type'> & {
   replace_with: number[];
 };
 type out_DirectReplaceRule = Pick<DirectReplaceRule, 'type'> & {
-  to_replace: number[][];
+  to_replace: number[];
   replace_with: number[];
   replace_text?: string;
 };
@@ -74,7 +57,7 @@ type out_DirectReplaceRule = Pick<DirectReplaceRule, 'type'> & {
 export type TransOptionsType = Record<
   `${string}:${string}`,
   Omit<CustomOptionsRecordType, 'rules'> & {
-    rules: (CommonRuleTypeAttributes & (out_ReplacePrevKramaKeysRule | out_DirectReplaceRule))[];
+    rules: (out_ReplacePrevKramaKeysRule | out_DirectReplaceRule)[];
   }
 >;
 
@@ -88,7 +71,6 @@ const custom_options_input = {
   'all_to_normal:replace_pancham_varga_varna_with_n': {
     from_script_type: 'all',
     to_script_name: ['Normal'],
-    check_in: 'output',
     rules: [
       // ka varga
       // {
@@ -109,7 +91,7 @@ const custom_options_input = {
       // Also accommodates for ज्ञ (jJ -> jn)
       {
         type: 'direct_replace',
-        to_replace: [['G'], ['J']],
+        to_replace: ['G', 'J'],
         replace_with: ['n']
       }
     ]
@@ -122,7 +104,6 @@ const custom_options_input = {
   'brahmic_to_brahmic:replace_pancham_varga_varna_with_anusvAra': {
     from_script_type: 'brahmic',
     to_script_type: 'brahmic',
-    check_in: 'input',
     rules: [
       // ka varga
       {
@@ -165,11 +146,10 @@ const custom_options_input = {
   'all_to_sinhala:use_conjunct_enabling_halant': {
     from_script_type: 'all',
     to_script_name: ['Sinhala'],
-    check_in: 'output',
     rules: [
       {
         type: 'direct_replace',
-        to_replace: [['halant']],
+        to_replace: ['halant'],
         replace_with: [],
         replace_text: '්' + '\u200d'
       }
@@ -179,11 +159,10 @@ const custom_options_input = {
   'all_to_normal:remove_virAma_and_double_virAma': {
     from_script_type: 'all',
     to_script_name: ['Normal', 'Romanized'],
-    check_in: 'output',
     rules: [
       {
         type: 'direct_replace',
-        to_replace: [['double_virama'], ['virama']],
+        to_replace: ['double_virama', 'virama'],
         replace_with: [null]
       }
     ]
@@ -192,11 +171,10 @@ const custom_options_input = {
   'all_to_normal:replace_avagraha_with_a': {
     from_script_type: 'all',
     to_script_name: ['Normal', 'Romanized'],
-    check_in: 'output',
     rules: [
       {
         type: 'direct_replace',
-        to_replace: [['avagraha']],
+        to_replace: ['avagraha'],
         replace_with: ['a-svara']
       }
     ]
@@ -213,8 +191,6 @@ const custom_options_input = {
     from_script_name: ['Normal'],
     to_script_type: 'all',
     // ^ 'all` is the typing script target
-    check_in: 'output',
-    // ^ only a label, does not mean anything for this options
     rules: []
   },
   /**
@@ -224,7 +200,6 @@ const custom_options_input = {
   'all_to_normal:preserve_specific_chars': {
     from_script_type: 'all',
     to_script_name: ['Normal'],
-    check_in: 'output',
     rules: []
   },
   /**
@@ -236,7 +211,6 @@ const custom_options_input = {
   'normal_to_brahmic:include_inherent_vowel': {
     from_script_type: 'other',
     to_script_type: 'brahmic',
-    check_in: 'input',
     rules: []
   },
   /**
@@ -248,7 +222,6 @@ const custom_options_input = {
   'normal_to_brahmic:keep_ascii_numerals': {
     from_script_type: 'other',
     to_script_type: 'brahmic',
-    check_in: 'input',
     rules: []
   }
 } satisfies InputCustomOptionsType;

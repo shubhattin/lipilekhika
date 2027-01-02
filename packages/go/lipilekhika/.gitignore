@@ -1,5 +1,2 @@
-data/*.json
 test_log/
 bench/.tmp/
-
-data/gob/placeholder.txt

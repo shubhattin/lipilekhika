@@ -1,3 +1,4 @@
+use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyString, PyType};
 
@@ -134,6 +135,22 @@ impl TypingDiff {
     }
 }
 
+/// The first character of `key`. A surrogate is read as in UTF-16 (see `with_utf16`).
+fn first_char(key: &Bound<'_, PyString>) -> PyResult<Option<char>> {
+    if key.is_empty()? {
+        return Ok(None);
+    }
+    // SAFETY: a `str` with a character at 0.
+    let first = unsafe { ffi::PyUnicode_ReadChar(key.as_ptr(), 0) };
+    match char::from_u32(first) {
+        Some(ch) => Ok(Some(ch)),
+        None => crate::with_utf16(key, |units| {
+            let first = char::decode_utf16(units.iter().copied()).next();
+            first.map(|ch| ch.unwrap_or(char::REPLACEMENT_CHARACTER))
+        }),
+    }
+}
+
 /// Stateful isolated context for character-by-character input typing.
 ///
 /// It holds the state of the text being typed, so it can not be pickled or copied.
@@ -152,26 +169,14 @@ impl TypingContext {
         py: Python<'_>,
         key: &Bound<'_, PyString>,
     ) -> PyResult<TypingDiff> {
-        // Fast path for valid UTF-8 strings (99.99%+ of calls); lone surrogates fall back to
-        // `py_text` which maps them to U+FFFD like the JS package.
-        let diff = if let Ok(s) = key.to_str() {
-            match s.chars().next() {
-                Some(ch) => self.inner.take_key_input_char(ch),
-                None => self.inner.take_key_input(""),
-            }
-        } else {
-            let key = crate::py_text(key)?;
-            self.inner.take_key_input(&*key)
-        };
-        let diff_add_text = if diff.diff_add_text.is_empty() {
-            PyString::intern(py, "").unbind()
-        } else {
-            PyString::new(py, &diff.diff_add_text).unbind()
+        let (to_delete_chars_count, text, context_length) = match first_char(key)? {
+            Some(ch) => self.inner.take_key_input_char_borrowed(ch),
+            None => (0, "", self.inner.take_key_input("").context_length),
         };
         Ok(TypingDiff {
-            to_delete_chars_count: diff.to_delete_chars_count,
-            diff_add_text,
-            context_length: diff.context_length,
+            to_delete_chars_count,
+            diff_add_text: PyString::new(py, text).unbind(),
+            context_length,
         })
     }
 

@@ -2,11 +2,11 @@
   import { onMount, tick, untrack, type Snippet } from 'svelte';
   import {
     type transliterate,
-    preloadScriptData,
     getAllOptions,
     type ScriptListType,
     type TransliterationOptions
   } from 'lipilekhika';
+  import type { transliterate_wasm } from 'lipilekhika/index_wasm';
   import {
     createTypingContext,
     handleTypingBeforeInputEvent,
@@ -83,7 +83,8 @@
     typing_script: ScriptListType;
     to_script: ScriptListType;
     pwa_snippet?: Snippet;
-    transliterate_func: typeof transliterate;
+    /** the pure JS `transliterate` (synchronous) until the WASM one is loaded */
+    transliterate_func: typeof transliterate | typeof transliterate_wasm;
     current_preset?: PresetListType;
     useNativeNumerals: boolean;
     includeInherentVowel: boolean;
@@ -265,15 +266,7 @@
   let typing_modal_open = $state(false);
 
   // live examples of the typing options in the current script, for the settings popover
-  let option_examples = $state<TypingOptionExamples | null>(null);
-  $effect(() => {
-    const for_script = typing_script;
-    getTypingOptionExamples(for_script)
-      .then((e) => {
-        if (for_script === typing_script) option_examples = e;
-      })
-      .catch(() => (option_examples = null));
-  });
+  const option_examples: TypingOptionExamples = $derived(getTypingOptionExamples(typing_script));
   // the quick toggles under the text, only where the options do something
   const show_option_chips = $derived(
     typing_enabled &&
@@ -325,50 +318,45 @@
   // Set when the user toggles an option by hand: the preset drops to 'none' but the
   // options they picked must stay, so the next preset application is skipped once.
   let keepOptionsOnNextApply = false;
-  // Only the latest `getAllOptions` call may write, so a slow earlier one can't win a race.
-  let applyRun = 0;
 
   // Apply preset options when preset changes or scripts change
   $effect(() => {
     const _currentPreset = current_preset;
     const _typingScript = typing_script;
     const _toScript = to_script;
-    const run = ++applyRun;
 
-    getAllOptions(_typingScript, _toScript).then((all_options) => {
-      if (run !== applyRun) return;
-      untrack(() => {
-        availableOptions = all_options;
+    const all_options = getAllOptions(_typingScript, _toScript);
+    untrack(() => {
+      availableOptions = all_options;
 
-        if (keepOptionsOnNextApply) {
-          keepOptionsOnNextApply = false;
-          return;
-        }
+      if (keepOptionsOnNextApply) {
+        keepOptionsOnNextApply = false;
+        return;
+      }
 
-        const newOptions: TransliterationOptions = Object.fromEntries(
-          all_options.map((v) => [v, false])
-        );
+      const newOptions: TransliterationOptions = Object.fromEntries(
+        all_options.map((v) => [v, false])
+      );
 
-        const preset = PRESETS[_currentPreset];
-        if (preset) {
-          for (const rule of preset.direct_apply_rules) {
-            if (all_options.includes(rule)) {
-              newOptions[rule] = true;
-            }
-          }
-          for (const conditional of preset.conditional_rules) {
-            if (
-              _typingScript === conditional.from &&
-              _toScript === conditional.to &&
-              all_options.includes(conditional.rule)
-            ) {
-              newOptions[conditional.rule] = true;
-            }
+      const preset = PRESETS[_currentPreset];
+      if (preset) {
+        for (const rule of preset.direct_apply_rules) {
+          if (all_options.includes(rule)) {
+            newOptions[rule] = true;
           }
         }
+        for (const conditional of preset.conditional_rules) {
+          if (
+            _typingScript === conditional.from &&
+            _toScript === conditional.to &&
+            all_options.includes(conditional.rule)
+          ) {
+            newOptions[conditional.rule] = true;
+          }
+        }
+      }
 
-        options = newOptions;
-      });
+      options = newOptions;
     });
   });
 
@@ -388,10 +376,7 @@
   });
 
   onMount(() => {
-    const prom = [preloadScriptData(typing_script), preloadScriptData(to_script)];
-    Promise.allSettled(prom).then(() => {
-      handleSubmit(new SubmitEvent('submit'));
-    });
+    handleSubmit(new SubmitEvent('submit'));
   });
 
   $effect(() => {

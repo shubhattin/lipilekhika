@@ -28,6 +28,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Keyboard
 import androidx.compose.material.icons.outlined.Map
@@ -65,6 +66,10 @@ import com.shubhattin.lipilekhika.ui.components.ScriptPickerSheet
 import com.shubhattin.lipilekhika.ui.components.ScriptSelectButton
 import com.shubhattin.lipilekhika.ui.theme.LocalLipiColors
 import com.shubhattin.lipilekhika.ui.theme.scriptFont
+import com.shubhattin.lipilekhika.ui.typinghelp.chart.ChartDownload
+import com.shubhattin.lipilekhika.ui.typinghelp.chart.ChartDownloadButton
+import com.shubhattin.lipilekhika.ui.typinghelp.chart.ChartMenuState
+import com.shubhattin.lipilekhika.ui.typinghelp.chart.ChartMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -112,6 +117,10 @@ fun TypingHelpSheet(script: String, onDismiss: () -> Unit) {
     var showAlternates by rememberSaveable { mutableStateOf(true) }
     var picking by remember { mutableStateOf<Picking?>(null) }
     var infoOpen by remember { mutableStateOf(false) }
+    var spellingsInfoOpen by remember { mutableStateOf(false) }
+    // the Download menu (the chart as an image or a PDF), its alternates follow the checkbox
+    val chartMenu = remember { ChartMenuState(showAlternates) }
+    LaunchedEffect(showAlternates) { chartMenu.alternates = showAlternates }
 
     // the layout of the selected scripts: from the cache at once, else built off the main thread
     val compareWith = if (tab == HelpTab.COMPARE) compare else null
@@ -147,9 +156,14 @@ fun TypingHelpSheet(script: String, onDismiss: () -> Unit) {
             val wide = maxWidth >= 640.dp
             Column(Modifier.fillMaxSize()) {
                 HelpHeader(
+                    // on a phone the controls have no room left, the button goes by the close one
+                    onDownload =
+                        if (wide) null
+                        else ({ if (state is LayoutState.Ready) chartMenu.open = true }),
+                    downloadEnabled = state is LayoutState.Ready,
                     onClose = {
                         scope.launch { sheetState.hide() }.invokeOnCompletion { onDismiss() }
-                    }
+                    },
                 )
                 HelpControls(
                     wide = wide,
@@ -161,6 +175,9 @@ fun TypingHelpSheet(script: String, onDismiss: () -> Unit) {
                     onShowAlternates = { showAlternates = it },
                     onPick = { picking = it },
                     onInfo = { infoOpen = true },
+                    onSpellingsInfo = { spellingsInfoOpen = true },
+                    onDownload =
+                        if (state is LayoutState.Ready) ({ chartMenu.open = true }) else null,
                 )
                 HorizontalDivider(color = LocalLipiColors.current.border)
                 when (val s = state) {
@@ -212,13 +229,26 @@ fun TypingHelpSheet(script: String, onDismiss: () -> Unit) {
         null -> {}
     }
     if (infoOpen) AlternatesInfoDialog(script = current, onDismiss = { infoOpen = false })
+    if (spellingsInfoOpen) {
+        SpellingsInfoDialog(
+            script = current,
+            compare = compare,
+            onDismiss = { spellingsInfoOpen = false },
+        )
+    }
+    ChartDownload(
+        layout = (state as? LayoutState.Ready)?.layout,
+        mode = if (tab == HelpTab.COMPARE) ChartMode.COMPARE else ChartMode.TYPING,
+        showAlternates = showAlternates,
+        state = chartMenu,
+    )
 }
 
 // ---- header and controls ----
 
 /** The title bar: the icon, "Typing help" and a close button */
 @Composable
-private fun HelpHeader(onClose: () -> Unit) {
+private fun HelpHeader(onDownload: (() -> Unit)?, downloadEnabled: Boolean, onClose: () -> Unit) {
     Row(
         Modifier.fillMaxWidth().padding(start = 16.dp, end = 6.dp, bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -231,6 +261,14 @@ private fun HelpHeader(onClose: () -> Unit) {
             tint = MaterialTheme.colorScheme.primary,
         )
         Text("Typing help", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+        if (onDownload != null) {
+            IconAction(
+                Icons.Outlined.Download,
+                "Download chart",
+                onDownload,
+                enabled = downloadEnabled,
+            )
+        }
         IconAction(Icons.Outlined.Close, "Close", onClose)
     }
 }
@@ -250,7 +288,19 @@ private fun HelpControls(
     onShowAlternates: (Boolean) -> Unit,
     onPick: (Picking) -> Unit,
     onInfo: () -> Unit,
+    /** the info of the Compare tab's "Alternates" */
+    onSpellingsInfo: () -> Unit,
+    /** opens the Download menu, null while the layout loads */
+    onDownload: (() -> Unit)?,
 ) {
+    @Composable
+    fun Download(label: Boolean) =
+        ChartDownloadButton(
+            enabled = onDownload != null,
+            onClick = { onDownload?.invoke() },
+            label = label,
+        )
+
     val muted = LocalLipiColors.current.mutedForeground
     val modifier =
         Modifier.fillMaxWidth().padding(start = 16.dp, end = 12.dp, top = 4.dp, bottom = 12.dp)
@@ -274,8 +324,16 @@ private fun HelpControls(
                     modifier = Modifier.width(220.dp),
                 )
                 Spacer(Modifier.weight(1f))
-                AlternatesToggle(showAlternates, onShowAlternates, narrow = true, onInfo = null)
+                AlternatesToggle(
+                    showAlternates,
+                    onShowAlternates,
+                    narrow = true,
+                    onInfo = onSpellingsInfo,
+                    infoLabel = "About alternate spellings",
+                )
+                Download(label = false)
             } else {
+                Download(label = true)
                 Spacer(Modifier.weight(1f))
                 AlternatesToggle(showAlternates, onShowAlternates, narrow = false, onInfo = onInfo)
             }
@@ -312,7 +370,13 @@ private fun HelpControls(
                         onClick = { onPick(Picking.COMPARE) },
                         modifier = Modifier.weight(1f),
                     )
-                    AlternatesToggle(showAlternates, onShowAlternates, narrow = true, onInfo = null)
+                    AlternatesToggle(
+                        showAlternates,
+                        onShowAlternates,
+                        narrow = true,
+                        onInfo = onSpellingsInfo,
+                        infoLabel = "About alternate spellings",
+                    )
                 }
             }
         }
@@ -384,8 +448,9 @@ private fun AlternatesToggle(
     checked: Boolean,
     onChange: (Boolean) -> Unit,
     narrow: Boolean,
-    /** the "About alternate keys" info, only on the typing map */
+    /** the info button: the alternate keys, or the alternate spellings on the Compare tab */
     onInfo: (() -> Unit)?,
+    infoLabel: String = "About alternate keys",
 ) {
     val muted = LocalLipiColors.current.mutedForeground
     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -408,7 +473,7 @@ private fun AlternatesToggle(
         if (onInfo != null) {
             IconAction(
                 Icons.Outlined.Info,
-                "About alternate keys",
+                infoLabel,
                 onInfo,
                 tint = muted,
                 size = 32.dp,

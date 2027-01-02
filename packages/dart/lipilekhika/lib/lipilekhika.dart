@@ -6,7 +6,7 @@
 library;
 
 // Export main transliteration functions
-export 'src/main.dart';
+export 'src/main.dart' hide direct;
 
 // Export typing context functions
 export 'src/typing.dart';

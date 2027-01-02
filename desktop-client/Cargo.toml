@@ -31,6 +31,11 @@ unicode-normalization = "0.1"
 # one running app: a second start hands its request to the first (named pipe / unix socket)
 interprocess = { version = "2", optional = true }
 raw-window-handle = "0.6"
+# the typing chart (PNG / PDF): the text shaped and rasterized from the bundled fonts, the shapes
+# drawn, the PDF pages compressed (all three are already in the tree through GPUI)
+cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash"] }
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
+flate2 = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # tray-icon draws the tray menu with GTK on Linux, its thread runs the GTK main loop

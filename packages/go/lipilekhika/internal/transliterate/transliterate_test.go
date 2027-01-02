@@ -1,12 +1,9 @@
 package transliterate
 
 import (
-	"bytes"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 
@@ -200,37 +197,6 @@ func TestUnknownOptionKey(t *testing.T) {
 	out, err := Transliterate("f", "Normal", "Devanagari", map[string]bool{"normal_to_all:use_typing_chars": true})
 	if err != nil || out != "फ़्" {
 		t.Fatalf("valid option: got %q, %v", out, err)
-	}
-}
-
-// customOptionKeys must follow the key order of custom_options.json (rule order matters).
-func TestCustomOptionKeysOrder(t *testing.T) {
-	root, err := packageRoot()
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw, err := os.ReadFile(filepath.Join(root, "data", "custom_options.json"))
-	if err != nil {
-		t.Skipf("custom_options.json not found: %v", err)
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	if _, err := dec.Token(); err != nil { // opening '{'
-		t.Fatal(err)
-	}
-	var keys []string
-	for dec.More() {
-		tok, err := dec.Token()
-		if err != nil {
-			t.Fatal(err)
-		}
-		keys = append(keys, tok.(string))
-		var skip json.RawMessage
-		if err := dec.Decode(&skip); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if !slices.Equal(keys, customOptionKeys) {
-		t.Fatalf("customOptionKeys out of sync with custom_options.json:\n got  %v\n want %v", customOptionKeys, keys)
 	}
 }
 

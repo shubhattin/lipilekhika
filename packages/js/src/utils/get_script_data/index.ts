@@ -1,471 +1,352 @@
 import type { script_list_type } from '../../utils/lang_list';
-import type { OutputScriptData } from '@lipilekhika/script-data/output_script_data_schema';
-import { fetchScriptDataPayload } from '@lipilekhika/script-data-source';
-import { CharIndexTable, DIRECT_KRAMA_FLAG, SKIP_CHAR_TAG, single_code_point } from './char_table';
+import {
+  BRAHMIC_ALPHABET,
+  BRAHMIC_EXT_OFFSETS,
+  BRAHMIC_OFFSETS,
+  SCRIPT_DATA,
+  TYPING_MAP_DATA
+} from '../../script_data';
+import {
+  CharIndexTable,
+  DIRECT_KRAMA_FLAG,
+  SKIP_CHAR_TAG,
+  prev_index,
+  single_code_point
+} from './char_table';
+import type { UsualChars } from './usual_chars';
 
-const SCRIPT_DATA_PROMISE_CACHE: Partial<Record<script_list_type, Promise<ScriptData>>> = {};
-const SCRIPT_DATA_RESOLVED_CACHE: Partial<Record<script_list_type, ScriptData>> = {};
-
-type _custom_script_chars_arr_type = OutputScriptData['custom_script_chars_arr'][number];
-
+// The kinds of a krama (`ListKind`)
 export const LIST_KIND_NONE = 0;
 export const LIST_KIND_ANYA = 1;
 export const LIST_KIND_VYANJANA = 2;
 export const LIST_KIND_MATRA = 3;
 export const LIST_KIND_SVARA = 4;
 
-export const KRAMA_FLAG_HALANT = 1;
-export const KRAMA_FLAG_NUQTA = 2;
+// Fixed Brahmic krama layout indices (verified at generation time by `make_output_script_data.ts`)
+const KRAMA_SCHWA_IDX = 1;
+const KRAMA_SVARA_MATRA_START = 1;
+const KRAMA_SVARA_MATRA_END = 44;
+export const KRAMA_HALANT_IDX = 49;
+const KRAMA_NUQTA_IDX = 50;
+const KRAMA_VYANJANA_START = 52;
+const KRAMA_VYANJANA_END = 100;
+/** The vocalic r and l, up to `KRAMA_SVARA_MATRA_END` */
+const KRAMA_VOCALIC_START = 37;
 
-export const KRAMA_KIND_NONE = 0;
-export const KRAMA_KIND_HAS_OUTPUT = 1;
-export const KRAMA_KIND_PREFIX_ONLY = 2;
+/** In `krama_pairs`: a text of more than two units */
+export const LONG_TEXT = -1;
 
-export const COMPACT_FLAG_HAS_NEXT = 1;
-export const COMPACT_FLAG_HAS_TRANS = 2;
-export const COMPACT_NO_OVERFLOW = 0xffff;
-
-export type OverflowTransitions = {
-  cps: Int32Array | null;
-  targets: Uint16Array | null;
-  table: CharIndexTable | null;
+/** The `LIST_KIND_*` of a krama in every brahmic script (a svara, then its mAtrA) */
+export const brahmic_krama_kind = (krama_index: number): number => {
+  if (krama_index >= KRAMA_SVARA_MATRA_START && krama_index <= KRAMA_SVARA_MATRA_END)
+    return krama_index % 2 === 1 ? LIST_KIND_SVARA : LIST_KIND_MATRA;
+  const is_vyanjana = krama_index >= KRAMA_VYANJANA_START && krama_index <= KRAMA_VYANJANA_END;
+  return is_vyanjana ? LIST_KIND_VYANJANA : LIST_KIND_NONE;
 };
+
+/** The kind of a text which is read as `krama` */
+function kind_of(krama: readonly number[]): number {
+  const kinds = krama.filter((krama_index) => krama_index !== -1).map(brahmic_krama_kind);
+  if (kinds.includes(LIST_KIND_MATRA) && kinds.includes(LIST_KIND_VYANJANA)) return LIST_KIND_ANYA;
+  return (kinds.includes(LIST_KIND_NONE) ? kinds.at(-1) : kinds[0]) ?? LIST_KIND_NONE;
+}
 
 /**
- * Structure-of-Arrays (SoA) compact trie & metadata table mirroring `text_to_krama_map`
- * / `typing_text_to_krama_map`. Stores 2 inline transitions (covering >99.9% of checks)
- * plus an overflow table in contiguous TypedArrays for fast, zero-allocation walks.
+ * Texts and the krama they are read as: the texts of a script which are not a krama text of one
+ * character, or the keys of a typing map. The longest text is found from the first character on
+ * by following `next_cps`.
  */
-export type CompactTrie = {
-  t0_cp: Int32Array;
-  t1_cp: Int32Array;
-  t0_target: Uint16Array;
-  t1_target: Uint16Array;
-  overflow_idx: Uint16Array;
-  overflow: OverflowTransitions[];
-  single_krama: Int16Array;
-  fallback_list_ref: Int16Array;
-  fallback_krama_idx: Int16Array;
-  custom_back_ref: Int16Array;
-  krama_kind: Uint8Array;
-  flags: Uint8Array;
+export type TextMap = {
   texts: string[];
-  kramas: (number[] | null)[];
+  /** The kramas of each text, `-1` in it: only the start of longer texts. Without any of its own
+   * (`has_krama`) it is the krama with the same text, or empty if there is none. */
+  kramas: (readonly number[])[];
+  has_krama: boolean[];
+  /** The kind of each text: the one of its kramas, if the data has no other one */
+  kinds: Uint8Array;
+  /** The characters that continue each text to a longer one, and the index of that text. `null` if
+   * there are none. */
+  next_cps: (number[] | null)[];
+  next_targets: (number[] | null)[];
+  /** text -> index */
+  by_text: Map<string, number>;
+  /** What a character starts: a text of the map, a krama text of one character, or it is copied */
+  chars: CharIndexTable;
 };
 
-/** This is an addition to the `OutputScriptData` type to add a Map based lookup for some structures
- *
- * The Map can be used for faster lookup than lower bound binary search.
- *
- * O(1) lookup time instead of O(log n) for lower bound binary search. It has resulted in practical performance improvements
- *
- * Single code point keys additionally get a dense `CharIndexTable` (lookup by code point,
- * no string creation or hashing), see `char_table.ts`.
- */
-export type ScriptData = OutputScriptData & {
-  // Script Id based map key
-  /** `key` - krama_text, `value` - index (in array) */
-  map_krama_text_arr: Map<string, number>;
-  /** single code point keys of `krama_text_arr` -> index (first index wins) */
-  char_krama_text_arr: CharIndexTable;
-  /** `key` - text, `value` - index in `text_to_krama_map` */
-  map_text_to_krama_map: Map<string, number>;
-  /** single code point keys of `text_to_krama_map` -> index */
-  char_text_to_krama_map: CharIndexTable;
-  /** `key` - text, `value` - index in `typing_text_to_krama_map` */
-  map_typing_text_to_krama_map: Map<string, number>;
-  /** single code point keys of `typing_text_to_krama_map` -> index */
-  char_typing_text_to_krama_map: CharIndexTable;
-  /** Code points of the `next` list of each `text_to_krama_map` entry (same index), `null` if empty.
-   *
-   * `next` entries are always single characters, so membership checks can compare numbers. */
-  next_cps_text_to_krama_map: (number[] | null)[];
-  /** Same as `next_cps_text_to_krama_map` but for `typing_text_to_krama_map` */
-  next_cps_typing_text_to_krama_map: (number[] | null)[];
-  map_custom_script_chars_arr: Map<
-    string,
-    [_custom_script_chars_arr_type[1], _custom_script_chars_arr_type[2]]
-  >;
-  /** Index in `text_to_krama_map` of a sign written as a consonant + halant (the Tamil anusvAra
+/** The keys of typing. Shared by the scripts with the same `typing_map_ref`. */
+export type TypingMap = TextMap & {
+  /** Index in `custom_chars` of the characters only this script has, else `-1` */
+  custom_back_ref: Int16Array;
+  /** The text of each, the index of its key in the map (`null` if none) and its kind */
+  custom_chars: [text: string, back_ref: number | null, kind: number][];
+};
+
+/** The data of a script, with the tables used to look things up in it */
+export type ScriptData = {
+  script_name: script_list_type;
+  script_type: 'brahmic' | 'other';
+  is_tamil_ext: boolean;
+  /** `''` if it is not a brahmic script */
+  halant: string;
+  /** `null` if it has none, or is not a brahmic script */
+  nuqta: string | null;
+  /** The inherent vowel is not read at the end of a word (brahmic) */
+  schwa_property: boolean;
+  /** The inherent vowel, `''` in a brahmic script */
+  schwa_character: string;
+  typing_map_ref: string;
+  /** Built on first use, see `typing_map_of` */
+  typing_map: TypingMap | null;
+  map: TextMap;
+  /** Index in `map` of a sign written as a consonant + halant (the Tamil anusvAra
    * ம்), `-1` if the script has none. Where the sign cannot be it is that consonant + halant. */
   dead_consonant_sign_index: number;
-  /** Flat krama text strings (avoids tuple indirection) */
+  /** The text of each krama. The same index is the same letter in every script. */
   krama_texts: string[];
-  /** Flat per-krama ListKind tags (`LIST_KIND_*`) */
+  /** krama text -> index (first index wins) */
+  krama_by_text: Map<string, number>;
+  /** The krama texts as numbers, the first unit in the low half and the second in the high one.
+   * `LONG_TEXT` for a longer text. */
+  krama_pairs: Int32Array;
+  /** `LIST_KIND_*` of each krama (brahmic scripts) */
   krama_kinds: Uint8Array;
-  /** Flat per-krama flags (`KRAMA_FLAG_HALANT | KRAMA_FLAG_NUQTA`) */
-  krama_flags: Uint8Array;
-  /** Flat per-krama linked matra krama index for svaras (`-1` otherwise) */
+  /** The krama of the mAtrA of each svara, `-1` for the others */
   krama_matra_idx: Int16Array;
-  /** Flat per-list ListKind tags */
-  list_kinds: Uint8Array;
-  /** Flat per-list linked matra krama index for svaras (`-1` otherwise) */
-  list_matra_idx: Int16Array;
-  /** Combined single-code-point lookup for non-typing transliteration */
-  combined_char_table: CharIndexTable;
-  /** Combined single-code-point lookup for typing mode (`Normal -> self`), lazily initialized */
-  typing_combined_char_table: CharIndexTable | null;
-  /** Compact SoA trie for `text_to_krama_map` */
-  compact_map: CompactTrie;
-  /** Compact SoA trie for `typing_text_to_krama_map` */
-  compact_typing_map: CompactTrie;
+  /** The action table of the usual characters (`usual_chars_of`), built on first use */
+  usual_chars: UsualChars | null;
 };
 
-const list_kind_of = (t: string | undefined): number => {
-  switch (t) {
-    case 'anya':
-      return LIST_KIND_ANYA;
-    case 'vyanjana':
-      return LIST_KIND_VYANJANA;
-    case 'mAtrA':
-      return LIST_KIND_MATRA;
-    case 'svara':
-      return LIST_KIND_SVARA;
-    default:
-      return LIST_KIND_NONE;
-  }
-};
-
-const ALWAYS_SKIP_CPS = [
-  0x20, // ' '
-  0x0a, // '\n'
-  0x0d, // '\r'
-  0x09, // '\t'
-  0x2c, // ','
-  0x21, // '!'
-  0x40, // '@'
-  0x3f, // '?'
-  0x25 // '%'
-];
-
-const build_combined_char_table = (
-  map_keys: readonly string[],
-  krama_keys: readonly string[]
-): CharIndexTable => {
-  const entries: [number, number][] = [];
-  for (let i = 0; i < ALWAYS_SKIP_CPS.length; i++) {
-    entries.push([ALWAYS_SKIP_CPS[i], SKIP_CHAR_TAG]);
-  }
-  for (let i = 0; i < map_keys.length; i++) {
-    const cp = single_code_point(map_keys[i]);
-    if (cp !== -1) entries.push([cp, i]);
-  }
-  for (let i = 0; i < krama_keys.length; i++) {
-    const cp = single_code_point(krama_keys[i]);
-    if (cp !== -1) entries.push([cp, i | DIRECT_KRAMA_FLAG]);
-  }
-  // '~' is a skip char unless already present in map_keys or krama_keys (first entry wins)
-  entries.push([0x7e, SKIP_CHAR_TAG]);
-  return new CharIndexTable(entries);
-};
-
-const make_overflow_transitions = (cps: number[], targets: number[]): OverflowTransitions => {
-  if (cps.length <= 4) {
-    return {
-      cps: Int32Array.from(cps),
-      targets: Uint16Array.from(targets),
-      table: null
-    };
-  }
-  const entries: [number, number][] = [];
-  for (let i = 0; i < cps.length; i++) {
-    entries.push([cps[i], targets[i]]);
-  }
-  return {
-    cps: null,
-    targets: null,
-    table: new CharIndexTable(entries)
-  };
-};
-
-type RawMapEntry = readonly [
-  string,
-  {
-    next?: string[] | null;
-    krama?: number[] | null;
-    fallback_list_ref?: number | null;
-    custom_back_ref?: number | null;
-  }
-];
-
-const build_compact_trie = (
-  entries: readonly RawMapEntry[],
-  lookup: Map<string, number>,
-  next_cps_list: (number[] | null)[],
-  krama_lookup: Map<string, number> | null
-): CompactTrie => {
-  const n = entries.length;
-  const t0_cp = new Int32Array(n).fill(-1);
-  const t1_cp = new Int32Array(n).fill(-1);
-  const t0_target = new Uint16Array(n);
-  const t1_target = new Uint16Array(n);
-  const overflow_idx = new Uint16Array(n).fill(COMPACT_NO_OVERFLOW);
-  const overflow: OverflowTransitions[] = [];
-  const single_krama = new Int16Array(n).fill(-1);
-  const fallback_list_ref = new Int16Array(n).fill(-1);
-  const fallback_krama_idx = new Int16Array(n).fill(-1);
-  const custom_back_ref = new Int16Array(n).fill(-1);
-  const krama_kind = new Uint8Array(n);
-  const flags = new Uint8Array(n);
-  const texts: string[] = Array.from({ length: n });
-  const kramas: (number[] | null)[] = Array.from({ length: n });
-
-  for (let i = 0; i < n; i++) {
-    const [text, val] = entries[i];
-    texts[i] = text;
-    const krama = val.krama ?? null;
-    kramas[i] = krama;
-
-    let kind = KRAMA_KIND_NONE;
-    if (krama !== null && krama.length > 0) {
-      if (krama.length === 1 && krama[0] >= 0) {
-        kind = KRAMA_KIND_HAS_OUTPUT;
-        single_krama[i] = krama[0];
-      } else {
-        let has_out = false;
-        let has_neg = false;
-        for (let j = 0; j < krama.length; j++) {
-          if (krama[j] !== -1) has_out = true;
-          else has_neg = true;
-        }
-        if (has_out) kind = KRAMA_KIND_HAS_OUTPUT;
-        else if (has_neg) kind = KRAMA_KIND_PREFIX_ONLY;
-      }
+/** Text of the block of a script: an offset in the block is one character of the alphabet, or
+ * `~` and one, and `` ` `` is before a character which is not an offset */
+export const decodeBrahmicText = (text: string, base: number): string => {
+  if (base === 0) return text;
+  let decoded = '';
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i];
+    if (char === '`') {
+      decoded += text[++i];
+      continue;
     }
-    krama_kind[i] = kind;
-
-    if (val.fallback_list_ref !== undefined && val.fallback_list_ref !== null) {
-      fallback_list_ref[i] = val.fallback_list_ref;
-    }
-    if (val.custom_back_ref !== undefined && val.custom_back_ref !== null) {
-      custom_back_ref[i] = val.custom_back_ref;
-    }
-    if (kind === KRAMA_KIND_NONE && krama_lookup !== null) {
-      const idx = krama_lookup.get(text);
-      if (idx !== undefined) fallback_krama_idx[i] = idx;
-    }
-
-    const next_cps = next_cps_list[i];
-    let f = val.next && val.next.length > 0 ? COMPACT_FLAG_HAS_NEXT : 0;
-    if (next_cps !== null) {
-      const t_cps: number[] = [];
-      const t_targets: number[] = [];
-      for (let j = 0; j < next_cps.length; j++) {
-        const cp = next_cps[j];
-        const next_idx = lookup.get(text + String.fromCodePoint(cp));
-        if (next_idx !== undefined) {
-          t_cps.push(cp);
-          t_targets.push(next_idx);
-        }
-      }
-      if (t_cps.length >= 1) {
-        f |= COMPACT_FLAG_HAS_TRANS;
-        t0_cp[i] = t_cps[0];
-        t0_target[i] = t_targets[0];
-      }
-      if (t_cps.length >= 2) {
-        t1_cp[i] = t_cps[1];
-        t1_target[i] = t_targets[1];
-      }
-      if (t_cps.length > 2) {
-        overflow_idx[i] = overflow.length;
-        overflow.push(make_overflow_transitions(t_cps.slice(2), t_targets.slice(2)));
-      }
-    }
-    flags[i] = f;
+    const offsets = char === '~' ? BRAHMIC_EXT_OFFSETS : BRAHMIC_OFFSETS;
+    const index = BRAHMIC_ALPHABET.indexOf(char === '~' ? text[++i] : char);
+    decoded += index === -1 ? char : String.fromCodePoint(base + offsets[index]);
   }
-
-  return {
-    t0_cp,
-    t1_cp,
-    t0_target,
-    t1_target,
-    overflow_idx,
-    overflow,
-    single_krama,
-    fallback_list_ref,
-    fallback_krama_idx,
-    custom_back_ref,
-    krama_kind,
-    flags,
-    texts,
-    kramas
-  };
+  return decoded;
 };
 
-/**
- * Lazily finishes typing-mode lookups on `to_script_data` that depend on `Normal`'s krama table.
- * Runs at most once per target script.
- */
-export const ensureTypingLookups = (
-  to_script_data: ScriptData,
-  normal_script_data: ScriptData
-): CharIndexTable => {
-  if (to_script_data.typing_combined_char_table !== null) {
-    return to_script_data.typing_combined_char_table;
-  }
-  const typing_trie = to_script_data.compact_typing_map;
-  const table = build_combined_char_table(typing_trie.texts, normal_script_data.krama_texts);
-  const krama_lookup = normal_script_data.map_krama_text_arr;
-  const kinds = typing_trie.krama_kind;
-  const fb = typing_trie.fallback_krama_idx;
-  const texts = typing_trie.texts;
-  for (let i = 0; i < kinds.length; i++) {
-    if (kinds[i] === KRAMA_KIND_NONE) {
-      const idx = krama_lookup.get(texts[i]);
-      if (idx !== undefined) fb[i] = idx;
-    }
-  }
-  to_script_data.typing_combined_char_table = table;
-  return table;
-};
+type MapEntry = [text: string, krama: number[] | null, kind: number, back_ref: number];
 
-const dead_consonant_sign_index = (script_data: OutputScriptData): number => {
-  if (script_data.script_type !== 'brahmic') return -1;
-  const halant = script_data.halant;
-  const type_of = (krama_index: number) =>
-    script_data.list[script_data.krama_text_arr[krama_index]?.[1] ?? -1]?.type;
-  return script_data.text_to_krama_map.findIndex(([text, { krama }]) => {
-    if (!krama || krama.length !== 1 || type_of(krama[0]) === 'vyanjana') return false;
-    if (!text.endsWith(halant)) return false;
-    const consonant = text.slice(0, -halant.length);
-    return (
-      single_code_point(consonant) !== -1 &&
-      type_of(script_data.krama_text_arr.findIndex(([t]) => t === consonant)) === 'vyanjana'
-    );
-  });
-};
+/** `text:krama/krama:kind:back_ref,...`, the empty fields at the end are left out */
+const decode_entries = (data: string, base: number): MapEntry[] =>
+  data === ''
+    ? []
+    : data.split(',').map((item) => {
+        const [text, krama, kind, back_ref] = item.split(':');
+        return [
+          decodeBrahmicText(text, base),
+          krama ? krama.split('/').map(Number) : null,
+          Number(kind || LIST_KIND_NONE),
+          Number(back_ref || -1)
+        ];
+      });
 
-/** first index wins (to not repeat the same key and match lower bound binary search behaviour) */
-const make_index_map = (keys: readonly string[]) => {
+const sort_entries = (entries: MapEntry[]) =>
+  entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+
+const prefix_of = (text: string) => text.slice(0, Math.max(prev_index(text, text.length), 0));
+
+/** (first index wins) */
+const index_by_text = (texts: readonly string[]) => {
   const map = new Map<string, number>();
-  for (let i = 0; i < keys.length; i++) {
-    if (!map.has(keys[i])) map.set(keys[i], i);
-  }
+  texts.forEach((text, i) => {
+    if (!map.has(text)) map.set(text, i);
+  });
   return map;
 };
 
-const make_next_cps = (map: readonly (readonly [string, { next?: string[] | null }])[]) =>
-  map.map(([, value]) => {
-    const next = value.next;
-    if (!next || next.length === 0) return null;
-    const cps: number[] = [];
-    for (const n of next) {
-      const cp = single_code_point(n);
-      if (cp !== -1) cps.push(cp);
-    }
-    return cps.length > 0 ? cps : null;
+/** Blank spaces and punctuation: never looked up, copied as they are */
+const SKIP_CHARS = ' \n\r\t,!@?%';
+
+/**
+ * @param krama_texts of the script the texts are in (`Normal` for the keys of a typing map)
+ * @param krama_by_text of the same
+ */
+const build_text_map = (
+  entries: MapEntry[],
+  krama_texts: string[],
+  krama_by_text: Map<string, number>,
+  main_block_id: number
+): TextMap => {
+  const texts = entries.map(([text]) => text);
+  const kramas = entries.map(([text, krama]) => {
+    const krama_index = krama_by_text.get(text);
+    return krama ?? (krama_index === undefined ? [] : [krama_index]);
+  });
+  const by_text = index_by_text(texts);
+  const next_cps: (number[] | null)[] = texts.map(() => null);
+  const next_targets: (number[] | null)[] = texts.map(() => null);
+  const chars = new CharIndexTable(main_block_id);
+  for (const char of SKIP_CHARS) chars.add(char.charCodeAt(0), SKIP_CHAR_TAG);
+  texts.forEach((text, i) => {
+    chars.add(single_code_point(text), i);
+    const prefix = prefix_of(text);
+    const index = prefix === '' ? undefined : by_text.get(prefix);
+    if (index === undefined) return;
+    (next_cps[index] ??= []).push(text.codePointAt(prefix.length)!);
+    (next_targets[index] ??= []).push(i);
+  });
+  krama_texts.forEach((text, i) => chars.add(single_code_point(text), i | DIRECT_KRAMA_FLAG));
+  // (a letter in some romanization schemes)
+  chars.add(0x7e /* ~ */, SKIP_CHAR_TAG);
+  return {
+    texts,
+    kramas,
+    has_krama: entries.map(([, krama]) => krama !== null),
+    kinds: Uint8Array.from(entries, ([, , kind], i) => kind || kind_of(kramas[i])),
+    next_cps,
+    next_targets,
+    by_text,
+    chars
+  };
+};
+
+/** Format: `flags base typing_map_ref krama_texts map` (`base` in hex, flags: `0` not a brahmic
+ * script, `1`, `2` with the schwa property, `3` and `4` the same without letters for the vocalic r
+ * and l) */
+const decode_script_data = (script_name: script_list_type): ScriptData => {
+  const [flags, base_hex, typing_map_ref, krama_data, map_data] =
+    SCRIPT_DATA[script_name].split(' ');
+  const base = base_hex === '' ? 0 : parseInt(base_hex, 16);
+  const is_brahmic = flags !== '0';
+
+  const krama_texts = decodeBrahmicText(krama_data, base).split(',');
+  const krama_by_text = index_by_text(krama_texts);
+  const count = krama_texts.length;
+  const krama_pairs = Int32Array.from(krama_texts, (text) =>
+    // (the code of a missing unit is NaN, 0 here)
+    text.length > 2 ? LONG_TEXT : text.charCodeAt(0) | (text.charCodeAt(1) << 16)
+  );
+  const krama_kinds = new Uint8Array(count);
+  const krama_matra_idx = new Int16Array(count).fill(-1);
+  const halant = is_brahmic ? krama_texts[KRAMA_HALANT_IDX] : '';
+  const nuqta = (is_brahmic && krama_texts[KRAMA_NUQTA_IDX]) || null;
+  krama_texts.forEach((text, i) => {
+    if (!is_brahmic) return;
+    krama_kinds[i] = brahmic_krama_kind(i);
+    // In the canonical layout (`1..=44`), every svara sits at an odd index `i` with its mAtrA at
+    // `i + 1`. When a script writes a short and long vowel identically (`text === krama_texts[i - 2]`,
+    // e.g. Devanagari short `e`/`o` reusing `E`/`O`), point to the earlier mAtrA at `i - 1`.
+    if (krama_kinds[i] === LIST_KIND_SVARA)
+      krama_matra_idx[i] = i >= 3 && text === krama_texts[i - 2] ? i - 1 : i + 1;
   });
 
-const get_runtime_script_data = async (
-  script_name: script_list_type,
-  script_data_: Promise<OutputScriptData>
-): Promise<ScriptData> => {
-  const script_data = await script_data_;
-  const krama_keys = script_data.krama_text_arr.map((v) => v[0]);
-  const text_to_krama_keys = script_data.text_to_krama_map.map((v) => v[0]);
-  const typing_text_to_krama_keys = script_data.typing_text_to_krama_map.map((v) => v[0]);
-
-  const map_krama_text_arr = make_index_map(krama_keys);
-  const map_text_to_krama_map = make_index_map(text_to_krama_keys);
-  const map_typing_text_to_krama_map = make_index_map(typing_text_to_krama_keys);
-  const next_cps_text_to_krama_map = make_next_cps(script_data.text_to_krama_map);
-  const next_cps_typing_text_to_krama_map = make_next_cps(script_data.typing_text_to_krama_map);
-
-  // Flat list and krama metadata tables
-  const list_len = script_data.list.length;
-  const list_kinds = new Uint8Array(list_len);
-  const list_matra_idx = new Int16Array(list_len).fill(-1);
-  for (let i = 0; i < list_len; i++) {
-    const item = script_data.list[i];
-    const k = list_kind_of(item.type);
-    list_kinds[i] = k;
-    if (k === LIST_KIND_SVARA && 'mAtrA_krama_ref' in item && item.mAtrA_krama_ref?.length) {
-      list_matra_idx[i] = item.mAtrA_krama_ref[0];
-    }
+  const entries = decode_entries(map_data, base);
+  const texts = new Set(entries.map(([text]) => text));
+  // To keep the embedded script data compact (~16 KB), the generator omits two kinds of entries
+  // that are reconstructed losslessly here:
+  // 1. Multi-character krama texts (e.g. `kh`, `ai`) that simply map to their own krama index
+  //    (except vocalic r/l on scripts with flags > 2 like Tamil, where ரு is ர + ு, not ऋ).
+  krama_texts.forEach((text, i) => {
+    if (prefix_of(text) === '' || texts.has(text)) return;
+    if (Number(flags) > 2 && i >= KRAMA_VOCALIC_START && i <= KRAMA_SVARA_MATRA_END) return;
+    texts.add(text);
+    entries.push([text, [i], LIST_KIND_NONE, -1]);
+  });
+  // 2. Intermediate ancestor prefixes of longer entries (e.g. `kS` before `kSh`), needed so the
+  //    character-by-character trie walk can reach them. Note: iterating `entries` while pushing
+  //    new prefixes intentionally visits newly added prefixes too, walking all the way down to
+  //    length 1.
+  for (const [text] of entries) {
+    const prefix = prefix_of(text);
+    if (prefix === '' || texts.has(prefix)) continue;
+    texts.add(prefix);
+    const krama = krama_by_text.get(prefix);
+    entries.push([prefix, krama === undefined ? null : [krama], LIST_KIND_NONE, -1]);
   }
+  const map = build_text_map(sort_entries(entries), krama_texts, krama_by_text, base >> 7);
 
-  const krama_len = script_data.krama_text_arr.length;
-  const krama_kinds = new Uint8Array(krama_len);
-  const krama_flags = new Uint8Array(krama_len);
-  const krama_matra_idx = new Int16Array(krama_len).fill(-1);
-  const is_brahmic = script_data.script_type === 'brahmic';
-  const halant = is_brahmic ? script_data.halant : null;
-  const nuqta = is_brahmic ? (script_data.nuqta ?? null) : null;
-  for (let i = 0; i < krama_len; i++) {
-    const [text, ref] = script_data.krama_text_arr[i];
-    if (ref !== null && ref >= 0 && ref < list_len) {
-      krama_kinds[i] = list_kinds[ref];
-      krama_matra_idx[i] = list_matra_idx[ref];
-    }
-    let kf = 0;
-    if (halant !== null && text === halant) kf |= KRAMA_FLAG_HALANT;
-    if (nuqta !== null && text === nuqta) kf |= KRAMA_FLAG_NUQTA;
-    krama_flags[i] = kf;
-  }
-
-  const resolved: ScriptData = {
-    ...script_data,
-    map_krama_text_arr,
-    char_krama_text_arr: CharIndexTable.from_keys(krama_keys),
-    map_text_to_krama_map,
-    char_text_to_krama_map: CharIndexTable.from_keys(text_to_krama_keys),
-    map_typing_text_to_krama_map,
-    char_typing_text_to_krama_map: CharIndexTable.from_keys(typing_text_to_krama_keys),
-    next_cps_text_to_krama_map,
-    next_cps_typing_text_to_krama_map,
-    map_custom_script_chars_arr: new Map(
-      script_data.custom_script_chars_arr.map((v) => [v[0], [v[1], v[2]]])
-    ),
-    dead_consonant_sign_index: dead_consonant_sign_index(script_data),
-    krama_texts: krama_keys,
+  const is_consonant = (text: string) =>
+    single_code_point(text) !== -1 && krama_kinds[krama_by_text.get(text)!] === LIST_KIND_VYANJANA;
+  return {
+    script_name,
+    script_type: is_brahmic ? 'brahmic' : 'other',
+    is_tamil_ext: script_name === 'Tamil-Extended',
+    halant,
+    nuqta,
+    schwa_property: is_brahmic && Number(flags) % 2 === 0,
+    schwa_character: is_brahmic ? '' : krama_texts[KRAMA_SCHWA_IDX],
+    typing_map_ref,
+    typing_map: null,
+    map,
+    dead_consonant_sign_index: is_brahmic
+      ? map.texts.findIndex(
+          (text, i) =>
+            map.has_krama[i] &&
+            map.kramas[i].length === 1 &&
+            krama_kinds[map.kramas[i][0]] !== LIST_KIND_VYANJANA &&
+            text.endsWith(halant) &&
+            is_consonant(text.slice(0, -halant.length))
+        )
+      : -1,
+    krama_texts,
+    krama_by_text,
+    krama_pairs,
     krama_kinds,
-    krama_flags,
     krama_matra_idx,
-    list_kinds,
-    list_matra_idx,
-    combined_char_table: build_combined_char_table(text_to_krama_keys, krama_keys),
-    typing_combined_char_table: null,
-    compact_map: build_compact_trie(
-      script_data.text_to_krama_map,
-      map_text_to_krama_map,
-      next_cps_text_to_krama_map,
-      map_krama_text_arr
-    ),
-    compact_typing_map: build_compact_trie(
-      script_data.typing_text_to_krama_map,
-      map_typing_text_to_krama_map,
-      next_cps_typing_text_to_krama_map,
-      null
-    )
+    usual_chars: null
   };
-  SCRIPT_DATA_RESOLVED_CACHE[script_name] = resolved;
-  return resolved;
+};
+
+/** Format: `parent_ref entries custom_chars`, the entries are added to the ones of the parent */
+const decode_typing_entries = (ref: string): MapEntry[] => {
+  const [parent_ref, data] = TYPING_MAP_DATA[ref].split(' ');
+  const entries = decode_entries(data, 0);
+  if (parent_ref === '') return entries;
+  const merged = [...decode_typing_entries(parent_ref), ...entries];
+  return sort_entries([...new Map(merged.map((entry) => [entry[0], entry])).values()]);
+};
+
+const decode_typing_map = (ref: string): TypingMap => {
+  const entries = ref === '' ? [] : decode_typing_entries(ref);
+  const custom_data = ref === '' ? '' : TYPING_MAP_DATA[ref].split(' ')[2];
+  const normal = getScriptData('Normal');
+  return {
+    ...build_text_map(entries, normal.krama_texts, normal.krama_by_text, 0),
+    custom_back_ref: Int16Array.from(entries, ([, , , back_ref]) => back_ref),
+    custom_chars:
+      custom_data === ''
+        ? []
+        : custom_data.split(',').map((item) => {
+            const [text, back_ref, kind] = item.split(':');
+            return [text, back_ref ? Number(back_ref) : null, Number(kind || LIST_KIND_NONE)];
+          })
+  };
+};
+
+const SCRIPTS = new Map<string, ScriptData>();
+const TYPING_MAPS = new Map<string, TypingMap>();
+
+/**
+ * The data of a script. The data of all scripts is embedded in the package (`src/script_data`,
+ * generated by `make-script-data`) in a compact encoded form: each script is decoded and its
+ * lookup tables are built on its first use, so unused scripts cost no startup time or memory.
+ */
+export const getScriptData = (script_name: script_list_type): ScriptData => {
+  let script_data = SCRIPTS.get(script_name);
+  if (script_data === undefined)
+    SCRIPTS.set(script_name, (script_data = decode_script_data(script_name)));
+  return script_data;
 };
 
 /**
- * Synchronously returns already-loaded script data, or `undefined` if not yet resolved.
+ * The typing map of a script (with no keys for `Normal`). It is only needed for typing and the
+ * options which use the typing characters, so the other uses of a script never build it.
  */
-export const getScriptDataSync = (script_name: script_list_type): ScriptData | undefined =>
-  SCRIPT_DATA_RESOLVED_CACHE[script_name];
-
-/**
- * Gets the script data for a given script name
- * @param script_name - The name of the script to get the data for
- * @returns The script data
- */
-export const getScriptData = async (script_name: script_list_type): Promise<ScriptData> => {
-  const cached = SCRIPT_DATA_RESOLVED_CACHE[script_name];
-  if (cached !== undefined) return cached;
-  if (!SCRIPT_DATA_PROMISE_CACHE[script_name]) {
-    SCRIPT_DATA_PROMISE_CACHE[script_name] = get_runtime_script_data(
-      script_name,
-      fetchScriptDataPayload(script_name)
-    ).catch((error) => {
-      delete SCRIPT_DATA_PROMISE_CACHE[script_name];
-      delete SCRIPT_DATA_RESOLVED_CACHE[script_name];
-      throw error;
-    });
-  }
-  return SCRIPT_DATA_PROMISE_CACHE[script_name]!;
+export const typing_map_of = (script_data: ScriptData): TypingMap => {
+  if (script_data.typing_map !== null) return script_data.typing_map;
+  const ref = script_data.typing_map_ref;
+  let typing_map = TYPING_MAPS.get(ref);
+  if (typing_map === undefined) TYPING_MAPS.set(ref, (typing_map = decode_typing_map(ref)));
+  return (script_data.typing_map = typing_map);
 };

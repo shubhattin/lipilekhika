@@ -1,9 +1,10 @@
 package typing
 
 import (
-	"strings"
+	"bytes"
 	"time"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/shubhattin/lipilekhika/packages/go/lipilekhika/internal/scriptdata"
 	"github.com/shubhattin/lipilekhika/packages/go/lipilekhika/internal/transliterate"
@@ -35,35 +36,6 @@ type TypingContextOptions struct {
 	IncludeInherentVowel *bool
 }
 
-func withDefaults(opts *TypingContextOptions) TypingContextOptions {
-	out := TypingContextOptions{
-		AutoContextClearTimeMs: intPtr(DefaultAutoContextClearTimeMs),
-		UseNativeNumerals:      boolPtr(DefaultUseNativeNumerals),
-		IncludeInherentVowel:   boolPtr(DefaultIncludeInherentVowel),
-	}
-	if opts == nil {
-		return out
-	}
-	if opts.AutoContextClearTimeMs != nil {
-		out.AutoContextClearTimeMs = intPtr(*opts.AutoContextClearTimeMs)
-	}
-	if opts.UseNativeNumerals != nil {
-		out.UseNativeNumerals = boolPtr(*opts.UseNativeNumerals)
-	}
-	if opts.IncludeInherentVowel != nil {
-		out.IncludeInherentVowel = boolPtr(*opts.IncludeInherentVowel)
-	}
-	return out
-}
-
-func boolPtr(v bool) *bool {
-	return &v
-}
-
-func intPtr(v int) *int {
-	return &v
-}
-
 // TypingDiff is the result of processing a single key input.
 type TypingDiff struct {
 	// Number of characters that should be deleted from the current "app" input state.
@@ -77,13 +49,15 @@ type TypingDiff struct {
 // TypingContext is a stateful isolated context for character-by-character input typing.
 // It is synchronous and uses the Go script data cache.
 type TypingContext struct {
-	normalizedTypingLang string
+	run    transliterate.Run
+	script *scriptdata.ScriptData
 
-	useNativeNumerals    bool
-	includeInherentVowel bool
-
-	currInput  string
-	currOutput string
+	// the input of the context and its output (the arrays are used again)
+	currInput  []byte
+	currOutput []byte
+	// The key before currInput is a letter of the same word: its context was cleared as no key changes it
+	// any more, or committed. (Between two romanizations ॐ is read only at the start of a word.)
+	startsInWord bool
 	// context length returned for the last key (0 after a clear)
 	currContextLength int
 	// currInput length in runes (keys)
@@ -92,15 +66,12 @@ type TypingContext struct {
 	nextTrimLength int
 
 	autoContextClearTimeMs int64
-	lastTime               time.Time
+	// when the last key was typed (see now), 0 if there is none
+	lastTime time.Duration
 
-	fromScriptData *scriptdata.ScriptData
-	toScriptData   *scriptdata.ScriptData
-	transOptions   map[string]bool
-	customRules    []scriptdata.Rule
-
-	// Buffers reused across keys (typing re-transliterates the context on every key).
-	scratch transliterate.TransliterateScratch
+	// Where the transliteration of the next key resumes: only the rest of currInput is transliterated and
+	// diffed (the time of a key does not depend on the length of the context).
+	checkpoints transliterate.Checkpoints
 }
 
 // NewTypingContext creates a new typing context for the given script/language.
@@ -108,52 +79,58 @@ type TypingContext struct {
 // typingLang can be a script or language name/alias (normalized via GetNormalizedScriptName).
 // options configures timing and inherent vowel / numeral behavior.
 func NewTypingContext(typingLang string, options *TypingContextOptions) (*TypingContext, error) {
-	opts := withDefaults(options)
-
-	normalized, err := scriptdata.GetNormalizedScriptName(typingLang)
+	normal, err := scriptdata.GetScriptData("Normal")
 	if err != nil {
 		return nil, err
 	}
-
-	fromData, err := scriptdata.GetScriptData("Normal")
+	script, err := scriptdata.GetScriptData(typingLang)
 	if err != nil {
 		return nil, err
 	}
-	toData, err := scriptdata.GetScriptData(normalized)
-	if err != nil {
-		return nil, err
+	if options == nil {
+		options = &TypingContextOptions{}
 	}
-	customOpts, err := scriptdata.GetCustomOptionsMap()
-	if err != nil {
-		return nil, err
-	}
-	resolved := transliterate.ResolveTransliterationRules(fromData, toData, customOpts, nil)
-
-	return &TypingContext{
-		normalizedTypingLang:   normalized,
-		useNativeNumerals:      *opts.UseNativeNumerals,
-		includeInherentVowel:   *opts.IncludeInherentVowel,
-		autoContextClearTimeMs: int64(*opts.AutoContextClearTimeMs),
+	c := &TypingContext{
+		script:                 script,
+		autoContextClearTimeMs: int64(valueOr(options.AutoContextClearTimeMs, DefaultAutoContextClearTimeMs)),
 		nextTrimLength:         contextTrimLength,
-		fromScriptData:         fromData,
-		toScriptData:           toData,
-		transOptions:           resolved.TransOptions,
-		customRules:            resolved.CustomRules,
-	}, nil
+	}
+	c.run.Config.Init(normal, script, true)
+	c.run.Config.UseNativeNumerals = valueOr(options.UseNativeNumerals, DefaultUseNativeNumerals)
+	c.run.Config.IncludeInherentVowel = valueOr(options.IncludeInherentVowel, DefaultIncludeInherentVowel)
+	return c, nil
+}
+
+func valueOr[T any](value *T, defaultValue T) T {
+	if value == nil {
+		return defaultValue
+	}
+	return *value
+}
+
+var clockStart = time.Now()
+
+// now is the time on the monotonic clock. (time.Now also reads the wall clock, which takes about as
+// long as the rest of a key.)
+func now() time.Duration {
+	return time.Since(clockStart) + 1
 }
 
 // ClearContext clears all internal state and contexts.
 func (c *TypingContext) ClearContext() {
-	c.lastTime = time.Time{}
-	c.currInput = ""
-	c.currOutput = ""
+	c.lastTime = 0
+	c.currInput = c.currInput[:0]
+	c.currOutput = c.currOutput[:0]
+	c.startsInWord = false
+	c.checkpoints = transliterate.Checkpoints{}
 	c.currContextLength = 0
 	c.currInputLength = 0
 	c.nextTrimLength = contextTrimLength
 }
 
-// Typing keeps the input of the current context and transliterates all of it on every key. The
-// context is cleared at a space or punctuation, but a long run of letters would keep growing.
+// Typing keeps the input of the current context: a key transliterates it from the last token on (see
+// TypingContext.checkpoints), an option change all of it. The context is cleared at a space or
+// punctuation, but a long run of letters would keep growing.
 // Once the context input is contextTrimLength keys (runes) long, its start is committed,
 // keeping about the last contextKeepLength (see commitContextStart). Counted in runes, like the
 // TS (code points) and Rust (chars) versions, so all of them commit at the same keys.
@@ -164,40 +141,6 @@ const (
 	contextTrimTries = 4
 )
 
-// transliterateInput transliterates `input` (the context input or a part of it) in typing mode.
-//
-// `atTextEnd`: the input is at the end of the typed text. Else (the head of a long context, see
-// commitContextStart) the inherent vowel option does not apply, it is only for the last vyanjana
-// of the text (`kkk` is क्क्क, its head `kk` on its own would be क्क).
-func (c *TypingContext) transliterateInput(input string, atTextEnd bool) (transliterate.TransliterateOutput, error) {
-	includeInherentVowel := c.includeInherentVowel && atTextEnd
-	if len(c.customRules) == 0 &&
-		c.normalizedTypingLang != "Tamil-Extended" &&
-		c.toScriptData.ScriptType == scriptdata.ScriptTypeBrahmic {
-		return transliterate.TransliterateTypingOtherToBrahmicFast(
-			input,
-			c.fromScriptData,
-			c.toScriptData,
-			c.useNativeNumerals,
-			includeInherentVowel,
-			&c.scratch,
-		), nil
-	}
-	opts := c.buildTranslitOptions()
-	opts.IncludeInherentVowel = includeInherentVowel
-	return transliterate.TransliterateTextCoreWith(
-		input,
-		"Normal",
-		c.normalizedTypingLang,
-		c.fromScriptData,
-		c.toScriptData,
-		c.transOptions,
-		c.customRules,
-		opts,
-		&c.scratch,
-	)
-}
-
 // commitContextStart commits the start of a long context, so that a long run of letters does
 // not make each key slower (quadratic time). The input is split into a head and about the last
 // contextKeepLength of it, the split is only used when it does not change anything: the head
@@ -206,45 +149,43 @@ func (c *TypingContext) transliterateInput(input string, atTextEnd bool) (transl
 func (c *TypingContext) commitContextStart() {
 	// start of the last contextKeepLength runes, each try moves one rune back
 	split := len(c.currInput)
-	for i := 0; i < contextKeepLength && split > 0; i++ {
-		_, size := utf8.DecodeLastRuneInString(c.currInput[:split])
+	for keys := 1; keys < contextKeepLength+contextTrimTries; keys++ {
+		_, size := utf8.DecodeLastRune(c.currInput[:split])
 		split -= size
-	}
-	for tries := 0; tries < contextTrimTries && split > 0; tries++ {
-		if tries > 0 {
-			_, size := utf8.DecodeLastRuneInString(c.currInput[:split])
-			split -= size
-			if split == 0 {
-				break
-			}
+		if split == 0 {
+			break
 		}
-		tailInput := c.currInput[split:]
-		tail, err := c.transliterateInput(tailInput, true)
-		if err != nil || tail.Output == "" || tail.ContextLength != c.currContextLength ||
-			!strings.HasSuffix(c.currOutput, tail.Output) {
+		if keys < contextKeepLength {
 			continue
 		}
-		head, err := c.transliterateInput(c.currInput[:split], false)
-		if err != nil || len(head.Output)+len(tail.Output) != len(c.currOutput) ||
-			!strings.HasPrefix(c.currOutput, head.Output) {
+		tailStartsInWord := c.run.EndsInWord(string(c.currInput[:split]))
+		_, output, contextLength := c.run.TypeText(
+			string(c.currInput[split:]), tailStartsInWord, &transliterate.Checkpoints{})
+		tail := bytes.Clone(output)
+		settled, isTail := bytes.CutSuffix(c.currOutput, tail)
+		if !isTail || len(tail) == 0 || contextLength != c.currContextLength {
 			continue
 		}
-		c.currInput = tailInput
-		c.currInputLength = contextKeepLength + tries
-		c.currOutput = tail.Output
+		// The inherent vowel option is only for the last vyanjana of the text, not for the one of the
+		// head (`kkk` is क्क्क, its head `kk` on its own would be क्क)
+		includeInherentVowel := c.run.Config.IncludeInherentVowel
+		c.run.Config.IncludeInherentVowel = false
+		_, head, _ := c.run.TypeText(string(c.currInput[:split]), c.startsInWord, &transliterate.Checkpoints{})
+		c.run.Config.IncludeInherentVowel = includeInherentVowel
+		if !bytes.Equal(head, settled) {
+			continue
+		}
+		c.currInput = append(c.currInput[:0], c.currInput[split:]...)
+		c.currInputLength = keys
+		c.startsInWord = tailStartsInWord
+		c.currOutput = append(c.currOutput[:0], tail...)
 		c.nextTrimLength = contextTrimLength
+		// the input and output were cut: start over (once) from the tail
+		c.checkpoints = transliterate.Checkpoints{}
 		return
 	}
 	// no split point found, try again after some more keys
 	c.nextTrimLength = c.currInputLength + contextKeepLength
-}
-
-func (c *TypingContext) buildTranslitOptions() *transliterate.Options {
-	return &transliterate.Options{
-		TypingMode:           true,
-		UseNativeNumerals:    c.useNativeNumerals,
-		IncludeInherentVowel: c.includeInherentVowel,
-	}
 }
 
 // TakeKeyInput accepts character-by-character input and returns the diff relative to the previous output.
@@ -257,91 +198,78 @@ func (c *TypingContext) TakeKeyInput(key string) (TypingDiff, error) {
 			ContextLength:      c.currContextLength,
 		}, nil
 	}
-	ch, size := utf8.DecodeRuneInString(key)
-	now := time.Now()
+	// (U+FFFD if it is not valid UTF-8)
+	ch, _ := utf8.DecodeRuneInString(key)
+	now := now()
 	// whole milliseconds, like JS `Date.now()`, so that 0 behaves the same
-	if !c.lastTime.IsZero() && now.Sub(c.lastTime).Milliseconds() > c.autoContextClearTimeMs {
+	if c.lastTime != 0 && (now-c.lastTime).Milliseconds() > c.autoContextClearTimeMs {
 		c.ClearContext()
 	}
-	if ch == utf8.RuneError && size <= 1 {
-		c.currInput += string(utf8.RuneError)
-	} else {
-		c.currInput += key[:size]
-	}
+	c.currInput = append(c.currInput, transliterate.TypingAlias(ch, c.script)...)
 	c.currInputLength++
-	prevOutput := c.currOutput
 
-	result, err := c.transliterateInput(c.currInput, true)
-	if err != nil {
-		return TypingDiff{}, err
+	// (the bytes do not change while it is used)
+	input := unsafe.String(unsafe.SliceData(c.currInput), len(c.currInput))
+	// the output from `settled` on is new, the one before it did not change
+	settled, output, contextLength := c.run.TypeText(input, c.startsInWord, &c.checkpoints)
+	common, toDeleteCharsCount := computeDiff(c.currOutput[settled:], output)
+	diff := TypingDiff{
+		ToDeleteCharsCount: toDeleteCharsCount,
+		DiffAddText:        string(output[common:]),
+		ContextLength:      contextLength,
 	}
-
-	contextLength := result.ContextLength
-	output := result.Output
-
-	toDeleteCharsCount, diffAddText := computeDiff(prevOutput, output)
-
 	if contextLength > 0 {
-		c.currOutput = output
+		c.currOutput = append(c.currOutput[:settled+common], output[common:]...)
 		c.currContextLength = contextLength
 		if c.currInputLength >= c.nextTrimLength {
 			c.commitContextStart()
 		}
 	} else {
+		startsInWord := c.run.EndsInWord(input)
 		c.ClearContext()
+		c.startsInWord = startsInWord
 	}
 
 	c.lastTime = now
-
-	return TypingDiff{
-		ToDeleteCharsCount: toDeleteCharsCount,
-		DiffAddText:        diffAddText,
-		ContextLength:      contextLength,
-	}, nil
+	return diff, nil
 }
 
 // UpdateUseNativeNumerals updates whether native numerals should be used for subsequent typing.
 func (c *TypingContext) UpdateUseNativeNumerals(useNativeNumerals bool) {
-	c.useNativeNumerals = useNativeNumerals
+	if c.run.Config.UseNativeNumerals != useNativeNumerals {
+		c.run.Config.UseNativeNumerals = useNativeNumerals
+		// the settled output was for the other option
+		c.checkpoints = transliterate.Checkpoints{}
+	}
 }
 
 // UpdateIncludeInherentVowel updates whether inherent vowels should be included for subsequent typing.
 func (c *TypingContext) UpdateIncludeInherentVowel(includeInherentVowel bool) {
-	c.includeInherentVowel = includeInherentVowel
+	if c.run.Config.IncludeInherentVowel != includeInherentVowel {
+		c.run.Config.IncludeInherentVowel = includeInherentVowel
+		c.checkpoints = transliterate.Checkpoints{}
+	}
 }
 
 // GetUseNativeNumerals returns whether native numerals are used for typing.
-func (c *TypingContext) GetUseNativeNumerals() bool {
-	return c.useNativeNumerals
-}
+func (c *TypingContext) GetUseNativeNumerals() bool { return c.run.Config.UseNativeNumerals }
 
 // GetIncludeInherentVowel returns whether inherent vowels are included for typing.
-func (c *TypingContext) GetIncludeInherentVowel() bool {
-	return c.includeInherentVowel
-}
+func (c *TypingContext) GetIncludeInherentVowel() bool { return c.run.Config.IncludeInherentVowel }
 
 // GetNormalizedScript returns the normalized script name.
-func (c *TypingContext) GetNormalizedScript() string {
-	return c.normalizedTypingLang
-}
+func (c *TypingContext) GetNormalizedScript() string { return c.script.ScriptName }
 
-// computeDiff returns (toDeleteCharsCount, diffAddText) between previous and current output.
-func computeDiff(prevOutput, output string) (int, string) {
-	// Compare bytes first, then back up to a UTF-8 rune boundary if two multi-byte runes
-	// share leading bytes.
-	minLen := len(prevOutput)
-	if len(output) < minLen {
-		minLen = len(output)
-	}
-	common := 0
-	for common < minLen && prevOutput[common] == output[common] {
+// computeDiff returns the bytes that the previous and the current output have in common (whole runes),
+// and the number of runes of the previous one after them.
+func computeDiff(prevOutput, output []byte) (common, toDeleteCharsCount int) {
+	n := min(len(prevOutput), len(output))
+	for common < n && prevOutput[common] == output[common] {
 		common++
 	}
-	if common < minLen {
-		for common > 0 && !utf8.RuneStart(prevOutput[common]) {
-			common--
-		}
+	// two multi-byte runes can share leading bytes
+	for common > 0 && common < len(prevOutput) && !utf8.RuneStart(prevOutput[common]) {
+		common--
 	}
-	toDelete := utf8.RuneCountInString(prevOutput[common:])
-	return toDelete, output[common:]
+	return common, utf8.RuneCount(prevOutput[common:])
 }

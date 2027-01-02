@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { SCRIPT_LIST, transliterate } from './index_main';
 import { createTypingContext, getScriptInputTexts, type TypingDiff } from './typing';
 
 /** A high surrogate not followed by a low one, or a low surrogate not preceded by a high one */
@@ -6,7 +7,6 @@ const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[
 
 const typeKeys = async (keys: string[], script: Parameters<typeof createTypingContext>[0]) => {
   const ctx = createTypingContext(script);
-  await ctx.ready;
   let result = '';
   const diffs: TypingDiff[] = [];
   for (const key of keys) {
@@ -62,7 +62,6 @@ describe('Typing context auto clear and empty key', () => {
     let now_ms = 1_000_000;
     vi.spyOn(performance, 'now').mockImplementation(() => now_ms);
     const ctx = createTypingContext('Devanagari', options);
-    await ctx.ready;
     let result = '';
     const diffs: TypingDiff[] = [];
     for (const step of steps) {
@@ -124,14 +123,17 @@ describe('Typing a long text without a context break', () => {
     return { result, ms: performance.now() - start };
   };
 
+  /** The fastest of a few runs: a short one takes less than 1 ms, a pause of the machine is longer */
+  const fastest = <T extends { ms: number }>(run: () => T) =>
+    [run(), run(), run()].reduce((best, next) => (next.ms < best.ms ? next : best));
+
   it('takes linear time', async () => {
     const ctx = createTypingContext('Devanagari');
-    await ctx.ready;
     typeRun(ctx, 500); // warm up
     // compared with a 5x shorter run, so that it does not depend on the machine speed
     // (or coverage): linear ~5x, it was ~25x
-    const short = typeRun(ctx, 1_000);
-    const long = typeRun(ctx, 5_000);
+    const short = fastest(() => typeRun(ctx, 1_000));
+    const long = fastest(() => typeRun(ctx, 5_000));
     expect(long.result).toBe('क'.repeat(5_000));
     expect(long.ms / short.ms).toBeLessThan(12);
     // CI with coverage is many times slower than a local run
@@ -141,7 +143,6 @@ describe('Typing a long text without a context break', () => {
   // halant (क्क), so the context was never committed
   it('takes linear time for a run of consonants with includeInherentVowel', async () => {
     const ctx = createTypingContext('Devanagari', { includeInherentVowel: true });
-    await ctx.ready;
     const typeKeys = (keys: number) => {
       ctx.clearContext();
       let result = '';
@@ -154,18 +155,69 @@ describe('Typing a long text without a context break', () => {
       return { result, ms: performance.now() - start };
     };
     typeKeys(500); // warm up
-    const short = typeKeys(1_000);
-    const long = typeKeys(5_000);
+    const short = fastest(() => typeKeys(1_000));
+    const long = fastest(() => typeKeys(5_000));
     expect(long.result).toBe('क्'.repeat(4_999) + 'क');
     expect(long.ms / short.ms).toBeLessThan(12);
   }, 60_000);
 });
 
 describe('getScriptInputTexts', () => {
-  it('includes the other spellings of a script', async () => {
-    const itrans = await getScriptInputTexts('ITRANS');
+  it('includes the other spellings of a script', () => {
+    const itrans = getScriptInputTexts('ITRANS');
     for (const text of ['RRi', 'R^i', 'Ch', 'chh', 'x', 'GY']) expect(itrans).toContain(text);
     expect(itrans).not.toContain('');
-    expect(await getScriptInputTexts('Normal')).toContain('chh');
+    expect(getScriptInputTexts('Normal')).toContain('chh');
+  });
+});
+
+describe('Typing inside a word (#267)', () => {
+  // the keys of Normal. (Without two vowels in a row: `aa` is a key for आ when typing.)
+  const CONSONANTS =
+    'k kz kh khz g gz gh G ch Ch j jz jh J t th d dh n nz T Th D Dz Dh Dhz N p ph phz b bh m y yz v r rz l L Lz h s sh Sh'.split(
+      ' '
+    );
+  const VOWELS = [...'a A i I u U R RR LR E ai O au aM aH AU AUM AUMM'.split(' '), '', ''];
+
+  /** The same numbers on every run, each below the one it is called with */
+  const randomNumbers = () => {
+    let seed = 0x9e3779b9;
+    return (below: number) => {
+      seed ^= seed << 13;
+      seed ^= seed >>> 17;
+      seed ^= seed << 5;
+      return (seed >>> 0) % below;
+    };
+  };
+
+  // into the romanization schemes `lAUM` was typed as l + ॐ: the context is cleared after `l`, as no
+  // longer key starts with it
+  it('gives what transliterating the text gives', async () => {
+    const random = randomNumbers();
+    const pick = (list: readonly string[]) => list[random(list.length)];
+    const word = () =>
+      pick(['', 'a', 'AUM', 'E']) +
+      Array.from({ length: 1 + random(4) }, () => pick(CONSONANTS) + pick(VOWELS)).join('');
+    for (const script of SCRIPT_LIST) {
+      const texts = CONSONANTS.flatMap((c) =>
+        ['AUM', 'AUMM', 'AU', 'aM'].map((vowel) => c + vowel)
+      );
+      for (let i = 0; i < 500; i++) texts.push(`${word()} ${word()}`);
+      for (const text of texts) {
+        const { result } = await typeKeys([...text], script);
+        expect(result, `${script} ${text}`).toBe(transliterate(text, 'Normal', script));
+      }
+    }
+  });
+
+  it('reads ॐ after the context is cleared, the caret may be somewhere else', () => {
+    const ctx = createTypingContext('Harvard-Kyoto');
+    const typeOm = () => [...'AUM'].map((key) => ctx.takeKeyInput(key)).at(-1)!.diff_add_text;
+    ctx.takeKeyInput('l');
+    expect(typeOm()).toBe('M');
+    ctx.clearContext();
+    ctx.takeKeyInput('l');
+    ctx.clearContext();
+    expect(typeOm()).toBe('OM');
   });
 });

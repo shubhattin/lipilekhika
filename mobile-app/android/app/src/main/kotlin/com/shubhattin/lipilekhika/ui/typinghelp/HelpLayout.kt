@@ -31,13 +31,65 @@ data class Glyph(
     val alternates: List<String>,
 )
 
+/** A letter of the compared script, with its mAtrA sign for a svara */
+data class OtherForm(val text: String, val sign: String? = null)
+
 /** The compared script's text of a cell (Compare tab) */
 data class CompareText(
     val text: String,
     val sign: String? = null,
-    /** the other spellings of [text] in the compared script (`R^i` beside `RRi` in ITRANS) */
+    /** the other spellings of the letters in the compared script (`R^i` beside `RRi` in ITRANS) */
     val alternates: List<String> = emptyList(),
-)
+    /**
+     * the other positions with the same letter here, which the compared script tells apart (ए is
+     * both e and ē in Telugu), shown after [text] and [sign] with a comma
+     */
+    val more: List<OtherForm> = emptyList(),
+) {
+    /** The compared letters, the first one and then the ones joined to it */
+    val forms: List<OtherForm>
+        get() = listOf(OtherForm(text, sign)) + more
+
+    /**
+     * The compared letters as one line, `ఎ ె, ఏ ే`: [gap] between a letter and its sign, a line
+     * breaks only after a comma when it is a non-breaking space
+     */
+    fun formsText(gap: String = " "): String =
+        forms.joinToString(", ") { f ->
+            displayText(f.text) + (f.sign?.let { gap + displayText(it) } ?: "")
+        }
+}
+
+/**
+ * Compare mode: a second cell with the same letter (and sign) as an earlier one joins it, its
+ * compared letter is shown after the first one (`ए e, ē`) rather than repeating the letter
+ */
+internal fun joinSameLetters(cells: List<Cell?>): List<Cell> {
+    val joined = ArrayList<Cell>()
+    for (cell in cells.filterNotNull()) {
+        val at = joined.indexOfFirst {
+            it.main.text == cell.main.text && it.sign?.text == cell.sign?.text
+        }
+        val first = joined.getOrNull(at)?.other
+        val other = cell.other
+        if (first == null || other == null) {
+            joined.add(cell)
+            continue
+        }
+        val forms = (first.forms + OtherForm(other.text, other.sign)).map { it.text }
+        // a spelling of one letter is not shown again beside another letter
+        val alternates = (first.alternates + other.alternates).distinct().filter { it !in forms }
+        joined[at] =
+            joined[at].copy(
+                other =
+                    first.copy(
+                        more = first.more + OtherForm(other.text, other.sign),
+                        alternates = alternates,
+                    )
+            )
+    }
+    return joined
+}
 
 /** One card */
 data class Cell(
@@ -379,8 +431,14 @@ fun buildLayout(script: String, compare: String? = null): HelpLayout {
             title = spec.title,
             hint = spec.hint,
             columns = spec.columns,
-            // keep the empty slots only where the column has a meaning
-            cells = if (spec.columns != null) cells else cells.filterNotNull(),
+            // keep the empty slots only where the column has a meaning, the columns of a varga
+            // are the letters of the compared script so they are not joined
+            cells =
+                when {
+                    spec.columns != null -> cells
+                    comparing -> joinSameLetters(cells)
+                    else -> cells.filterNotNull()
+                },
         )
     }
 

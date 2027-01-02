@@ -13,7 +13,7 @@
 
 ## ✨ Features
 
-- 🔄 **Bidirectional Transliteration** — Supports all the modern Indian scripts, along with the standard romanization schemes such as IAST, ITRANS, SLP1 and Harvard-Kyoto ([script guide](https://lipilekhika.in/reference/script_guide/))
+- 🔄 **Bidirectional Transliteration** — Supports all modern Indian scripts alongside standard romanization schemes such as IAST, ITRANS, SLP1, and Harvard-Kyoto ([script guide](https://lipilekhika.in/reference/script_guide/))
 - ⚡ **High Performance** — Zero-overhead abstractions and optimized algorithms
 - 🛡️ **Type Safe** — Leverages Rust's type system for safety and correctness
 - 🎯 **Customizable Options** — Fine-tune transliteration and typing behaviour
@@ -23,7 +23,7 @@
 
 ## ⚡ Performance
 
-The fastest Lipi Lekhika implementation—about **4× faster** on transliteration and **6× faster** on typing than pure JavaScript on the shared benchmark suite. [See the full benchmark table →](https://github.com/shubhattin/lipilekhika#-performance)
+The fastest Lipi Lekhika implementation—about **3× faster** on transliteration and **7× faster** on typing than pure JavaScript on the shared benchmark suite. [See the full benchmark table →](https://github.com/shubhattin/lipilekhika#-performance)
 
 ## 📥 Installation
 
@@ -151,6 +151,19 @@ Transliterates text from one script to another.
 
 **Returns:** `Cow<'a, str>` — Transliterated text (borrows input when `from == to`)
 
+#### `transliterate_utf16`
+
+```rust
+pub fn transliterate_utf16<'a>(
+    text: &'a [u16],
+    from: Script,
+    to: Script,
+    trans_options: Option<&CustomOptions>,
+) -> Cow<'a, [u16]>
+```
+
+`transliterate` for UTF-16 text, for bindings to languages whose strings are UTF-16 (JavaScript, Java, Dart, C#, ...). The text is read and written directly, without a conversion to UTF-8 and back. A surrogate without its other half is read as U+FFFD.
+
 #### `get_all_options`
 
 ```rust
@@ -185,6 +198,29 @@ Gets typing data mappings for a script (for building custom input methods).
 
 **Returns:** `ScriptTypingDataMap` — Typing data
 
+#### `get_script_krama_data`
+
+```rust
+pub fn get_script_krama_data(script: Script) -> Vec<KramaDataItem>
+```
+
+Returns a script's characters in krama (alphabet) order along with their type as `(text, ListType)`. Krama indices align across Brahmic scripts, making it useful for comparing scripts.
+
+#### `get_script_input_texts`
+
+```rust
+pub fn get_script_input_texts(script: Script) -> Vec<String>
+```
+
+Returns every input token a script recognizes when converting from it, in script-data order: each character's primary form and its alternate spellings (e.g., `R^i` alongside `RRi` in ITRANS, `x` for क्ष). Intermediate prefixes of longer tokens are also included (e.g., `O` in ITRANS on the way to `OM`), so to find alternate spellings of a given token, filter for entries that transliterate to the same output.
+
+```rust
+use lipilekhika::{get_script_input_texts, Script};
+
+let texts = get_script_input_texts(Script::Itrans);
+assert!(texts.iter().any(|t| t == "R^i"));
+```
+
 ### Typing Module
 
 For character-by-character real-time input. **Without** the `std` feature, call `clear_context()` yourself when the user pauses or switches fields. **With** `std`, gaps longer than `auto_context_clear_time_ms` (default 4.5s) clear the context automatically in `take_key_input_char`.
@@ -192,7 +228,7 @@ For character-by-character real-time input. **Without** the `std` feature, call 
 Enable in `Cargo.toml`:
 
 ```toml
-lipilekhika = { version = "1.2", features = ["std"] }
+lipilekhika = { version = "2", features = ["std"] }
 ```
 
 Example:
@@ -216,6 +252,8 @@ fn main() {
 }
 ```
 
+`take_key_input_char_utf16` does the same without allocating the text, and counts what to delete in UTF-16 units (for text fields that count that way).
+
 #### Types
 
 - **`TypingContext`** — Stateful context for typing mode
@@ -233,7 +271,7 @@ fn main() {
   - `diff_add_text: String` — Text to insert
 
 - **`ScriptTypingDataMap`** — Typing data for a script (from `get_script_typing_data_map`)
-  - `common_krama_map: Vec<TypingDataMapItem>` — Common character mappings (also keys that type several characters, `x` -> `क्ष`)
+  - `common_krama_map: Vec<TypingDataMapItem>` — Common character mappings (including multi-character keys such as `x` -> `क्ष`)
   - `script_specific_krama_map: Vec<TypingDataMapItem>` — Script-specific mappings
 
 - **`ListType`** — Character type enum: `Anya`, `Vyanjana`, `Matra`, `Svara`
@@ -263,7 +301,7 @@ See the full list of custom transliteration options:
 
 ## 🛠 Building from Source
 
-The generated script data (`src/generated/lipi_data.bin`, `src/scripts.rs`, `src/custom_options.rs`) is committed to the repository, so a plain checkout builds with just Cargo — no build script or code generation step:
+The generated script data (`src/generated/script_data.txt`, `src/scripts.rs`, `src/custom_options.rs`) is committed to the repository, so a plain checkout builds with just Cargo — no build script or code generation step:
 
 ```bash
 git clone https://github.com/shubhattin/lipilekhika
@@ -271,7 +309,7 @@ cd lipilekhika/packages/rust
 cargo build
 ```
 
-Regenerating the data is only needed when changing it, see [CONTRIBUTING.md](https://github.com/shubhattin/lipilekhika/blob/main/CONTRIBUTING.md#rust-package-packagesrust).
+Regenerating the data is only needed when modifying it; see [CONTRIBUTING.md](https://github.com/shubhattin/lipilekhika/blob/main/CONTRIBUTING.md#rust-package-packagesrust).
 
 ## 📝 License
 

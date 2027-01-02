@@ -24,15 +24,7 @@
     class?: string;
   } = $props();
 
-  let examples = $state<TypingOptionExamples | null>(null);
-  $effect(() => {
-    const for_script = script;
-    getTypingOptionExamples(for_script)
-      .then((e) => {
-        if (for_script === script) examples = e;
-      })
-      .catch(() => (examples = null));
-  });
+  const examples: TypingOptionExamples = $derived(getTypingOptionExamples(script));
 </script>
 
 {#if examples && (examples.vowel || examples.numerals)}

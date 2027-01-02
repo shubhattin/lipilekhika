@@ -18,9 +18,11 @@ import {
   RUNTIME,
   arg_value,
   emulate_typing,
+  emulate_typing_sync,
   load_lib,
   load_transliteration_cases,
-  load_typing_cases
+  load_typing_cases,
+  warm_up_js
 } from './bench_common.mjs';
 
 const TRANSLITERATION_CASES = load_transliteration_cases().filter((c) => !c.todo);
@@ -30,6 +32,25 @@ const NORMAL_TO_OTHERS = TRANSLITERATION_CASES.filter((c) => c.from === 'Normal'
 async function transliteration_pass(fn) {
   for (const c of TRANSLITERATION_CASES) {
     do_not_optimize(await fn(c.input, c.from, c.to, c.options ?? undefined));
+  }
+}
+
+/** For the pure JS `transliterate`, which is synchronous (no `await` per call) */
+function transliteration_pass_sync(fn) {
+  for (const c of TRANSLITERATION_CASES) {
+    do_not_optimize(fn(c.input, c.from, c.to, c.options ?? undefined));
+  }
+}
+
+function typing_normal_to_others_pass_sync(create) {
+  for (const c of NORMAL_TO_OTHERS) {
+    do_not_optimize(emulate_typing_sync(create, c.input, c.to));
+  }
+}
+
+function typing_cases_pass_sync(create) {
+  for (const c of TYPING_CASES) {
+    do_not_optimize(emulate_typing_sync(create, c.text, c.script, c.options));
   }
 }
 
@@ -47,7 +68,7 @@ async function typing_cases_pass(create) {
 
 async function main() {
   const { main: lib, node, typing } = await load_lib();
-  for (const script of lib.SCRIPT_LIST) await lib.preloadScriptData(script);
+  warm_up_js(lib, typing);
   await lib.preloadWasm();
   await node.preloadNode();
 
@@ -56,12 +77,12 @@ async function main() {
       `${NORMAL_TO_OTHERS.length} Normal -> others typing cases, ${TYPING_CASES.length} typing cases\n`
   );
 
-  /** @type {{ name: string, benches: [name: string, fn: () => Promise<void>][] }[]} */
+  /** @type {{ name: string, benches: [name: string, fn: () => void | Promise<void>][] }[]} */
   const groups = [
     {
       name: 'transliteration_all_cases',
       benches: [
-        ['js', () => transliteration_pass(lib.transliterate)],
+        ['js', () => transliteration_pass_sync(lib.transliterate)],
         ['wasm', () => transliteration_pass(lib.transliterate_wasm)],
         ['napi', () => transliteration_pass(node.transliterate_node)]
       ]
@@ -69,14 +90,14 @@ async function main() {
     {
       name: 'typing_emulation_normal_to_others',
       benches: [
-        ['js', () => typing_normal_to_others_pass(typing.createTypingContext)],
+        ['js', () => typing_normal_to_others_pass_sync(typing.createTypingContext)],
         ['napi', () => typing_normal_to_others_pass(node.createTypingContext)]
       ]
     },
     {
       name: 'typing_emulation_typing_cases',
       benches: [
-        ['js', () => typing_cases_pass(typing.createTypingContext)],
+        ['js', () => typing_cases_pass_sync(typing.createTypingContext)],
         ['napi', () => typing_cases_pass(node.createTypingContext)]
       ]
     }

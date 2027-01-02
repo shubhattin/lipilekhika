@@ -1,18 +1,44 @@
 // Shared by every WASM binding (base64, `.wasm` module import, manual init):
 // the calls into the wasm-bindgen glue once the module is initialized.
 import {
-  transliterate_no_options,
-  transliterate_with_options,
-  transliterate_many_no_options,
-  transliterate_many_with_options,
-  wasm_in_buf,
-  wasm_out_ptr_addr,
-  wasm_transliterate_buf,
+  input_buffer,
+  output_address,
+  transliterate as transliterate_buffer,
   type InitOutput
 } from './pkg/lipilekhika_wasm.js';
+import custom_options_json from '../src/custom_options.json';
 import type { TransliterationOptions, TransliterateInput, TransliterateOutput } from '../src/types';
 import { script_list_obj } from '../src/utils/lang_list';
-import { to_well_formed } from '../src/utils/validate_input';
+import { markWasmLoadFailure } from '../src/utils/errors';
+import { buffer_of_memory, read_units, type NodeBuffer } from '../src/utils/utf16';
+
+/** Bitmask index for each custom option key, matching Rust's `CustomOptions::KEYS` order. */
+const OPTION_KEYS = Object.keys(custom_options_json);
+if (OPTION_KEYS.length > 31) {
+  throw new Error(`Too many custom options for 31-bit JS bitmask: ${OPTION_KEYS.length}`);
+}
+const OPTION_BIT_BY_KEY: Record<string, number> = Object.fromEntries(
+  OPTION_KEYS.map((key, index) => [key, 1 << index])
+);
+
+function encodeTransOptions(trans_options?: TransliterationOptions | null): number {
+  if (trans_options == null) return 0;
+  let mask = 0;
+  for (const key in trans_options) {
+    if (!Object.hasOwn(trans_options, key)) continue;
+    const bit = OPTION_BIT_BY_KEY[key];
+    if (bit === undefined) {
+      throw new Error(`unknown trans_options key: ${key}`);
+    }
+    const value = trans_options[key as keyof TransliterationOptions];
+    if (value === undefined) continue;
+    if (typeof value !== 'boolean') {
+      throw new TypeError('trans_options value must be a boolean');
+    }
+    if (value) mask |= bit;
+  }
+  return mask;
+}
 
 /** What a binding gives to the public `transliterate_wasm` / `preloadWasm` wrappers. */
 export type WasmBackend = {
@@ -41,158 +67,61 @@ function scriptId(scriptName: string): number {
   return id;
 }
 
-const MAX_SCRATCH_BYTES = 64 * 1024;
-const utf8Encoder = new TextEncoder();
-let utf8Decoder = new TextDecoder('utf-8', { ignoreBOM: true });
-const MAX_SAFARI_DECODE_BYTES = 2146435072;
-let decodedBytes = 0;
-
-function decodeUtf8(bytes: Uint8Array): string {
-  decodedBytes += bytes.length;
-  if (decodedBytes >= MAX_SAFARI_DECODE_BYTES) {
-    utf8Decoder = new TextDecoder('utf-8', { ignoreBOM: true });
-    decodedBytes = bytes.length;
-  }
-  return utf8Decoder.decode(bytes);
-}
+// The texts go through two buffers in the memory of the module, in UTF-16: the input is written to
+// one of a size that is kept (up to `MAX_KEPT_UNITS`), the output is where the module put it.
+const MIN_INPUT_UNITS = 2048;
+const MAX_KEPT_UNITS = 32 * 1024;
 
 let wasmMemory: WebAssembly.Memory | null = null;
-let cachedU8: Uint8Array | null = null;
-let cachedU32: Uint32Array | null = null;
-let cachedInView: Uint8Array | null = null;
-let outPtrU32Index = 0;
-let scratchInPtr = 0;
-let scratchInCap = 0;
+/** Views of the memory, made again when it grew: its old buffer is detached then, and a view of it
+ * has the length 0 (faster to ask than the `buffer` of the memory, which is a getter) */
+let memoryUnits = new Uint16Array(0);
+let memoryWords = new Uint32Array(0);
+/** (where there is a `Buffer`) */
+let memoryBuffer: NodeBuffer | null = null;
+/** where the input goes, as an index in `memoryUnits` */
+let inputStart = 0;
+let inputSize = 0;
+/** where the address of the output is, as an index in `memoryWords` */
+let outputPtrIndex = 0;
 let wasmReady = false;
 
-function captureWasmExports(output: InitOutput | void): void {
-  if (wasmMemory !== null || !output || typeof output !== 'object' || !('memory' in output)) {
-    return;
-  }
-  const mem = output.memory;
-  if (mem && typeof mem === 'object' && 'buffer' in mem) {
-    wasmMemory = mem;
-    cachedU8 = null;
-    cachedU32 = null;
-    cachedInView = null;
-    outPtrU32Index = wasm_out_ptr_addr() >>> 2;
-    scratchInPtr = 0;
-    scratchInCap = 0;
-  }
+function captureWasmExports(output: InitOutput): void {
+  if (wasmMemory !== null) return;
+  wasmMemory = output.memory;
+  outputPtrIndex = output_address() >>> 2;
 }
 
-function getMemU8(): Uint8Array {
-  const buf = wasmMemory!.buffer;
-  if (cachedU8 === null || cachedU8.buffer !== buf) {
-    cachedU8 = new Uint8Array(buf);
-    cachedU32 = new Uint32Array(buf);
-    cachedInView =
-      scratchInCap > 0 ? cachedU8.subarray(scratchInPtr, scratchInPtr + scratchInCap) : null;
-  }
-  return cachedU8;
+function updateViews(): void {
+  if (memoryUnits.length !== 0) return;
+  const { buffer } = wasmMemory!;
+  memoryUnits = new Uint16Array(buffer);
+  memoryWords = new Uint32Array(buffer);
+  memoryBuffer = buffer_of_memory(buffer);
 }
 
-/** UTF-8 byte length of a well-formed string without allocating a temporary `Uint8Array`. */
-function utf8ByteLength(text: string): number {
-  let bytes = 0;
-  const len = text.length;
-  for (let i = 0; i < len; i++) {
-    const code = text.charCodeAt(i);
-    if (code < 0x80) {
-      bytes += 1;
-    } else if (code < 0x800) {
-      bytes += 2;
-    } else if (
-      code >= 0xd800 &&
-      code <= 0xdbff &&
-      i + 1 < len &&
-      (text.charCodeAt(i + 1) & 0xfc00) === 0xdc00
-    ) {
-      bytes += 4;
-      i++;
-    } else {
-      bytes += 3;
-    }
+function transliterateOne(text: string, fromId: number, toId: number, optionsMask: number): string {
+  const { length } = text;
+  if (length === 0) return '';
+  if (length > inputSize || (inputSize > MAX_KEPT_UNITS && length <= MAX_KEPT_UNITS)) {
+    // (nothing is kept of the old buffer: `input_buffer` frees it and throws if the memory is full)
+    inputSize = 0;
+    const size = Math.max(MIN_INPUT_UNITS, length);
+    inputStart = input_buffer(size) >>> 1;
+    inputSize = size;
   }
-  return bytes;
-}
-
-/** Pack strings into one buffer + [start, end) UTF-8 byte offset pairs for a single WASM crossing. */
-function packStrings(texts: readonly string[]): { joined: string; offsets: Uint32Array } {
-  const offsets = new Uint32Array(texts.length * 2);
-  let pos = 0;
-  const parts: string[] = [];
-  for (let i = 0; i < texts.length; i++) {
-    // a lone surrogate becomes U+FFFD, as when a single string is passed to WASM. Otherwise a
-    // piece ending in a high surrogate and the next one starting with a low one join into one
-    // character, and the byte offsets of the pieces measured on their own are no longer char
-    // boundaries.
-    const t = to_well_formed(texts[i]);
-    const byteLen = utf8ByteLength(t);
-    offsets[i * 2] = pos;
-    offsets[i * 2 + 1] = pos + byteLen;
-    pos += byteLen;
-    parts.push(t);
+  updateViews();
+  if (memoryBuffer !== null) {
+    memoryBuffer.write(text, inputStart * 2, 'utf16le');
+  } else {
+    const units = memoryUnits;
+    const start = inputStart;
+    for (let i = 0; i < length; i++) units[start + i] = text.charCodeAt(i);
   }
-  return { joined: parts.join(''), offsets };
-}
-
-function transliterateOneFast(text: string, fromId: number, toId: number): string {
-  const len = text.length;
-  if (len === 0) return '';
-  const maxBytes = len * 3;
-  if (wasmMemory === null || maxBytes > MAX_SCRATCH_BYTES) {
-    return transliterate_no_options(text, fromId, toId);
-  }
-  if (maxBytes > scratchInCap) {
-    const nextCap = Math.min(MAX_SCRATCH_BYTES, Math.max(4096, maxBytes));
-    scratchInPtr = wasm_in_buf(nextCap) >>> 0;
-    scratchInCap = nextCap;
-    cachedInView = getMemU8().subarray(scratchInPtr, scratchInPtr + scratchInCap);
-  } else if (cachedU8 === null || cachedU8.buffer !== wasmMemory.buffer) {
-    getMemU8();
-  }
-  const written = utf8Encoder.encodeInto(text, cachedInView!).written;
-  const outLen = wasm_transliterate_buf(written, fromId, toId) >>> 0;
-  if (outLen === 0xffffffff) {
-    return transliterate_no_options(text, fromId, toId);
-  }
-  if (outLen === 0) return '';
-  const outMem = getMemU8();
-  const outPtr = cachedU32![outPtrU32Index] >>> 0;
-  return decodeUtf8(outMem.subarray(outPtr, outPtr + outLen));
-}
-
-function transliterateOne(
-  text: string,
-  fromId: number,
-  toId: number,
-  trans_options?: TransliterationOptions | null
-): string {
-  if (trans_options == null) {
-    return transliterateOneFast(text, fromId, toId);
-  }
-  return transliterate_with_options(text, fromId, toId, trans_options);
-}
-
-function transliterateMany(
-  texts: readonly string[],
-  fromId: number,
-  toId: number,
-  trans_options?: TransliterationOptions | null
-): string[] {
-  if (texts.length === 0) {
-    return [];
-  }
-  if (texts.length === 1) {
-    return [transliterateOne(texts[0], fromId, toId, trans_options)];
-  }
-
-  const { joined, offsets } = packStrings(texts);
-  if (trans_options == null) {
-    return transliterate_many_no_options(joined, offsets, fromId, toId);
-  }
-  return transliterate_many_with_options(joined, offsets, fromId, toId, trans_options);
+  const outputLength = transliterate_buffer(length, fromId, toId, optionsMask) >>> 0;
+  updateViews();
+  const start = memoryWords[outputPtrIndex] >>> 1;
+  return read_units(memoryUnits, memoryBuffer, start, start + outputLength);
 }
 
 function transliterateSync<T extends TransliterateInput>(
@@ -203,10 +132,13 @@ function transliterateSync<T extends TransliterateInput>(
 ): TransliterateOutput<T> {
   const fromId = scriptId(from);
   const toId = scriptId(to);
+  const optionsMask = encodeTransOptions(trans_options);
   if (typeof text === 'string') {
-    return transliterateOne(text, fromId, toId, trans_options) as TransliterateOutput<T>;
+    return transliterateOne(text, fromId, toId, optionsMask) as TransliterateOutput<T>;
   }
-  return transliterateMany(text, fromId, toId, trans_options) as TransliterateOutput<T>;
+  return text.map((item) =>
+    transliterateOne(item, fromId, toId, optionsMask)
+  ) as TransliterateOutput<T>;
 }
 
 /**
@@ -221,9 +153,7 @@ let sharedLoad: Promise<void> | null = null;
  * Makes a binding from a function that initializes the glue (it is called once, on first use,
  * unless another entry has already loaded the module).
  */
-export function createWasmBackend(
-  init: () => Promise<InitOutput | void> | InitOutput | void
-): WasmBackend {
+export function createWasmBackend(init: () => Promise<InitOutput>): WasmBackend {
   let initPromise: Promise<void> | null = null;
   const load = async () => {
     const pending = sharedLoad;
@@ -246,6 +176,7 @@ export function createWasmBackend(
       await own;
     } catch (error) {
       if (sharedLoad === own) sharedLoad = null;
+      markWasmLoadFailure(error);
       throw error;
     }
   };

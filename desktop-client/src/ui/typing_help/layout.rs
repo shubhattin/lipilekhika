@@ -27,8 +27,64 @@ pub struct Glyph {
 pub struct OtherGlyph {
   pub text: String,
   pub sign: Option<String>,
-  /// the other spellings of `text` in the compared script (`R^i` beside `RRi` in ITRANS)
+  /// the other positions with the same letter here, which the compared script tells apart
+  /// (ए is both e and ē in Telugu), shown after `text` and `sign` with a comma
+  pub more: Vec<OtherForm>,
+  /// the other spellings of the letters in the compared script (`R^i` beside `RRi` in ITRANS)
   pub alternates: Vec<String>,
+}
+
+/// A letter of the compared script, with its mAtrA sign for a svara
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OtherForm {
+  pub text: String,
+  pub sign: Option<String>,
+}
+
+impl OtherGlyph {
+  /// The compared letters, the first one and then the ones joined to it
+  pub fn forms(&self) -> Vec<OtherForm> {
+    let first = OtherForm {
+      text: self.text.clone(),
+      sign: self.sign.clone(),
+    };
+    std::iter::once(first)
+      .chain(self.more.iter().cloned())
+      .collect()
+  }
+
+  /// The compared letters as one line: `ఎ ె, ఏ ే`
+  pub fn forms_text(&self) -> String {
+    self
+      .forms()
+      .iter()
+      .map(|f| match &f.sign {
+        Some(sign) => format!("{} {}", display_text(&f.text), display_text(sign)),
+        None => display_text(&f.text),
+      })
+      .collect::<Vec<_>>()
+      .join(", ")
+  }
+}
+
+/// Compare mode: a second cell with the same letter (and sign) as an earlier one joins it, its
+/// compared letter is shown after the first one (`ए e, ē`) rather than repeating the letter
+fn join_same_letters(cells: Vec<Option<Cell>>) -> Vec<Option<Cell>> {
+  let mut joined: Vec<Option<Cell>> = Vec::with_capacity(cells.len());
+  for cell in cells.into_iter().flatten() {
+    let first = joined.iter_mut().flatten().find(|c| {
+      c.main.text == cell.main.text
+        && c.sign.as_ref().map(|s| &s.text) == cell.sign.as_ref().map(|s| &s.text)
+    });
+    match (first.and_then(|c| c.other.as_mut()), cell.other) {
+      (Some(first), Some(other)) => first.more.push(OtherForm {
+        text: other.text,
+        sign: other.sign,
+      }),
+      (_, other) => joined.push(Some(Cell { other, ..cell })),
+    }
+  }
+  joined
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -437,6 +493,7 @@ pub fn build_layout(script: ScriptListEnum, compare: Option<ScriptListEnum>) -> 
       OtherGlyph {
         text: other_text,
         sign: other_sign,
+        more: Vec::new(),
         alternates: Vec::new(),
       }
     });
@@ -482,9 +539,12 @@ pub fn build_layout(script: ScriptListEnum, compare: Option<ScriptListEnum>) -> 
       title: spec.title,
       hint: spec.hint,
       columns: spec.columns,
-      // keep the empty slots only where the column has a meaning
+      // keep the empty slots only where the column has a meaning, the columns of a varga are
+      // the letters of the compared script so they are not joined
       cells: if spec.columns.is_some() {
         cells
+      } else if comparing {
+        join_same_letters(cells)
       } else {
         cells.into_iter().filter(Option::is_some).collect()
       },
@@ -554,6 +614,7 @@ pub fn build_layout(script: ScriptListEnum, compare: Option<ScriptListEnum>) -> 
         other: compare.map(|c| OtherGlyph {
           text: conjunct_text(seq, c, cmp_brahmic),
           sign: None,
+          more: Vec::new(),
           alternates: Vec::new(),
         }),
         label: None,
@@ -741,7 +802,17 @@ pub fn build_layout(script: ScriptListEnum, compare: Option<ScriptListEnum>) -> 
       .flat_map(|g| g.cells.iter_mut().flatten())
       .filter_map(|c| c.other.as_mut());
     for other in others {
-      other.alternates = alternates_of(&by_output, compare, &other.text);
+      let forms: Vec<String> = other.forms().into_iter().map(|f| f.text).collect();
+      let mut alternates: Vec<String> = Vec::new();
+      for text in &forms {
+        for alt in alternates_of(&by_output, compare, text) {
+          // a spelling of one letter is not shown again beside another letter
+          if !forms.contains(&alt) && !alternates.contains(&alt) {
+            alternates.push(alt);
+          }
+        }
+      }
+      other.alternates = alternates;
     }
   }
   sections.retain(|s| !s.groups.is_empty());
@@ -859,6 +930,103 @@ mod tests {
         .flat_map(|g| g.cells.iter().flatten())
         .all(|c| c.other.as_ref().is_none_or(|o| o.alternates.is_empty()))
     );
+  }
+
+  fn cells_of<'a>(layout: &'a Layout, group: &str) -> Vec<&'a Cell> {
+    layout
+      .sections
+      .iter()
+      .flat_map(|s| s.groups.iter())
+      .filter(|g| g.id == group)
+      .flat_map(|g| g.cells.iter().flatten())
+      .collect()
+  }
+
+  #[test]
+  fn compare_shows_a_letter_once_with_all_it_stands_for() {
+    use ScriptListEnum::*;
+    for (compare, e, o) in [
+      (Telugu, "ఎ ◌ె, ఏ ◌ే", "ఒ ◌ొ, ఓ ◌ో"),
+      (PurnaDevanagari, "ऎ ◌ॆ, ए ◌े", "ऒ ◌ॊ, ओ ◌ो"),
+      (Romanized, "e, ē", "o, ō"),
+    ] {
+      let layout = build_layout(Devanagari, Some(compare));
+      let svara = cells_of(&layout, "svara");
+      for (main, expected) in [("ए", e), ("ओ", o)] {
+        let cells: Vec<_> = svara.iter().filter(|c| c.main.text == main).collect();
+        assert_eq!(cells.len(), 1, "{compare:?} {main}");
+        assert_eq!(cells[0].other.as_ref().unwrap().forms_text(), expected);
+      }
+    }
+  }
+
+  #[test]
+  fn compare_keeps_a_short_and_long_e_apart() {
+    use ScriptListEnum::*;
+    for script in [PurnaDevanagari, Telugu] {
+      let layout = build_layout(script, Some(Devanagari));
+      let e_cells: Vec<_> = cells_of(&layout, "svara")
+        .into_iter()
+        .filter(|c| c.other.as_ref().is_some_and(|o| o.text == "ए"))
+        .collect();
+      assert_eq!(e_cells.len(), 2, "{script:?}");
+      assert!(
+        e_cells
+          .iter()
+          .all(|c| c.other.as_ref().unwrap().more.is_empty())
+      );
+    }
+    // one e and one o in both, nothing to join
+    let bengali = build_layout(Devanagari, Some(Bengali));
+    assert!(
+      cells_of(&bengali, "svara")
+        .iter()
+        .all(|c| c.other.as_ref().unwrap().more.is_empty())
+    );
+  }
+
+  #[test]
+  fn compare_keeps_the_varga_columns() {
+    let layout = build_layout(ScriptListEnum::Tamil, Some(ScriptListEnum::Devanagari));
+    let ka = &layout.sections[1].groups[0];
+    let others: Vec<_> = ka
+      .cells
+      .iter()
+      .map(|c| c.as_ref().unwrap().other.as_ref().unwrap().text.as_str())
+      .collect();
+    assert_eq!(others, ["क", "ख", "ग", "घ", "ङ"]);
+  }
+
+  #[test]
+  fn compare_repeats_no_letter_outside_the_vargas() {
+    let scripts: Vec<_> = crate::data::get_ordered_script_list()
+      .into_iter()
+      .map(|s| s.script_name)
+      .filter(|s| *s != ScriptListEnum::Normal)
+      .collect();
+    for &script in &scripts {
+      for &compare in scripts.iter().filter(|c| **c != script) {
+        let layout = build_layout(script, Some(compare));
+        for group in layout.sections.iter().flat_map(|s| s.groups.iter()) {
+          if group.columns.is_some() {
+            continue;
+          }
+          let letters: Vec<String> = group
+            .cells
+            .iter()
+            .flatten()
+            .map(|c| format!("{}{}", c.main.text, c.sign.as_ref().map_or("", |s| &s.text)))
+            .collect();
+          let unique: HashSet<_> = letters.iter().collect();
+          assert_eq!(
+            unique.len(),
+            letters.len(),
+            "{script:?} vs {compare:?}: {}",
+            group.id
+          );
+        }
+      }
+    }
   }
 
   #[test]

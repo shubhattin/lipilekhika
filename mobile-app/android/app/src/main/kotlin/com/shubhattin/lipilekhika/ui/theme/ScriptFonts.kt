@@ -1,6 +1,7 @@
 package com.shubhattin.lipilekhika.ui.theme
 
 import android.content.res.AssetManager
+import android.graphics.Typeface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
@@ -40,6 +41,16 @@ object ScriptFonts {
     private const val LATIN = "NotoSans.ttf"
 
     private val cache = HashMap<String, FontFamily>()
+
+    private val typefaces = HashMap<String, Typeface>()
+
+    /** The font of a script for drawing on a canvas (the typing chart) */
+    fun typeface(assets: AssetManager, script: String?): Typeface {
+        val file = FILES[script] ?: LATIN
+        return synchronized(typefaces) {
+            typefaces.getOrPut(file) { Typeface.createFromAsset(assets, file) }
+        }
+    }
 
     fun family(assets: AssetManager, script: String): FontFamily {
         val file = FILES[script] ?: LATIN

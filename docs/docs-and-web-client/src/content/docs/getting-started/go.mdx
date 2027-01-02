@@ -161,6 +161,20 @@ Runtime updates on context:
 - `UpdateIncludeInherentVowel(bool)`
 - `ClearContext()`
 
+### Typing Data
+
+- `typing.GetScriptTypingDataMap(script)` — Returns a script's characters along with the key sequences that type them
+- `typing.GetScriptKramaData(script)` — Returns a script's characters in krama (alphabetical) order with their types
+- `typing.GetScriptInputTexts(script)` — Returns every input sequence a script recognizes when transliterating from it (sorted by text), including each character's primary sequence and alternate spellings (such as `R^i` alongside `RRi` in ITRANS, or `x` for क्ष). To find alternate spellings for a given input, filter for entries that transliterate to the same output.
+
+```go
+texts, err := typing.GetScriptInputTexts("ITRANS")
+if err != nil {
+	panic(err)
+}
+fmt.Println(len(texts) > 0) // true
+```
+
 <LinkCard
   title="Realtime Typing Reference"
   href="/reference/realtime_typing"

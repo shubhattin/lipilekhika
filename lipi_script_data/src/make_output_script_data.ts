@@ -4,7 +4,15 @@ import * as fs from 'node:fs';
 import path from 'node:path';
 import { argv } from 'node:process';
 import type { InputScriptInfoType } from './input_script_data_schema';
-import type { OutputScriptData } from './output_script_data_schema';
+import type {
+  CustomScriptCharEntry,
+  KramaTextEntry,
+  ListKind,
+  OutputScriptData,
+  TextToKramaMapEntry,
+  TypingMapData,
+  TypingTextToKramaMapEntry
+} from './output_script_data_schema';
 import {
   KramaKeysArray,
   KramaLabelsArray,
@@ -20,7 +28,6 @@ import { execSync } from 'child_process';
 import { BMP_CODE_LAST_INDEX, LEAD_SURROGATE_RANGE } from './utils/non_bmp';
 import { type TransOptionsType, CustomOptionsInput } from './custom_options_input';
 import { ALTERNATE_TO_SCRIPT_MAP } from './lang_list/script_normalization';
-import { encodeLipiData } from './lipi_data_bin';
 import {
   lang_list_obj,
   script_list_obj,
@@ -37,39 +44,234 @@ const PACKAGES_DIR = path.resolve(PACKAGE_ROOT, '../packages');
 /** Generated output (gitignored), copied from here into each package */
 const OUTPUT_DIR = path.resolve(PACKAGE_ROOT, 'output');
 const OUT_FOLDER = path.resolve(OUTPUT_DIR, 'script_data');
+const TYPING_MAPS_OUT_FOLDER = path.resolve(OUTPUT_DIR, 'typing_maps');
 const CUSTOM_OPTIONS_OUT_FOLDER = path.resolve(OUTPUT_DIR, 'custom_options.json');
+
+const LIST_KIND_BY_TYPE: Record<'anya' | 'vyanjana' | 'mAtrA' | 'svara', ListKind> = {
+  anya: 1,
+  vyanjana: 2,
+  mAtrA: 3,
+  svara: 4
+};
+
+type WorkingListItem =
+  | { krama_ref: number[]; type: 'anya' | 'vyanjana' | 'mAtrA' }
+  | { krama_ref: number[]; mAtrA_krama_ref: number[]; type: 'svara' };
+
+type WorkingTextToKramaItem = [
+  text: string,
+  value: { next?: string[]; krama?: number[]; fallback_list_ref?: number | null }
+];
+
+type WorkingTypingTextToKramaItem = [
+  text: string,
+  value: {
+    next?: string[];
+    krama?: number[];
+    fallback_list_ref?: number | null;
+    custom_back_ref?: number | null;
+  }
+];
+
+type WorkingScriptData = {
+  script_name: InputScriptInfoType['script_name'];
+  script_id: number;
+  krama_text_arr: [text: string, list_ref: number | null][];
+  text_to_krama_map: WorkingTextToKramaItem[];
+  typing_text_to_krama_map: WorkingTypingTextToKramaItem[];
+  custom_script_chars_arr: [
+    specific_text: string,
+    list_ref: number | null,
+    typing_map_back_ref: number | null
+  ][];
+  list: WorkingListItem[];
+} & (
+  | {
+      script_type: 'brahmic';
+      halant: string;
+      nuqta?: string | null;
+      schwa_property: boolean;
+    }
+  | {
+      script_type: 'other';
+      schwa_character: string;
+    }
+);
+
+function compactKrama(krama: number[] | undefined): number | number[] | null {
+  if (!krama || krama.length === 0) return null;
+  return krama.length === 1 ? krama[0] : krama;
+}
+
+function compactNext(next: string[] | undefined): string | null {
+  if (!next || next.length === 0) return null;
+  for (const ch of next) {
+    if ([...ch].length !== 1) {
+      throw new Error(`Expected single-codepoint next entry, got: ${JSON.stringify(ch)}`);
+    }
+  }
+  return next.join('');
+}
+
+function compactFallbackKind(
+  fallback_list_ref: number | null | undefined,
+  list: WorkingListItem[]
+): ListKind | null {
+  if (fallback_list_ref == null) return null;
+  const item = list[fallback_list_ref];
+  if (!item) throw new Error(`Invalid fallback_list_ref: ${fallback_list_ref}`);
+  if (item.type === 'svara') {
+    throw new Error(
+      `Compact schema does not support svara fallback_list_ref (${fallback_list_ref}); add linked matra encoding`
+    );
+  }
+  return LIST_KIND_BY_TYPE[item.type];
+}
+
+function compactTextToKramaEntry([text, value]: WorkingTextToKramaItem, list: WorkingListItem[]) {
+  const row: TextToKramaMapEntry = [
+    text,
+    compactKrama(value.krama),
+    compactNext(value.next),
+    compactFallbackKind(value.fallback_list_ref, list)
+  ];
+  while (row.length > 1 && row[row.length - 1] == null) row.pop();
+  return row;
+}
+
+function compactTypingTextToKramaEntry(
+  [text, value]: WorkingTypingTextToKramaItem,
+  list: WorkingListItem[]
+) {
+  const row: TypingTextToKramaMapEntry = [
+    text,
+    compactKrama(value.krama),
+    compactNext(value.next),
+    compactFallbackKind(value.fallback_list_ref, list),
+    value.custom_back_ref ?? null
+  ];
+  while (row.length > 1 && row[row.length - 1] == null) row.pop();
+  return row;
+}
+
+function compactWorkingScriptData(working: WorkingScriptData): {
+  scriptData: OutputScriptData;
+  typingMap: TypingMapData;
+} {
+  const krama_text_arr: KramaTextEntry[] = working.krama_text_arr.map(([text, list_ref]) => {
+    if (list_ref == null) return text;
+    const item = working.list[list_ref];
+    if (!item) return text;
+    const kind = LIST_KIND_BY_TYPE[item.type];
+    if (item.type === 'svara' && item.mAtrA_krama_ref.length > 0) {
+      return [text, 4, item.mAtrA_krama_ref[0]];
+    }
+    return [text, kind];
+  });
+
+  const text_to_krama_map: TextToKramaMapEntry[] = working.text_to_krama_map.map((entry) =>
+    compactTextToKramaEntry(entry, working.list)
+  );
+  const typingMap: TypingMapData = working.typing_text_to_krama_map.map((entry) =>
+    compactTypingTextToKramaEntry(entry, working.list)
+  );
+  const custom_script_chars_arr: CustomScriptCharEntry[] = working.custom_script_chars_arr.map(
+    ([text, list_ref, back_ref]) => {
+      if (list_ref == null) return [text, back_ref];
+      const item = working.list[list_ref];
+      if (!item) return [text, back_ref];
+      if (item.type === 'svara') {
+        throw new Error(
+          `Compact schema does not support svara custom_script_chars entry (${JSON.stringify(text)}); add linked matra encoding`
+        );
+      }
+      return [text, back_ref, LIST_KIND_BY_TYPE[item.type]];
+    }
+  );
+
+  const common = {
+    script_name: working.script_name,
+    script_id: working.script_id,
+    krama_text_arr,
+    text_to_krama_map,
+    custom_script_chars_arr
+  };
+
+  const scriptData: OutputScriptData =
+    working.script_type === 'brahmic'
+      ? {
+          script_type: 'brahmic',
+          ...common,
+          halant: working.halant,
+          ...(working.nuqta !== undefined ? { nuqta: working.nuqta } : {}),
+          schwa_property: working.schwa_property
+        }
+      : {
+          script_type: 'other',
+          ...common,
+          schwa_character: working.schwa_character
+        };
+
+  return { scriptData, typingMap };
+}
+
+function formatJsonOutput(value: unknown): string {
+  return JSON.stringify(value, null, 2).replace(/\\\\u([0-9a-fA-F]{4})/g, '\\u$1');
+}
 
 async function make_script_data() {
   // reset output folder
   if (fs.existsSync(OUTPUT_DIR)) fs.rmSync(OUTPUT_DIR, { recursive: true });
   fs.mkdirSync(OUT_FOLDER, { recursive: true });
+  fs.mkdirSync(TYPING_MAPS_OUT_FOLDER, { recursive: true });
 
   // Load all script data files from input_data directory
   const inputDataDir = path.resolve(PACKAGE_ROOT, 'src/input_data');
   const files = fs
     .readdirSync(inputDataDir)
     .filter((file) => file.endsWith('.ts') && !file.startsWith('_'));
-  const script_data_list: InputScriptInfoType[] = [];
+  const input_by_script = new Map<string, InputScriptInfoType>();
   for (const file of files) {
     const filePath = path.resolve(inputDataDir, file);
     const module = await import(filePath);
-    script_data_list.push(module.default);
+    input_by_script.set(module.default.script_name, module.default);
   }
   // precalculating normal output data as will be needed for typing data of other scripts
-  const NormalInputData = script_data_list.find((item) => item.script_name === 'Normal');
-  const NormalOutputData = get_out_script_data(NormalInputData!);
-  {
-    const jsonOutput = JSON.stringify(NormalOutputData, null, 2).replace(
-      /\\\\u([0-9a-fA-F]{4})/g,
-      '\\u$1'
-    );
-    fs.writeFileSync(path.resolve(OUT_FOLDER, `Normal.json`), jsonOutput);
+  const NormalInputData = input_by_script.get('Normal')!;
+  const NormalWorkingData = get_out_script_data(NormalInputData);
+
+  // Deduplicate identical typing maps across scripts in deterministic SCRIPT_LIST order
+  const typingMapRefByKey = new Map<string, string>();
+  const typingMapsByRef = new Map<string, TypingMapData>();
+
+  for (const script_name of SCRIPT_LIST) {
+    const input_script_data = input_by_script.get(script_name);
+    if (!input_script_data) {
+      throw new Error(`Missing input script data for "${script_name}"`);
+    }
+    const working =
+      script_name === 'Normal'
+        ? NormalWorkingData
+        : get_out_script_data(input_script_data, NormalWorkingData);
+    const { scriptData, typingMap } = compactWorkingScriptData(working);
+    if (typingMap.length > 0) {
+      const key = JSON.stringify(typingMap);
+      let ref = typingMapRefByKey.get(key);
+      if (ref === undefined) {
+        ref = script_name;
+        typingMapRefByKey.set(key, ref);
+        typingMapsByRef.set(ref, typingMap);
+      }
+      scriptData.typing_map_ref = ref;
+    }
+    fs.writeFileSync(path.resolve(OUT_FOLDER, `${script_name}.json`), formatJsonOutput(scriptData));
   }
-  for (const input_script_data of script_data_list) {
-    if (input_script_data.script_name === 'Normal') continue;
-    const res = get_out_script_data(input_script_data, NormalOutputData!);
-    const jsonOutput = JSON.stringify(res, null, 2).replace(/\\\\u([0-9a-fA-F]{4})/g, '\\u$1');
-    fs.writeFileSync(path.resolve(OUT_FOLDER, `${input_script_data.script_name}.json`), jsonOutput);
+
+  for (const [ref, typingMap] of typingMapsByRef) {
+    fs.writeFileSync(
+      path.resolve(TYPING_MAPS_OUT_FOLDER, `${ref}.json`),
+      formatJsonOutput(typingMap)
+    );
   }
 }
 
@@ -87,7 +289,7 @@ function sortByText<T extends readonly [string, ...unknown[]]>(arr: readonly T[]
  */
 function other_script_typing_prefix_krama(
   text: string,
-  normal_krama_text_arr: OutputScriptData['krama_text_arr']
+  normal_krama_text_arr: WorkingScriptData['krama_text_arr']
 ): number[] | null {
   const krama: number[] = [];
   for (const [letters] of text.matchAll(/[a-zA-Z]+/g)) {
@@ -111,9 +313,9 @@ function other_script_typing_prefix_krama(
 
 function get_out_script_data(
   input_script_data: InputScriptInfoType,
-  NormalOutputData?: OutputScriptData
-) {
-  let res: OutputScriptData;
+  NormalOutputData?: WorkingScriptData
+): WorkingScriptData {
+  let res: WorkingScriptData;
   if (input_script_data.script_type === 'brahmic') {
     res = {
       script_type: 'brahmic',
@@ -209,7 +411,7 @@ function get_out_script_data(
         }
         continue;
       }
-      const new_addition: OutputScriptData['text_to_krama_map'][number] = [text_char, {}];
+      const new_addition: WorkingTextToKramaItem = [text_char, {}];
       if (next_char) new_addition[1].next = [next_char];
       if (add_in === 'typing_text_to_krama_map' && i !== text.length - 1) {
         const krama_key_index = NormalOutputData?.krama_text_arr.findIndex(
@@ -467,7 +669,7 @@ function get_out_script_data(
       );
     };
     const krama_texts = new Set(res.krama_text_arr.map(([text]) => text).filter((text) => text));
-    const is_prefix_to_resolve = ([text, value]: OutputScriptData['text_to_krama_map'][number]) => {
+    const is_prefix_to_resolve = ([text, value]: WorkingTextToKramaItem) => {
       const krama = value.krama;
       return (
         [...text].length >= 2 &&
@@ -658,10 +860,11 @@ function get_out_script_data(
       if (res.script_type !== 'brahmic') return;
       for (let end = 1; end <= text.length; end++) {
         const prefix = text.substring(0, end);
-        const entry: OutputScriptData['typing_text_to_krama_map'][number] | undefined =
-          res.typing_text_to_krama_map.find((v) => v[0] === prefix);
+        const entry: WorkingTypingTextToKramaItem | undefined = res.typing_text_to_krama_map.find(
+          (v) => v[0] === prefix
+        );
         if (!entry) continue; // middle of a surrogate pair
-        const value: OutputScriptData['typing_text_to_krama_map'][number][1] = entry[1];
+        const value: WorkingTypingTextToKramaItem[1] = entry[1];
         if (value.fallback_list_ref != null || value.custom_back_ref != null) continue;
         const list_ref = res.krama_text_arr[value.krama?.[0] ?? -1]?.[1];
         if (list_ref == null || res.list[list_ref]?.type !== 'mAtrA') continue;
@@ -877,36 +1080,23 @@ async function make_custom_option_json() {
   for (const [key, value] of Object.entries(CustomOptionsInput)) {
     const rules: TransOptionsType[keyof TransOptionsType]['rules'] = [];
     for (const rule of value.rules) {
+      const indexes = (keys: readonly KramaKeysExtendedType[]) =>
+        keys.map((key) => kramaKeyIndex(resolveKramaKeysExtendedType(key)));
       if (rule.type === 'replace_prev_krama_keys') {
         rules.push({
           type: rule.type,
-          check_in: rule.check_in ?? value.check_in,
-          use_replace: rule.use_replace ?? value.use_replace,
-          prev: rule.prev.map((prev) => kramaKeyIndex(resolveKramaKeysExtendedType(prev))),
-          following: rule.following.map((following) =>
-            kramaKeyIndex(resolveKramaKeysExtendedType(following))
-          ),
-          replace_with: rule.replace_with.map((replace_with) =>
-            kramaKeyIndex(resolveKramaKeysExtendedType(replace_with))
-          )
+          prev: indexes(rule.prev),
+          following: indexes(rule.following),
+          replace_with: indexes(rule.replace_with)
         });
-      } else if (rule.type === 'direct_replace') {
+      } else {
         rules.push({
           type: rule.type,
-          check_in: rule.check_in ?? value.check_in,
-          use_replace: rule.use_replace ?? value.use_replace,
-          to_replace: rule.to_replace.map((to_replace) =>
-            to_replace.map((to_replace_item) =>
-              kramaKeyIndex(resolveKramaKeysExtendedType(to_replace_item))
-            )
-          ),
-          replace_text: rule.replace_text ? rule.replace_text : undefined,
+          to_replace: indexes(rule.to_replace),
+          replace_text: rule.replace_text,
           replace_with: rule.replace_text
             ? []
-            : rule.replace_with.map(
-                (replace_with) =>
-                  replace_with ? kramaKeyIndex(resolveKramaKeysExtendedType(replace_with)) : -1 // blank space
-              )
+            : rule.replace_with.flatMap((key) => (key ? indexes([key]) : -1)) // -1: blank space
         });
       }
     }
@@ -920,44 +1110,501 @@ async function make_custom_option_json() {
   fs.writeFileSync(CUSTOM_OPTIONS_OUT_FOLDER, jsonOutput);
 }
 
-/** `lipi_data.bin` (see `lipi_data_bin.ts`): written to output/ and into the packages that
- * embed it (committed there), rewritten only when its content changes */
-function write_lipi_data_bin() {
+function load_typing_maps(): Record<string, TypingMapData> {
+  const typingMaps: Record<string, TypingMapData> = {};
+  for (const file of fs.readdirSync(TYPING_MAPS_OUT_FOLDER).sort()) {
+    if (!file.endsWith('.json')) continue;
+    const ref = file.slice(0, -'.json'.length);
+    typingMaps[ref] = JSON.parse(
+      fs.readFileSync(path.resolve(TYPING_MAPS_OUT_FOLDER, file), 'utf-8')
+    );
+  }
+  return typingMaps;
+}
+
+/** A single quoted JS string literal of `text` (fewer escapes than `JSON.stringify` for JSON text) */
+function js_string_literal(text: string): string {
+  const ESCAPES: Record<string, string> = {
+    '\\': '\\\\',
+    "'": "\\'",
+    '\n': '\\n',
+    '\r': '\\r',
+    '\u2028': '\\u2028',
+    '\u2029': '\\u2029'
+  };
+  return `'${text.replace(/[\\'\n\r\u2028\u2029]/g, (c) => ESCAPES[c])}'`;
+}
+
+/** Safe printable ASCII alphabet (86 chars: 0x21..0x7e minus , : / ' " \ ` ~) for 1-byte Brahmic block offsets */
+const JS_BRAHMIC_ALPHABET = (() => {
+  let out = '';
+  for (let c = 33; c <= 126; c++) {
+    const ch = String.fromCharCode(c);
+    if (!',:\'"\\/`~'.includes(ch)) out += ch;
+  }
+  return out;
+})();
+
+const JS_BRAHMIC_ALPHABET_SET = new Set(JS_BRAHMIC_ALPHABET);
+
+/**
+ * Emits the compact script data shared by JS, Rust, and Go:
+ * - `packages/js/src/script_data/index.ts` (gitignored, bundled into ESM/CJS/UMD)
+ * - `packages/rust/src/generated/script_data.txt` (committed)
+ * - `packages/go/lipilekhika/data/script_data.txt` (committed)
+ *
+ * `script_data.txt` line layout (43 lines total; decoders rely on exact line positions):
+ * - Line 0:     `JS_BRAHMIC_ALPHABET` (86 safe ASCII chars)
+ * - Line 1:     top 86 Brahmic block offsets (1-byte encoded as `alphabet[i]`)
+ * - Line 2:     remaining Brahmic block offsets (2-byte encoded as `~` + `alphabet[i]`)
+ * - Lines 3..:  one line per script in `script_list_obj` order (`flags baseHex tmIdx kramaStr mapStr`)
+ * - Next 7:     one line per shared typing map in sorted name order (`parentIdx deltaMapStr customStr`)
+ * - Remaining:  one line per custom option in `CustomOptionsInput` order (`from to rules`)
+ *
+ * Note: script/language lists, aliases, and Rust/Go enums are NOT in `script_data.txt`; they are
+ * generated as source code (`scripts.rs`, `custom_options.rs`, `script_list_gen.go`, and TS imports
+ * from `@lipilekhika/script-data/lang_list`).
+ *
+ * Compression techniques (all verified by assertions below, decoded lazily per script):
+ * - Derived metadata (`krama_kinds`, `krama_matra_idx`, `halant`, `nuqta`, `schwa_character`,
+ *   `script_id`) is omitted completely (zero bytes stored).
+ * - Brahmic chars in each script's dominant 128-cp block use 1-byte / 2-byte ASCII offsets,
+ *   turning 3/4-byte UTF-8 into 1 byte and aligning ISCII blocks for gzip/brotli.
+ * - Trie `next` edges, multi-char krama entries, and reconstructable ancestor prefixes are omitted
+ *   from `mapStr` and rebuilt on decode.
+ * - `custom_script_chars_arr` is attached to its shared typing map, and the 7 typing maps are
+ *   delta-encoded against their best subset parent.
+ */
+function write_js_script_data() {
+  const js_src = path.resolve(PACKAGES_DIR, 'js/src');
+  const js_script_data = path.resolve(js_src, 'script_data');
+
   const scripts: OutputScriptData[] = SCRIPT_LIST.map((script) =>
     JSON.parse(fs.readFileSync(path.resolve(OUT_FOLDER, `${script}.json`), 'utf-8'))
   );
-  const customOptions = JSON.parse(fs.readFileSync(CUSTOM_OPTIONS_OUT_FOLDER, 'utf-8'));
-  const bin = encodeLipiData(scripts, customOptions);
-  fs.writeFileSync(path.resolve(OUTPUT_DIR, 'lipi_data.bin'), bin);
-  for (const target of [
-    path.resolve(PACKAGES_DIR, 'rust/src/generated/lipi_data.bin'),
-    path.resolve(PACKAGES_DIR, 'zig/src/generated/lipi_data.bin')
-  ]) {
-    const rel = path.relative(PACKAGES_DIR, target);
-    if (fs.existsSync(target) && Buffer.from(bin).equals(fs.readFileSync(target))) {
-      console.log(`unchanged  ${rel}`);
-      continue;
+  const typingMaps = load_typing_maps();
+
+  // 1. Validate all structural invariants relied on by the compact JS decoder
+  const customByTM: Record<string, CustomScriptCharEntry[]> = {};
+  const scriptBase: Record<string, number> = {};
+  const offsetFreq = new Map<number, number>();
+
+  for (const s of scripts) {
+    const isBrahmic = s.script_type === 'brahmic';
+    const kramaTexts = s.krama_text_arr.map((e) => (typeof e === 'string' ? e : e[0]));
+    if (kramaTexts.length !== KramaKeysArray.length) {
+      throw new Error(
+        `Unexpected krama_text_arr length for ${s.script_name}: ${kramaTexts.length}`
+      );
     }
-    fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.writeFileSync(target, bin);
-    console.log(chalk.green(`updated    ${rel}`));
+    for (let i = 0; i < s.krama_text_arr.length; i++) {
+      const e = s.krama_text_arr[i];
+      const text = kramaTexts[i];
+      if (/[, ]/.test(text)) {
+        throw new Error(`Forbidden delimiter in krama text for ${s.script_name}[${i}]: ${text}`);
+      }
+      const kind = typeof e === 'string' ? 0 : e[1];
+      const matra = typeof e === 'string' ? -1 : (e[2] ?? -1);
+      let expKind = 0;
+      if (isBrahmic) {
+        if (i >= 1 && i <= 44) expKind = i % 2 === 1 ? 4 : 3;
+        else if (i >= 52 && i <= 100) expKind = 2;
+      }
+      if (kind !== expKind) {
+        throw new Error(
+          `krama kind invariant failed for ${s.script_name}[${i}]: expected ${expKind}, got ${kind}`
+        );
+      }
+      if (expKind === 4) {
+        const expMatra = i >= 3 && text === kramaTexts[i - 2] ? i - 1 : i + 1;
+        if (matra !== expMatra) {
+          throw new Error(
+            `krama matra_idx invariant failed for ${s.script_name}[${i}]: expected ${expMatra}, got ${matra}`
+          );
+        }
+      }
+    }
+    if (isBrahmic) {
+      if (s.halant !== kramaTexts[49]) {
+        throw new Error(`halant invariant failed for ${s.script_name}`);
+      }
+      if ((s.nuqta ?? null) !== (kramaTexts[50] || null)) {
+        throw new Error(`nuqta invariant failed for ${s.script_name}`);
+      }
+    } else if (s.schwa_character !== kramaTexts[1]) {
+      throw new Error(`schwa_character invariant failed for ${s.script_name}`);
+    }
+
+    // Verify custom_script_chars_arr is 1:1 with typing_map_ref (and empty for Normal)
+    if (s.typing_map_ref) {
+      const prev = customByTM[s.typing_map_ref];
+      if (prev) {
+        if (JSON.stringify(prev) !== JSON.stringify(s.custom_script_chars_arr)) {
+          throw new Error(
+            `custom_script_chars_arr differs for shared typing_map_ref "${s.typing_map_ref}" (${s.script_name})`
+          );
+        }
+      } else {
+        customByTM[s.typing_map_ref] = s.custom_script_chars_arr;
+      }
+    } else if (s.custom_script_chars_arr.length > 0) {
+      throw new Error(
+        `Script "${s.script_name}" has custom_script_chars_arr without typing_map_ref`
+      );
+    }
+    for (const c of s.custom_script_chars_arr) {
+      if (/[, :]/.test(c[0])) {
+        throw new Error(`Forbidden delimiter in custom char for ${s.script_name}: ${c[0]}`);
+      }
+    }
+
+    // Verify `next` is 100% derivable from keys and keys are strictly sorted (for exact index order on decode)
+    assertNextDerivable(s.script_name, s.text_to_krama_map);
+    for (let i = 0; i < s.text_to_krama_map.length; i++) {
+      const key = s.text_to_krama_map[i][0];
+      if (/[, :]/.test(key)) {
+        throw new Error(`Forbidden delimiter in map key for ${s.script_name}: ${key}`);
+      }
+      if (i > 0 && !(s.text_to_krama_map[i - 1][0] < key)) {
+        throw new Error(`text_to_krama_map for "${s.script_name}" is not strictly sorted at ${i}`);
+      }
+    }
+
+    // Compute dominant 128-cp Unicode block for Brahmic scripts
+    if (isBrahmic) {
+      const counts = new Map<number, number>();
+      const allTexts = [...kramaTexts, ...s.text_to_krama_map.map((e) => e[0])];
+      for (const t of allTexts) {
+        for (const ch of t) {
+          const cp = ch.codePointAt(0)!;
+          if (cp >= 0x900) {
+            const blk = cp & ~0x7f;
+            counts.set(blk, (counts.get(blk) ?? 0) + 1);
+          }
+        }
+      }
+      let bestBlk = 0;
+      let bestCnt = 0;
+      for (const [blk, cnt] of counts) {
+        if (cnt > bestCnt || (cnt === bestCnt && blk < bestBlk)) {
+          bestBlk = blk;
+          bestCnt = cnt;
+        }
+      }
+      scriptBase[s.script_name] = bestBlk;
+      for (const t of allTexts) {
+        for (const ch of t) {
+          const cp = ch.codePointAt(0)!;
+          if ((cp & ~0x7f) === bestBlk) {
+            const off = cp - bestBlk;
+            offsetFreq.set(off, (offsetFreq.get(off) ?? 0) + 1);
+          }
+        }
+      }
+    }
   }
+
+  for (const [ref, entries] of Object.entries(typingMaps)) {
+    assertNextDerivable(`typing_map:${ref}`, entries);
+    for (let i = 0; i < entries.length; i++) {
+      if (/[, :]/.test(entries[i][0])) {
+        throw new Error(`Forbidden delimiter in typing map key for ${ref}: ${entries[i][0]}`);
+      }
+      if (i > 0 && !(entries[i - 1][0] < entries[i][0])) {
+        throw new Error(`Typing map "${ref}" is not strictly sorted at index ${i}`);
+      }
+    }
+  }
+
+  // 2. Build the shared 1-byte (top 86) and 2-byte `~X` (remaining) Brahmic block-offset tables.
+  // Pick the 86 most frequent offsets across all scripts, then re-sort each bucket ascending for
+  // deterministic output and stable ASCII symbol assignment.
+  const sortedByFreq = [...offsetFreq.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0] - b[0])
+    .map(([off]) => off);
+  const topOffsets = sortedByFreq.slice(0, JS_BRAHMIC_ALPHABET.length).sort((a, b) => a - b);
+  const extOffsets = sortedByFreq.slice(JS_BRAHMIC_ALPHABET.length).sort((a, b) => a - b);
+  if (extOffsets.length > JS_BRAHMIC_ALPHABET.length) {
+    throw new Error(`Too many Brahmic block offsets: ${sortedByFreq.length}`);
+  }
+  const offToAscii = new Map(topOffsets.map((off, i) => [off, JS_BRAHMIC_ALPHABET[i]]));
+  const extToAscii = new Map(extOffsets.map((off, i) => [off, JS_BRAHMIC_ALPHABET[i]]));
+
+  // Encodes chars in `base..base+0x7f` via the 1-byte/2-byte offset tables; any literal char that
+  // collides with `~`, `` ` ``, or the offset alphabet is escaped with a leading `` ` ``.
+  const encodeBrahmicText = (text: string, base: number): string => {
+    let out = '';
+    for (const ch of text) {
+      const cp = ch.codePointAt(0)!;
+      if ((cp & ~0x7f) === base) {
+        const off = cp - base;
+        const a = offToAscii.get(off);
+        if (a !== undefined) {
+          out += a;
+          continue;
+        }
+        const ext = extToAscii.get(off);
+        if (ext !== undefined) {
+          out += '~' + ext;
+          continue;
+        }
+      }
+      if (ch === '~' || ch === '`' || JS_BRAHMIC_ALPHABET_SET.has(ch)) {
+        out += '`' + ch;
+      } else {
+        out += ch;
+      }
+    }
+    return out;
+  };
+
+  const encodeMapEntries = (
+    entries: readonly (TextToKramaMapEntry | TypingTextToKramaMapEntry)[],
+    base = 0
+  ): string =>
+    entries
+      .map((e) => {
+        const t = base ? encodeBrahmicText(e[0], base) : e[0];
+        const k = e[1] ?? null;
+        const fb = e[3] ?? null;
+        const cbr = e.length > 4 ? (e[4] ?? null) : null;
+        const ks = k === null ? '' : Array.isArray(k) ? k.join('/') : String(k);
+        if (cbr !== null) return `${t}:${ks}:${fb ?? ''}:${cbr}`;
+        if (fb !== null) return `${t}:${ks}:${fb}`;
+        if (ks !== '') return `${t}:${ks}`;
+        return t;
+      })
+      .join(',');
+
+  // 3. Encode each script as "flags baseHex tmRef kramaStr mapStr" (flags: `0` not a brahmic
+  // script, `1`, `2` with the schwa property, `3` and `4` the same without `VOCALIC_KRAMAS`)
+  const scriptLines: string[] = [];
+  const typingMapNames = Object.keys(typingMaps).sort();
+  /** a typing map in `script_data.txt`: its index in `typingMapNames`, not its name */
+  const typingMapIndex = (name: string) => (name ? String(typingMapNames.indexOf(name)) : '');
+  const textScriptLines = new Map<string, string>();
+  const textTypingMapLines: string[] = [];
+  for (const s of scripts) {
+    const base = scriptBase[s.script_name] ?? 0;
+    const kramaTexts = s.krama_text_arr.map((e) => (typeof e === 'string' ? e : e[0]));
+    const kramaLookup = new Map<string, number>();
+    kramaTexts.forEach((t, i) => {
+      if (!kramaLookup.has(t)) kramaLookup.set(t, i);
+    });
+
+    // The krama texts of more than one character are in the map, but for the vocalic r and l of the
+    // scripts without letters for them (Tamil ரு is read as ர + ு)
+    const mapTexts = new Set(s.text_to_krama_map.map((e) => e[0]));
+    const isMultiChar = (text: string) => [...text].length > 1;
+    const notInMap = kramaTexts.flatMap((text, i) =>
+      isMultiChar(text) && !mapTexts.has(text) ? [i] : []
+    );
+    const withoutVocalic = notInMap.length > 0;
+    if (withoutVocalic && JSON.stringify(notInMap) !== JSON.stringify(VOCALIC_KRAMAS)) {
+      throw new Error(`Krama texts of ${s.script_name} missing in its map: ${notInMap.join()}`);
+    }
+    const flags =
+      s.script_type === 'other' ? 0 : (s.schwa_property ? 2 : 1) + (withoutVocalic ? 2 : 0);
+
+    // Losslessly omit the krama texts of more than one character and ancestor prefix entries in
+    // text_to_krama_map:
+    // - krama == null is omitted only when `text` is NOT in kramaLookup (so decode rebuilds [text])
+    // - single krama matching kramaLookup.get(text) is omitted (so decode rebuilds [text, krama])
+    // Prefix entries with krama == null whose text IS in kramaLookup are kept explicitly so they
+    // never flip from null to a direct krama value.
+    const compactMap = s.text_to_krama_map.filter((e) => {
+      const [text, krama, next, fb] = e;
+      const hasChild = next != null && next.length > 0;
+      if (fb == null && typeof krama === 'number' && isMultiChar(text)) {
+        if (kramaLookup.get(text) === krama) return false;
+      }
+      if (hasChild && fb == null) {
+        if (
+          krama == null
+            ? !kramaLookup.has(text)
+            : typeof krama === 'number' && kramaLookup.get(text) === krama
+        ) {
+          return false;
+        }
+      }
+      return true;
+    });
+
+    const kramaStr = (base ? kramaTexts.map((t) => encodeBrahmicText(t, base)) : kramaTexts).join(
+      ','
+    );
+    const mapStr = encodeMapEntries(compactMap, base);
+    const encode = (typing_map_ref: string) =>
+      `${flags} ${base ? base.toString(16) : ''} ${typing_map_ref} ${kramaStr} ${mapStr}`;
+    const encoded = encode(s.typing_map_ref ?? '');
+    textScriptLines.set(s.script_name, encode(typingMapIndex(s.typing_map_ref ?? '')));
+    scriptLines.push(`  ${JSON.stringify(s.script_name)}: ${js_string_literal(encoded)}`);
+  }
+
+  // 4. Delta-encode shared typing maps against their best subset parent + attach custom_script_chars_arr
+  const tmNames = typingMapNames;
+  const stripForCompare = (e: TypingTextToKramaMapEntry) =>
+    JSON.stringify([e[0], e[1] ?? null, e[3] ?? null, e[4] ?? null]);
+  const tmEntryKeyMaps = new Map<string, Map<string, string>>();
+  for (const name of tmNames) {
+    tmEntryKeyMaps.set(name, new Map(typingMaps[name].map((e) => [e[0], stripForCompare(e)])));
+  }
+
+  const tmLines: string[] = [];
+  for (const name of tmNames) {
+    const entries = typingMaps[name];
+    const myKeys = tmEntryKeyMaps.get(name)!;
+    // Choose a strict-subset parent (fewer entries, or same size + lexicographically smaller) with
+    // the smallest delta; the strict size/name tie-breaker guarantees an acyclic parent chain.
+    let bestParent = '';
+    let bestDelta: TypingTextToKramaMapEntry[] = entries;
+    for (const cand of tmNames) {
+      if (cand === name) continue;
+      const candEntries = typingMaps[cand];
+      if (candEntries.length > entries.length) continue;
+      if (candEntries.length === entries.length && cand > name) continue;
+      const candMap = tmEntryKeyMaps.get(cand)!;
+      let isSubset = true;
+      for (const k of candMap.keys()) {
+        if (!myKeys.has(k)) {
+          isSubset = false;
+          break;
+        }
+      }
+      if (!isSubset) continue;
+      const delta = entries.filter((e) => candMap.get(e[0]) !== stripForCompare(e));
+      if (delta.length < bestDelta.length) {
+        bestParent = cand;
+        bestDelta = delta;
+      }
+    }
+    const customs = customByTM[name] ?? [];
+    const customStr = customs
+      .map((c) => (c[2] != null ? `${c[0]}:${c[1] ?? ''}:${c[2]}` : `${c[0]}:${c[1] ?? ''}`))
+      .join(',');
+    const encoded = `${bestParent} ${encodeMapEntries(bestDelta)} ${customStr}`;
+    textTypingMapLines.push(
+      `${typingMapIndex(bestParent)} ${encodeMapEntries(bestDelta)} ${customStr}`
+    );
+    tmLines.push(`  ${JSON.stringify(name)}: ${js_string_literal(encoded)}`);
+  }
+
+  const source = [
+    '// Generated by `bun run make-script-data` (lipi_script_data/src/make_output_script_data.ts).',
+    '// Do not edit: compact embedded script data and shared typing maps, decoded lazily on first use.',
+    '',
+    `export const BRAHMIC_ALPHABET = ${js_string_literal(JS_BRAHMIC_ALPHABET)};`,
+    `export const BRAHMIC_OFFSETS: readonly number[] = [${topOffsets.join(',')}];`,
+    `export const BRAHMIC_EXT_OFFSETS: readonly number[] = [${extOffsets.join(',')}];`,
+    '',
+    '/** Compact encoded script data per script: `flags baseHex tmRef kramaStr mapStr` */',
+    'export const SCRIPT_DATA: { readonly [script: string]: string } = {',
+    scriptLines.join(',\n'),
+    '};',
+    '',
+    '/** Compact delta-encoded shared typing maps + custom chars: `parentRef deltaMapStr customStr` */',
+    'export const TYPING_MAP_DATA: { readonly [typing_map_ref: string]: string } = {',
+    tmLines.join(',\n'),
+    '};',
+    ''
+  ].join('\n');
+  fs.rmSync(js_script_data, { recursive: true, force: true });
+  fs.mkdirSync(js_script_data, { recursive: true });
+  fs.writeFileSync(path.resolve(js_script_data, 'index.ts'), source);
+  fs.copyFileSync(CUSTOM_OPTIONS_OUT_FOLDER, path.resolve(js_src, 'custom_options.json'));
+
+  const custom_options: TransOptionsType = JSON.parse(
+    fs.readFileSync(CUSTOM_OPTIONS_OUT_FOLDER, 'utf-8')
+  );
+  // The same encoded data for the Rust crate, the Go module and the Zig package, a line each for the alphabet and the
+  // two offset lists, every script (in script list order), every typing map (in name order, a script
+  // refers to its index) and every custom option.
+  const text = [
+    JS_BRAHMIC_ALPHABET,
+    topOffsets.join(','),
+    extOffsets.join(','),
+    ...Object.keys(script_list_obj).map((script) => {
+      const line = textScriptLines.get(script);
+      if (line === undefined) throw new Error(`No encoded script data for "${script}"`);
+      return line;
+    }),
+    ...textTypingMapLines,
+    ...Object.values(custom_options).map(encodeCustomOption)
+  ].join('\n');
+  write_if_changed(path.resolve(PACKAGES_DIR, 'rust/src/generated/script_data.txt'), text);
+  write_if_changed(path.resolve(PACKAGES_DIR, 'go/lipilekhika/data/script_data.txt'), text);
+  write_if_changed(path.resolve(PACKAGES_DIR, 'zig/src/generated/script_data.txt'), text);
 }
 
-/** The JS package imports the JSON files from its `src` (gitignored there) */
-function copy_js_script_data() {
-  const js_src = path.resolve(PACKAGES_DIR, 'js/src');
-  const js_script_data = path.resolve(js_src, 'script_data');
-  fs.rmSync(js_script_data, { recursive: true, force: true });
-  fs.cpSync(OUT_FOLDER, js_script_data, { recursive: true });
-  fs.copyFileSync(CUSTOM_OPTIONS_OUT_FOLDER, path.resolve(js_src, 'custom_options.json'));
+/** The kramas of the vocalic r and l (`R` to the mAtrA of `lRR`) */
+const VOCALIC_KRAMAS = [37, 38, 39, 40, 41, 42, 43, 44];
+
+/**
+ * A custom option as `from to rules`:
+ * - `from`, `to`: the scripts it applies to, script names and `brahmic`, `other` or `all`
+ * - `rules`, separated by `;`: `prev:<prev>:<following>:<replace_with>` or
+ *   `direct:<to_replace>:<replace_with>:<replace_text>`
+ *
+ * The items of a list are separated by `/`.
+ */
+function encodeCustomOption(option: TransOptionsType[keyof TransOptionsType]): string {
+  const scripts = (type?: string, names: readonly string[] = []) =>
+    [...(type ? [type] : []), ...names].join('/');
+  const rules = option.rules.map((rule) =>
+    (rule.type === 'replace_prev_krama_keys'
+      ? ['prev', rule.prev.join('/'), rule.following.join('/'), rule.replace_with.join('/')]
+      : ['direct', rule.to_replace.join('/'), rule.replace_with.join('/'), rule.replace_text ?? '']
+    ).join(':')
+  );
+  const from = scripts(option.from_script_type, option.from_script_name);
+  const to = scripts(option.to_script_type, option.to_script_name);
+  return `${from} ${to} ${rules.join(';')}`;
+}
+
+/** Writes a committed file, only when its content changes */
+function write_if_changed(target: string, content: string) {
+  const rel = path.relative(PACKAGES_DIR, target);
+  if (fs.existsSync(target) && fs.readFileSync(target, 'utf-8') === content) {
+    console.log(`unchanged  ${rel}`);
+    return;
+  }
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, content);
+  console.log(chalk.green(`updated    ${rel}`));
+}
+
+function assertNextDerivable(
+  label: string,
+  entries: readonly (TextToKramaMapEntry | TypingTextToKramaMapEntry)[]
+) {
+  const index = new Map(entries.map((e, i) => [e[0], i]));
+  const derived: Set<string>[] = Array.from({ length: entries.length }, () => new Set());
+  for (let i = 0; i < entries.length; i++) {
+    const cps = [...entries[i][0]];
+    if (cps.length > 1) {
+      const parent = cps.slice(0, -1).join('');
+      const pIdx = index.get(parent);
+      if (pIdx === undefined) {
+        throw new Error(`Missing parent prefix "${parent}" for "${entries[i][0]}" in ${label}`);
+      }
+      derived[pIdx].add(cps[cps.length - 1]);
+    }
+  }
+  for (let i = 0; i < entries.length; i++) {
+    const next = entries[i][2];
+    const stored = new Set(next ? [...next] : []);
+    if (stored.size !== derived[i].size || [...stored].some((c) => !derived[i].has(c))) {
+      throw new Error(
+        `Derived next mismatch for "${entries[i][0]}" in ${label}: stored=${JSON.stringify(next)}, derived=${JSON.stringify([...derived[i]].join(''))}`
+      );
+    }
+  }
 }
 
 async function copy_script_data_json() {
   const LIST: {
     target: string;
     minify: boolean;
-    single_script_data_file?: boolean;
     cmd?: string;
     cwd?: string;
     id?: string;
@@ -966,26 +1613,18 @@ async function copy_script_data_json() {
       id: 'rust',
       // JSON input of `lipilekhika-datagen` (gitignored). It writes the committed
       // `src/scripts.rs` and `src/custom_options.rs`, rewriting a file only when its content
-      // changes (`src/generated/lipi_data.bin` is written here, by `write_lipi_data_bin`).
+      // changes (`src/generated/script_data.txt` is written here, by `write_js_script_data`).
       target: path.resolve(PACKAGES_DIR, 'rust/data'),
       minify: true,
       cwd: path.resolve(PACKAGES_DIR, 'rust'),
       cmd: 'cargo run -q -p lipilekhika-datagen'
     },
     {
-      id: 'go',
-      target: path.resolve(PACKAGES_DIR, 'go/lipilekhika/data'),
-      minify: false,
-      single_script_data_file: true,
-      cwd: path.resolve(PACKAGES_DIR, 'go/lipilekhika'),
-      cmd: 'go run ./cmd/generate-data'
-    },
-    {
       id: 'zig',
       // JSON input of the Zig data generator (gitignored). It writes the committed
-      // `src/generated/scripts.zig` and `src/generated/custom_options.zig` (rewriting a file
-      // only when its content changes; `src/generated/lipi_data.bin` is written above by
-      // `write_lipi_data_bin`).
+      // `src/generated/scripts.zig` and `src/generated/custom_options.zig`, rewriting a file only
+      // when its content changes (`src/generated/script_data.txt` is written here, by
+      // `write_js_script_data`).
       target: path.resolve(PACKAGES_DIR, 'zig/data'),
       minify: true,
       cwd: path.resolve(PACKAGES_DIR, 'zig'),
@@ -993,28 +1632,14 @@ async function copy_script_data_json() {
     }
   ];
 
-  for (const { target, minify, single_script_data_file, cmd, cwd, id } of LIST) {
+  for (const { target, minify, cmd, cwd, id } of LIST) {
     if (fs.existsSync(path.resolve(target))) {
       for (const entry of fs.readdirSync(path.resolve(target))) {
-        // Keep the committed Go gob files: `generate-data` compares against them and only
-        // rewrites a file when its content changes (gob bytes can differ for equal data,
-        // so regenerating from scratch would add needless binary diffs)
-        if (id === 'go' && entry === 'gob') continue;
         fs.rmSync(path.resolve(target, entry), { recursive: true, force: true });
       }
     }
     fs.mkdirSync(target, { recursive: true });
-    if (!single_script_data_file) {
-      fs.cpSync(OUT_FOLDER, target + '/script_data', { recursive: true });
-    } else {
-      const ALL_DATA: Record<string, OutputScriptData> = {};
-      for (const script of SCRIPT_LIST) {
-        ALL_DATA[script] = JSON.parse(
-          fs.readFileSync(path.resolve(OUT_FOLDER, `${script}.json`), 'utf-8')
-        );
-      }
-      fs.writeFileSync(target + '/script_data.json', JSON.stringify(ALL_DATA, null, 2));
-    }
+    fs.cpSync(OUT_FOLDER, target + '/script_data', { recursive: true });
     fs.copyFileSync(CUSTOM_OPTIONS_OUT_FOLDER, target + '/custom_options.json');
     const script_list_data = {
       scripts: script_list_obj,
@@ -1025,22 +1650,14 @@ async function copy_script_data_json() {
     if (minify) {
       minify_json_file(target + '/custom_options.json');
       fs.readdirSync(target + '/script_data').forEach((file) => {
-        minify_json_file(target + '/script_data/' + file);
+        if (file.endsWith('.json')) minify_json_file(target + '/script_data/' + file);
       });
       fs.writeFileSync(target + '/script_list.json', JSON.stringify(script_list_data));
     } else {
       fs.writeFileSync(target + '/script_list.json', JSON.stringify(script_list_data, null, 2));
     }
-    // The Go target folder can be fully regenerated; ensure embed scaffold exists.
-    if (id === 'go') {
-      fs.mkdirSync(target + '/gob', { recursive: true });
-      fs.writeFileSync(
-        target + '/embed.go',
-        'package data\n\nimport "embed"\n\n// FS contains generated binary artifacts committed to git.\n//\n//go:embed gob/*\nvar FS embed.FS\n'
-      );
-      fs.writeFileSync(target + '/gob/placeholder.txt', 'generated gob files live here');
-    }
-    // Generate the committed binary artifacts from the JSON copied above.
+    // Generate the committed Rust and Zig source files (the script list, the custom options) from the
+    // JSON copied above.
     if (cmd) {
       try {
         execSync(cmd, { stdio: 'inherit', cwd });
@@ -1052,7 +1669,7 @@ async function copy_script_data_json() {
           console.warn(
             chalk.yellow(
               '⚠  packages/rust/src/scripts.rs and src/custom_options.rs were NOT updated with the new ' +
-                'script data (src/generated/lipi_data.bin was, so the crate is now out of sync).\n' +
+                'script data (src/generated/script_data.txt was, so the crate is now out of sync).\n' +
                 '   Install Rust/Cargo with the rustfmt component, then rerun `bun run make-script-data` ' +
                 '(or `cargo run -p lipilekhika-datagen` in packages/rust).'
             )
@@ -1062,7 +1679,7 @@ async function copy_script_data_json() {
           console.warn(
             chalk.yellow(
               '⚠  packages/zig/src/generated/scripts.zig and custom_options.zig were NOT updated ' +
-                'with the new script data (src/generated/lipi_data.bin was, so the package is now out of sync).\n' +
+                'with the new script data (src/generated/script_data.txt was, so the package is now out of sync).\n' +
                 '   Install Zig (see packages/zig/build.zig.zon for the version), then rerun ' +
                 '`bun run make-script-data` (or `zig build gen-data` in packages/zig).'
             )
@@ -1100,6 +1717,69 @@ function generate_python_types_py() {
   fs.writeFileSync(path.resolve(PACKAGES_DIR, 'python/lipilekhika/types.py'), content);
 }
 
+function goOrderedNames(input: Record<string, number>): string[] {
+  return Object.entries(input)
+    .sort(
+      ([aName, aRank], [bName, bRank]) =>
+        aRank - bRank || (aName < bName ? -1 : aName > bName ? 1 : 0)
+    )
+    .map(([name]) => name);
+}
+
+function goStringSlice(items: readonly string[]): string {
+  return `[]string{\n${items.map((s) => `\t\t${JSON.stringify(s)},`).join('\n')}\n\t}`;
+}
+
+function goStringMap(input: Record<string, string>): string {
+  const keys = Object.keys(input).sort();
+  return `map[string]string{\n${keys.map((k) => `\t\t${JSON.stringify(k)}: ${JSON.stringify(input[k])},`).join('\n')}\n\t}`;
+}
+
+function generate_go_script_list_go() {
+  const scripts = goOrderedNames(script_list_obj);
+  const langs = goOrderedNames(lang_list_obj);
+  const content = `// Code generated by \`bun run make-script-data\`; DO NOT EDIT.
+
+package scriptdata
+
+// The keys of the custom options in the order of the data, their rules are applied in this order.
+var customOptionKeys = ${goStringSlice(Object.keys(CustomOptionsInput))}
+
+func generatedScriptListData() ScriptListData {
+	return ScriptListData{
+		Scripts:             ${goStringSlice(scripts)},
+		Langs:               ${goStringSlice(langs)},
+		LangScriptMap:       ${goStringMap(LANG_SCRIPT_MAP)},
+		ScriptAlternatesMap: ${goStringMap(ALTERNATE_TO_SCRIPT_MAP)},
+	}
+}
+`;
+  const target = path.resolve(
+    PACKAGES_DIR,
+    'go/lipilekhika/internal/scriptdata/script_list_gen.go'
+  );
+  const rel = path.relative(PACKAGES_DIR, target);
+  let formatted: string;
+  try {
+    formatted = execSync('gofmt', { input: content, encoding: 'utf-8' });
+  } catch (e) {
+    console.warn(
+      chalk.yellow(
+        `⚠  ${rel} was NOT updated because \`gofmt\` failed or is not installed.\n` +
+          '   Install Go, then rerun `bun run make-script-data`.'
+      ),
+      e instanceof Error ? e.message : e
+    );
+    return;
+  }
+  if (fs.existsSync(target) && fs.readFileSync(target, 'utf-8') === formatted) {
+    console.log(`unchanged  ${rel}`);
+    return;
+  }
+  fs.writeFileSync(target, formatted, 'utf-8');
+  console.log(chalk.green(`updated    ${rel}`));
+}
+
 function minify_json_file(file: string) {
   const content = fs.readFileSync(file, 'utf-8');
   const minified = JSON.stringify(JSON.parse(content));
@@ -1114,10 +1794,16 @@ async function main() {
   try {
     // Directory is gitignored; oxfmt only formats those paths when files are listed
     // explicitly (shell globs are unreliable under Bun execSync).
-    const scriptDataFiles = fs
-      .readdirSync(OUT_FOLDER)
-      .filter((f) => f.endsWith('.json'))
-      .map((f) => path.join(OUT_FOLDER, f));
+    const scriptDataFiles = [
+      ...fs
+        .readdirSync(OUT_FOLDER)
+        .filter((f) => f.endsWith('.json'))
+        .map((f) => path.join(OUT_FOLDER, f)),
+      ...fs
+        .readdirSync(TYPING_MAPS_OUT_FOLDER)
+        .filter((f) => f.endsWith('.json'))
+        .map((f) => path.join(TYPING_MAPS_OUT_FOLDER, f))
+    ];
     if (scriptDataFiles.length > 0) {
       execSync(`bun x oxfmt ${scriptDataFiles.map((f) => JSON.stringify(f)).join(' ')}`, {
         cwd: PACKAGE_ROOT
@@ -1127,8 +1813,8 @@ async function main() {
     console.error(chalk.red('✖  Error formatting script data'), e);
   }
   // Always copy/generate downstream artifacts even if formatting fails.
-  copy_js_script_data();
-  write_lipi_data_bin();
+  write_js_script_data();
+  generate_go_script_list_go();
   await copy_script_data_json();
   generate_python_types_py();
 }

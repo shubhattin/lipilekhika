@@ -50,9 +50,9 @@ The script data that every package uses is defined in [`lipi_script_data`](lipi_
 
 | Package | Gets | Committed |
 | --- | --- | --- |
-| JS | `packages/js/src/script_data/`, `src/custom_options.json` | no |
-| Rust | `src/generated/lipi_data.bin` (written by `make-script-data` itself), and the JSON in `packages/rust/data/`, from which `lipilekhika-datagen` writes `src/scripts.rs`, `src/custom_options.rs` | the generated files |
-| Go | the JSON in `packages/go/lipilekhika/data/`, from which `cmd/generate-data` writes `data/gob/*.gob` | the gob files |
+| JS | `packages/js/src/script_data/index.ts` (the compact encoded data of all scripts and delta-encoded shared typing maps, embedded in every build and decoded per script on first use), `src/custom_options.json` | no |
+| Rust | `src/generated/script_data.txt` (the same encoded data, written by `make-script-data` itself), and the JSON in `packages/rust/data/`, from which `lipilekhika-datagen` writes `src/scripts.rs`, `src/custom_options.rs` | the generated files |
+| Go | `packages/go/lipilekhika/data/script_data.txt` (the same file as for Rust) and `internal/scriptdata/script_list_gen.go` (written by `make-script-data` itself) | yes |
 | Python | `packages/python/lipilekhika/types.py` | yes |
 | Zig | `src/generated/lipi_data.bin` (written by `make-script-data` itself), and the JSON in `packages/zig/data/`, from which `zig build gen-data` writes `src/generated/scripts.zig`, `src/generated/custom_options.zig` | the generated files |
 
@@ -84,9 +84,12 @@ bun run test:run           # run tests once
 bun run test:runtime       # JS, WASM and N-API under vite-node and bun (needs bindings)
 bun run test:runtime:dist  # same against the built package, under node and bun (after `bun run build`)
 bun run test:workerd       # `lipilekhika/wasm` in the Cloudflare Workers runtime (workerd, after `bun run build`)
-bun run test:package       # the packed tarball: every entry with import / require, types, @vercel/nft tracing
-bun run test:bundlers      # `lipilekhika/node` through bundlers and Next.js / SvelteKit / Nitro / Netlify deployments (after `bun run build`; `--pm npm|pnpm`)
+bun run test:package       # the packed tarball: every entry (JS, WASM, N-API) with import / require under node, bun and deno (`--runtimes`), types, @vercel/nft tracing
+bun run test:bundlers      # `lipilekhika/node` and `lipilekhika/wasm` through bundlers and Next.js / SvelteKit / Nitro / Netlify deployments (after `bun run build`; `--pm npm|pnpm`, `--only <names>`)
+bun run test:browser       # `lipilekhika/wasm` bundled for the browser, the UMD build and `dist/esm` imported with no bundler (CDN), run in headless Chrome / Chromium (after `bun run build`; `--only <names>`)
 ```
+
+The `test:package`, `test:bundlers`, `test:browser` and `test:workerd` checks pack the package themselves, or take a packed one with `--tarball <file>`. In CI ([`js_ci.yml`](.github/workflows/js_ci.yml)) one job builds and packs the package, and the checks of the tarball run in parallel jobs: the package check on Node 22, 24 and 26 (with Bun and Deno on 24), the bundlers (Bun plus pnpm's isolated layout via `--pnpm-strict`), the browser (Chrome of the runner, `--require-browser`) and workerd. Only the Linux x64 native binary is built there; the release ([`release_js.yml`](.github/workflows/release_js.yml)) checks the tarball with every native binary on each platform, the musl ones in an Alpine container, and the bundlers on Windows too, in parallel with the browser and workerd checks.
 
 Tests need native bindings — run once (or after binding changes in rust package):
 
@@ -102,7 +105,7 @@ The workspace uses TypeScript 7 (the native `tsc`; the docs & web client, outsid
 
 `get_bindings.sh` builds both:
 
-- **WASM** — `wasm/gen_wasm.sh` → `wasm/pkg/`
+- **WASM** — `wasm/gen_wasm.sh` → `wasm/pkg/`. The crate is made to be small: `no_std` with its own allocator, and one entry point that takes numbers (`wasm/core.ts` reads and writes the texts in the linear memory)
 - **N-API** — `binding/gen_node_bind.sh` → `binding/pkg/`
 
 ## Rust package (`packages/rust`)
@@ -121,13 +124,13 @@ cargo bench             # statistical benchmark suite (criterion), see Benchmark
 
 The crate embeds generated files that are **committed to git**:
 
-- `src/generated/lipi_data.bin` — the data of all scripts and the custom option rules, with their lookup tables, in the layout the crate reads in place (no decoding, no heap: see [`lipi_data_bin.ts`](lipi_script_data/src/lipi_data_bin.ts) for the format)
+- `src/generated/script_data.txt` — the data of all scripts, the typing maps and the rules of the custom options as compact text: the encoding of the JS package, one script per line (described at `write_js_script_data` of [`make_output_script_data.ts`](lipi_script_data/src/make_output_script_data.ts)). A script is decoded on its first use (`src/script_data/decode.rs`). The Go package embeds the same file
 - `src/scripts.rs` — the `Script` / `ScriptListEnum` enums and the script/language/alias lists
 - `src/custom_options.rs` — the `CustomOptions` struct and its builder
 
-`lipi_data.bin` is written by `bun run make-script-data` ([script data](#script-data-lipi_script_data)), which checks it against the JSON in `bun run test` (`lipi_data_bin.test.ts`). The Rust files are written by [`datagen/`](packages/rust/datagen) (`lipilekhika-datagen`, not published), which reads the JSON that `make-script-data` copies into `packages/rust/data/` (gitignored); they are generated with `quote!` and formatted with `rustfmt` (needs the `rustfmt` component).
+`script_data.txt` is written by `bun run make-script-data` ([script data](#script-data-lipi_script_data)). The Rust files are written by [`datagen/`](packages/rust/datagen) (`lipilekhika-datagen`, not published), which reads the JSON that `make-script-data` copies into `packages/rust/data/` (gitignored); they are generated with `quote!` and formatted with `rustfmt` (needs the `rustfmt` component).
 
-After changing script data, run `bun run make-script-data` from the repo root (it also runs `cargo run -p lipilekhika-datagen`) and commit the updated files. Encoding is deterministic and a file is only rewritten when its content changes, so unchanged data never shows up in `git status`. CI fails if the committed files are out of date (`cargo run -p lipilekhika-datagen -- --check`, then `git diff` of the generated files). A change to the layout of `lipi_data.bin` raises `LIPI_DATA_VERSION` in `lipi_data_bin.ts` and `VERSION` in `src/script_data/blob.rs` together.
+After changing script data, run `bun run make-script-data` from the repo root (it also runs `cargo run -p lipilekhika-datagen`) and commit the updated files. Encoding is deterministic and a file is only rewritten when its content changes, so unchanged data never shows up in `git status`. CI fails if the committed files are out of date (`cargo run -p lipilekhika-datagen -- --check`, then `git diff` of the generated files).
 
 ## Python package (`packages/python`)
 
@@ -297,6 +300,7 @@ Warm-up, many samples and statistics (spread / percentiles, memory or allocation
 | Python | `uv run pytest benchmarks/bench_lipilekhika.py` | [pytest-benchmark](https://pytest-benchmark.readthedocs.io) |
 | Zig | `zig build bench` | [`bench/suite.zig`](packages/zig/bench/suite.zig) (own harness, ReleaseFast): median / mean / min / p75 / p99, allocations per iteration, change vs the previous run (`--categories` for per-category breakdown) |
 | Kotlin | `./gradlew :lipilekhika:testDebugUnitTest --tests '*Benchmark*' -Plipilekhika.bench=true --rerun` | [`Benchmark.kt`](packages/kotlin/lipilekhika/src/test/kotlin/com/shubhattin/lipilekhika/core/Benchmark.kt) (JUnit, skipped in the normal test run), on this machine's JVM |
+| Dart | `dart run scripts/benchmark.dart` | [`benchmark.dart`](packages/dart/lipilekhika/scripts/benchmark.dart), the first pass and the average of the next 20; needs the generated code and `libdart_binding.so` ([`rebuild.sh`](packages/dart/rebuild.sh)) |
 
 Comparing two versions (eg. `main` and your branch):
 
@@ -395,6 +399,7 @@ npm, PyPI and crates.io are published with trusted publishing (OIDC), so there a
    ```
 
    - npm: `npm view lipilekhika dist-tags` (npm can take a few minutes after the run to list the new version)
+   - jsDelivr: after publishing to `latest`, the JS workflow purges jsDelivr's cache of the unversioned and `@latest` URLs (`https://cdn.jsdelivr.net/npm/lipilekhika`, `dist/esm/index.mjs`, ...) so they serve the new version right away. This is best effort: if the "Purge jsDelivr cache" step warns, run `node packages/js/scripts/purge_jsdelivr.mjs` (or paste the URLs from `--list` into the [purge tool](https://www.jsdelivr.com/tools/purge)). Without a purge these URLs can serve the old version for up to 7 days (jsDelivr caches version aliases like `latest` that long). jsDelivr rate-limits the purge API and says purge access is given on request (d@jsdelivr.com), so it may stop working without notice; the step then only warns.
    - PyPI: `https://pypi.org/project/lipilekhika/1.2.3/`
    - crates.io: `https://crates.io/crates/lipilekhika/1.2.3`
    - PC / mobile app: the files on the GitHub release (`gh release view pc-app@v1.2.3`)
@@ -418,7 +423,7 @@ Go has no package registry to publish to: a version of the module is a git tag o
 - **Module path**: `github.com/shubhattin/lipilekhika/packages/go/lipilekhika` (the `module` line of [`go.mod`](packages/go/lipilekhika/go.mod)), which is also the import path.
 - **Tag**: the module is in a subdirectory, so its version tags carry the directory as a prefix: `packages/go/lipilekhika/v1.2.3`. A tag without the prefix (`v1.2.3`, `go-lib@v1.2.3`) is not seen by Go.
 - **Version**: only the tag has it, `go.mod` has no version field. The changelog is [`packages/go/lipilekhika/CHANGELOG.md`](packages/go/lipilekhika/CHANGELOG.md).
-- **Script data**: the module embeds `data/gob/*.gob` (`//go:embed` in `data/embed.go`). They are committed, and the tagged commit is exactly what users download, nothing is built for them. `bun run make-script-data` regenerates them, and Go CI ([`go_ci.yml`](.github/workflows/go_ci.yml)) fails when they are out of date. So tag a commit of `main` whose Go CI passed.
+- **Script data**: the module embeds `data/script_data.txt` (`//go:embed` in `data/embed.go`) along with `internal/scriptdata/script_list_gen.go`. They are committed, and the tagged commit is exactly what users download, nothing is built for them. `bun run make-script-data` regenerates them, and Go CI ([`go_ci.yml`](.github/workflows/go_ci.yml)) fails when they are out of date. So tag a commit of `main` whose Go CI passed.
 - **Distribution**: on the first `go get` of a version, the Go module proxy (`proxy.golang.org`) downloads the tagged directory and keeps it, and the checksum database records its hash (users get it in `go.sum`). [pkg.go.dev](https://pkg.go.dev/github.com/shubhattin/lipilekhika/packages/go/lipilekhika) shows the documentation of the versions the proxy has.
 - **A version can not be changed**: once the proxy has it, moving or re-creating the tag does not change what users get (and a direct download from git then fails the checksum check). Fix a bad release with a new version; a `retract` directive in `go.mod` marks the bad one.
 - **Version numbers**: `v0.x.y` makes no compatibility promise. `v2.0.0` and later need the module path to end in `/v2` (`.../packages/go/lipilekhika/v2`), so go from `v0` to `v1`, not to `v2`.

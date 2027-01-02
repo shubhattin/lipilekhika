@@ -1,51 +1,37 @@
-mod blob;
 mod char_table;
-mod custom_options;
-mod schema;
+mod decode;
 #[allow(clippy::module_inception)]
 mod script_data;
 mod script_list;
+pub mod usual_chars;
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
-pub use blob::{Rule, ToReplace};
-pub use char_table::{DIRECT_KRAMA_FLAG, SKIP_CHAR_TAG};
-pub use custom_options::*;
-pub use schema::*;
-pub use script_data::ScriptData;
+pub use char_table::DIRECT_KRAMA_FLAG;
+pub use decode::{Rule, get_custom_options, get_script_data, get_typing_map, one_krama};
+pub use script_data::{
+    CustomChar, KRAMA_HALANT, KRAMA_SCHWA, Krama, ListKind, Map, ScriptData, TEXT_UNITS, TypingMap,
+};
 pub use script_list::*;
 
-use crate::scripts::Script;
+use crate::CustomOptions;
+use crate::scripts::{Script, ScriptListEnum};
 
 /// Returns the list of all supported custom options for
 /// transliterations for the provided script pair.
 pub fn get_all_options(from_script: Script, to_script: Script) -> Vec<String> {
-    let from_script: crate::scripts::ScriptListEnum = from_script.into();
-    let to_script: crate::scripts::ScriptListEnum = to_script.into();
+    let (from, to): (ScriptListEnum, ScriptListEnum) = (from_script.into(), to_script.into());
     // the text is returned as it is, no option has an effect (Hindi -> Sanskrit)
-    if from_script == to_script {
+    if from == to {
         return Vec::new();
     }
-    let from_script_data = ScriptData::get_script_data(&from_script);
-    let to_script_data = ScriptData::get_script_data(&to_script);
-    let all_options_enabled = crate::CustomOptions::all_enabled();
-
-    let active_options = crate::transliterate::transliterate::get_active_custom_options(
-        from_script_data,
-        to_script_data,
-        Some(&all_options_enabled),
-    );
-
-    // Preserve `custom_options.json` order by filtering in that key order.
-    let mut ordered: Vec<String> = Vec::new();
-    for key in crate::CustomOptions::KEYS {
-        if active_options.get(key).unwrap_or(false) {
-            ordered.push(String::from(*key));
-        }
-    }
-
-    ordered
+    let (from, to) = (get_script_data(from), get_script_data(to));
+    let options = CustomOptions::KEYS.iter().zip(get_custom_options());
+    options
+        .filter(|(_, option)| option.is_for(from, to))
+        .map(|(key, _)| String::from(*key))
+        .collect()
 }
 
 #[cfg(test)]
@@ -61,8 +47,8 @@ mod tests {
 
     #[test]
     fn test_get_all_option_normalized_names() {
-        let from = Script::from_str("dev").unwrap().into();
-        let to = Script::from_str("tel").unwrap().into();
+        let from = Script::from_str("dev").unwrap();
+        let to = Script::from_str("tel").unwrap();
         let _ = get_all_options(from, to);
     }
 

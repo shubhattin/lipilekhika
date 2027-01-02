@@ -4,6 +4,12 @@
 /// between Indian Brahmic scripts and languages.
 library;
 
+import 'dart:ffi';
+
+import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated_io.dart'
+    show loadExternalLibrary;
+
+import 'direct.dart';
 import 'rust/frb_generated.dart';
 import 'rust/api/main.dart' as rust_main;
 
@@ -13,8 +19,20 @@ export 'rust/api/main.dart' show ScriptListData;
 ///
 /// This must be called before using any other functions in the library.
 Future<void> initLipiLekhika() async {
-  await RustLib.init();
+  final library = await loadExternalLibrary(
+    RustLib.kDefaultExternalLibraryLoaderConfig,
+  );
+  await RustLib.init(externalLibrary: library);
+  _library = library.ffiDynamicLibrary;
 }
+
+DynamicLibrary? _library;
+
+/// The calls that do not go through flutter_rust_bridge (for the files of this package)
+final Direct direct = Direct(
+  _library ??
+      (throw StateError('Call `initLipiLekhika` before the other functions')),
+);
 
 /// Transliterates text from one script/language to another.
 ///
@@ -42,6 +60,14 @@ String transliterate({
   required String toScript,
   Map<String, bool>? options,
 }) {
+  if (options == null || options.isEmpty) {
+    final fromId = direct.scriptId(fromScript);
+    final toId = direct.scriptId(toScript);
+    if (fromId != null && toId != null) {
+      return direct.transliterate(text, fromId, toId);
+    }
+    // (an unknown name: the call below throws the error)
+  }
   return rust_main.transliterate(
     text: text,
     fromScript: fromScript,

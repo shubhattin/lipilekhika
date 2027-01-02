@@ -30,12 +30,14 @@ describe('An alternate spelling is read like the standard one', () => {
       const data = await getScriptData(script);
       if (data.script_type !== 'other') return;
       // a consonant, so that a vowel is checked as a mAtrA too
-      const k = (await transliterate('क', 'Devanagari', script)).replace(/a$/, '');
+      const k = transliterate('क', 'Devanagari', script).replace(/a$/, '');
       const mismatches: string[] = [];
-      for (const [text, value] of data.text_to_krama_map) {
-        const krama = value.krama;
+      const { map } = data;
+      for (let i = 0; i < map.texts.length; i++) {
+        const text = map.texts[i];
+        const krama = map.kramas[i];
         if (!krama || krama.length !== 1 || krama[0] === -1) continue;
-        const standard = data.krama_text_arr[krama[0]]?.[0];
+        const standard = data.krama_texts[krama[0]];
         if (!standard || standard === text || EXCEPTIONS[script]?.includes(text)) continue;
         for (const [before, after] of [
           ['', ''],
@@ -43,8 +45,8 @@ describe('An alternate spelling is read like the standard one', () => {
           ['', 'a'],
           [k, 'a']
         ]) {
-          const actual = await transliterate(before + text + after, script, 'Devanagari');
-          const expected = await transliterate(before + standard + after, script, 'Devanagari');
+          const actual = transliterate(before + text + after, script, 'Devanagari');
+          const expected = transliterate(before + standard + after, script, 'Devanagari');
           if (actual !== expected)
             mismatches.push(
               `${JSON.stringify(before + text + after)}: ${actual} (${JSON.stringify(before + standard + after)}: ${expected})`
@@ -127,8 +129,8 @@ describe('The standard scheme test data in its alternate spellings', () => {
           const alternate = rewrite(output);
           if (alternate === output) continue;
           rewritten++;
-          const expected = await transliterate(output, script, 'Devanagari');
-          const actual = await transliterate(alternate, script, 'Devanagari');
+          const expected = transliterate(output, script, 'Devanagari');
+          const actual = transliterate(alternate, script, 'Devanagari');
           if (actual !== expected) {
             const words = alternate.split(/\s+/);
             const i = expected.split(/\s+/).findIndex((w, j) => w !== actual.split(/\s+/)[j]);
