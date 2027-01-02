@@ -98,61 +98,37 @@ if (fs.existsSync(path.join(rustPkg, 'lipilekhika_wasm_bg.wasm'))) {
     async load(module) {
       // a fresh copy of the glue module for each load (it keeps the instance in a global)
       const glue = await import(`${path.join(rustPkg, 'lipilekhika_wasm.js')}?${Math.random()}`);
-      const exports = glue.initSync({ module });
-      const memory = exports.memory;
-      const hasFastScratch = typeof glue.wasm_transliterate_buf === 'function';
-      if (!hasFastScratch) {
-        return {
-          transliterate: (text, from, to, options) =>
-            options ? glue.transliterate_with_options(text, from, to, options) : glue.transliterate_no_options(text, from, to),
-          preload: () => glue.transliterate_no_options('', 1, 11),
-          memory: () => memory.buffer.byteLength,
-        };
+      const { memory } = glue.initSync({ module });
+      // the same as `packages/js/wasm/core.ts`, and as `wasm/lipi.mjs` for the Zig build
+      const MIN_INPUT_UNITS = 2048;
+      const outputAddress = glue.output_address() >>> 2;
+      let units = new Uint16Array(0);
+      let words = new Uint32Array(0);
+      let bytes = null;
+      let inputStart = 0;
+      let inputSize = 0;
+      function updateViews() {
+        if (units.length !== 0) return;
+        units = new Uint16Array(memory.buffer);
+        words = new Uint32Array(memory.buffer);
+        bytes = Buffer.from(memory.buffer);
       }
-      // Mirrors packages/js/wasm/core.ts fast scratch-buffer path (#249)
-      const MAX_SCRATCH_BYTES = 64 * 1024;
-      const encoder = new TextEncoder();
-      const decoder = new TextDecoder('utf-8', { ignoreBOM: true });
-      const outPtrU32Index = glue.wasm_out_ptr_addr() >>> 2;
-      let cachedU8 = null;
-      let cachedU32 = null;
-      let cachedInView = null;
-      let scratchInPtr = 0;
-      let scratchInCap = 0;
-      function getMemU8() {
-        const buf = memory.buffer;
-        if (cachedU8 === null || cachedU8.buffer !== buf) {
-          cachedU8 = new Uint8Array(buf);
-          cachedU32 = new Uint32Array(buf);
-          cachedInView = scratchInCap > 0 ? cachedU8.subarray(scratchInPtr, scratchInPtr + scratchInCap) : null;
-        }
-        return cachedU8;
-      }
-      function transliterate(text, from, to, options) {
-        if (options != null) return glue.transliterate_with_options(text, from, to, options);
-        const len = text.length;
-        if (len === 0) return '';
-        const maxBytes = len * 3;
-        if (maxBytes > MAX_SCRATCH_BYTES) return glue.transliterate_no_options(text, from, to);
-        if (maxBytes > scratchInCap) {
-          const nextCap = Math.min(MAX_SCRATCH_BYTES, Math.max(4096, maxBytes));
-          scratchInPtr = glue.wasm_in_buf(nextCap) >>> 0;
-          scratchInCap = nextCap;
-          cachedInView = getMemU8().subarray(scratchInPtr, scratchInPtr + scratchInCap);
-        } else if (cachedU8 === null || cachedU8.buffer !== memory.buffer) {
-          getMemU8();
-        }
-        const written = encoder.encodeInto(text, cachedInView).written;
-        const outLen = glue.wasm_transliterate_buf(written, from, to) >>> 0;
-        if (outLen === 0xffffffff) return glue.transliterate_no_options(text, from, to);
-        if (outLen === 0) return '';
-        const outMem = getMemU8();
-        const outPtr = cachedU32[outPtrU32Index] >>> 0;
-        return decoder.decode(outMem.subarray(outPtr, outPtr + outLen));
-      }
+      const bitsOf = (options) => optionKeys.reduce((bits, key, i) => (options[key] ? bits | (1 << i) : bits), 0);
       return {
-        transliterate,
-        preload: () => transliterate('', 1, 11),
+        transliterate(text, from, to, options) {
+          const { length } = text;
+          if (length === 0) return '';
+          if (length > inputSize) {
+            inputSize = Math.max(MIN_INPUT_UNITS, length);
+            inputStart = glue.input_buffer(inputSize) >>> 1;
+          }
+          updateViews();
+          bytes.write(text, inputStart * 2, 'utf16le');
+          const outputLength = glue.transliterate(length, from, to, options ? bitsOf(options) : 0) >>> 0;
+          updateViews();
+          const start = words[outputAddress] >>> 1;
+          return bytes.toString('utf16le', start * 2, (start + outputLength) * 2);
+        },
         memory: () => memory.buffer.byteLength,
       };
     },
@@ -170,7 +146,7 @@ for (const f of fs.existsSync(zigOut) ? fs.readdirSync(zigOut).filter((f) => f.e
     glue: zigGlue,
     async load(module) {
       const lipi = await loadLipi(module, optionKeys);
-      return { transliterate: lipi.transliterate, preload: lipi.preload, memory: () => lipi.memory.buffer.byteLength };
+      return { transliterate: lipi.transliterate, memory: () => lipi.memory.buffer.byteLength };
     },
   });
 }
@@ -195,7 +171,7 @@ const results = [];
 for (const build of builds) {
   const bytes = fs.readFileSync(build.wasm);
   const sec = wasmSections(bytes);
-  // startup, median of 5 fresh loads: compile, instantiate (+ glue), first call (validates lipi_data.bin)
+  // startup, median of 5 fresh loads: compile, instantiate (+ glue), first call (decodes the two scripts)
   const compile = [];
   const instantiate = [];
   const first = [];

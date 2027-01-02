@@ -68,7 +68,9 @@ Benchmarks on the shared [`test_data`](./test_data) corpus. **Speed** is how man
 | Implementation          | Time (ms) |      Speed |
 | ----------------------- | --------: | ---------: |
 | **Rust**, multi-thread  |       1.4 | **10.63×** |
+| Zig, multi-thread       |       1.5 |     10.14× |
 | Go, multi-thread        |       2.6 |      5.73× |
+| **Zig**                 |       4.9 |  **3.00×** |
 | **Rust**                |       5.2 |  **2.83×** |
 | N-API ¹², Node.js       |       7.2 |      2.04× |
 | Kotlin ¹, JVM/JNI       |       7.6 |      1.93× |
@@ -85,6 +87,7 @@ Benchmarks on the shared [`test_data`](./test_data) corpus. **Speed** is how man
 
 | Implementation          | Time (ms) |     Speed |
 | ----------------------- | --------: | --------: |
+| **Zig**                 |      16.4 | **7.55×** |
 | **Rust**                |      21.6 | **5.74×** |
 | Go                      |      51.3 |     2.41× |
 | Kotlin ¹, JVM/JNI       |      81.8 |     1.51× |
@@ -95,9 +98,9 @@ Benchmarks on the shared [`test_data`](./test_data) corpus. **Speed** is how man
 | N-API ¹², Bun           |     156.2 |     0.79× |
 | JavaScript, Bun         |     157.1 |     0.79× |
 
-¹ via the Rust core. ² the released binaries are built with LLVM PGO, which makes them another 4–9% faster than the standard release builds measured here (see [docs/PERFORMANCE.md](./docs/PERFORMANCE.md#6-llvm-pgo--what-we-tested-and-skipped)).
+Zig: `ReleaseFast`, in development, see [the Zig README](./packages/zig/README.md). ¹ via the Rust core. ² the released binaries are built with LLVM PGO, which makes them another 4–9% faster than the standard release builds measured here (see [docs/PERFORMANCE.md](./docs/PERFORMANCE.md#6-llvm-pgo--what-we-tested-and-skipped)).
 
-Averages of the statistical suites: Rust [criterion](./packages/rust/src/benches/benchmark.rs), JS / WASM / N-API [mitata](./packages/js/scripts/bench_suite.mjs) (built package), Go [`testing.B`](./packages/go/lipilekhika/benchmark_test.go), Python [pytest-benchmark](./packages/python/benchmarks/bench_lipilekhika.py), Kotlin [JUnit](./packages/kotlin/lipilekhika/src/test/kotlin/com/shubhattin/lipilekhika/core/Benchmark.kt), Dart [its benchmark script](./packages/dart/lipilekhika/scripts/benchmark.dart). See [Contributing](./CONTRIBUTING.md#benchmarks) for how to run them, and [docs/PERFORMANCE.md](./docs/PERFORMANCE.md) for full details.
+Averages of the statistical suites: Rust [criterion](./packages/rust/src/benches/benchmark.rs), Zig [its own](./packages/zig/bench/suite.zig), JS / WASM / N-API [mitata](./packages/js/scripts/bench_suite.mjs) (built package), Go [`testing.B`](./packages/go/lipilekhika/benchmark_test.go), Python [pytest-benchmark](./packages/python/benchmarks/bench_lipilekhika.py), Kotlin [JUnit](./packages/kotlin/lipilekhika/src/test/kotlin/com/shubhattin/lipilekhika/core/Benchmark.kt), Dart [its benchmark script](./packages/dart/lipilekhika/scripts/benchmark.dart). See [Contributing](./CONTRIBUTING.md#benchmarks) for how to run them, and [docs/PERFORMANCE.md](./docs/PERFORMANCE.md) for full details.
 
 ## 🤝 Contributing
 

@@ -1,54 +1,45 @@
-// Minimal JS loader for the Zig WebAssembly build (`zig build wasm`):
-// caches linear-memory views and reuses a single scratch input buffer (`lipi_in_buf` +
-// `lipi_transliterate_buf` + `lipi_result_ptr_addr`) for one WASM crossing per call.
+// Minimal JS loader for the Zig WebAssembly build (`zig build wasm`), see `exports.zig`: the texts go
+// through two buffers in the memory of the module, in UTF-16.
 
-const ERRORS = {
-  [-1]: 'out of memory',
-  [-2]: 'invalid UTF-8',
-  [-3]: 'unknown script id',
-  [-4]: 'input too long',
-};
+const ERRORS = { [-1]: 'out of memory', [-2]: 'unknown script id' };
+const MIN_INPUT_UNITS = 2048;
+// (shorter results are faster without the decoder)
+const MIN_DECODER_UNITS = 40;
 
 /**
  * @param {BufferSource | WebAssembly.Module} source the `.wasm` bytes or a compiled module
  * @param {string[]} optionKeys the custom option keys in `custom_options.json` order (bit `i` is key `i`)
  */
 export async function loadLipi(source, optionKeys) {
-  const instance =
-    source instanceof WebAssembly.Module
-      ? await WebAssembly.instantiate(source, {})
-      : (await WebAssembly.instantiate(source, {})).instance;
-  const ex = instance.exports;
-  const memory = ex.memory;
-  const encoder = new TextEncoder();
-  const decoder = new TextDecoder('utf-8', { ignoreBOM: true });
+  const module = source instanceof WebAssembly.Module ? source : await WebAssembly.compile(source);
+  const { exports } = await WebAssembly.instantiate(module, {});
+  const { memory, lipi_input, lipi_transliterate, lipi_output_address } = exports;
+  const optionBits = new Map(optionKeys.map((key, i) => [key, 1 << i]));
+  const outputAddress = lipi_output_address() >>> 2;
+  const decoder = new TextDecoder('utf-16le', { ignoreBOM: true });
+  const hasBuffer = typeof Buffer !== 'undefined';
 
-  const optionIndex = new Map(optionKeys.map((k, i) => [k, i]));
-  const outPtrU32Index = ex.lipi_result_ptr_addr() >>> 2;
+  // Views of the memory, made again when it grew (its old buffer is detached then, and they are empty)
+  let units = new Uint16Array(0);
+  let words = new Uint32Array(0);
+  let bytes = null;
+  let inputStart = 0;
+  let inputSize = 0;
 
-  let cachedU8 = null;
-  let cachedU32 = null;
-  let cachedInView = null;
-  let inPtr = 0;
-  let inCap = 0;
-
-  function refreshViews() {
-    const buf = memory.buffer;
-    if (cachedU8 === null || cachedU8.buffer !== buf) {
-      cachedU8 = new Uint8Array(buf);
-      cachedU32 = new Uint32Array(buf);
-      cachedInView = inCap > 0 ? cachedU8.subarray(inPtr, inPtr + inCap) : null;
-    }
-    return cachedU8;
+  function updateViews() {
+    if (units.length !== 0) return;
+    units = new Uint16Array(memory.buffer);
+    words = new Uint32Array(memory.buffer);
+    if (hasBuffer) bytes = Buffer.from(memory.buffer);
   }
 
   /** @param {Record<string, boolean>} options */
-  function optionBits(options) {
+  function bitsOf(options) {
     let bits = 0;
-    for (const [key, value] of Object.entries(options)) {
-      const i = optionIndex.get(key);
-      if (i === undefined) throw new Error(`unknown custom option ${key}`);
-      if (value) bits |= 1 << i;
+    for (const key in options) {
+      const bit = optionBits.get(key);
+      if (bit === undefined) throw new Error(`unknown custom option ${key}`);
+      if (options[key]) bits |= bit;
     }
     return bits;
   }
@@ -60,32 +51,26 @@ export async function loadLipi(source, optionKeys) {
    * @param {Record<string, boolean>} [options]
    */
   function transliterate(text, fromId, toId, options) {
-    if (text.length === 0) return '';
-    // UTF-8 is at most 3 bytes per UTF-16 code unit
-    const max = text.length * 3;
-    if (max > inCap) {
-      const nextCap = Math.max(max, 4096);
-      inPtr = ex.lipi_in_buf(nextCap) >>> 0;
-      if (!inPtr) throw new Error('out of memory');
-      inCap = nextCap;
-      cachedInView = refreshViews().subarray(inPtr, inPtr + inCap);
-    } else if (cachedU8 === null || cachedU8.buffer !== memory.buffer) {
-      refreshViews();
+    const { length } = text;
+    if (length > inputSize) {
+      inputSize = 0;
+      const size = Math.max(MIN_INPUT_UNITS, length);
+      inputStart = lipi_input(size) >>> 1;
+      if (inputStart === 0) throw new Error(ERRORS[-1]);
+      inputSize = size;
     }
-    const { written } = encoder.encodeInto(text, cachedInView);
-    const n = ex.lipi_transliterate_buf(
-      written,
-      fromId,
-      toId,
-      options ? optionBits(options) : 0,
-      options ? 1 : 0,
-    );
-    if (n < 0) throw new Error(ERRORS[n] ?? `error ${n}`);
-    if (n === 0) return '';
-    const outMem = refreshViews();
-    const outPtr = cachedU32[outPtrU32Index] >>> 0;
-    return decoder.decode(outMem.subarray(outPtr, outPtr + n));
+    updateViews();
+    if (bytes !== null) bytes.write(text, inputStart * 2, 'utf16le');
+    else for (let i = 0; i < length; i++) units[inputStart + i] = text.charCodeAt(i);
+    const outputLength = lipi_transliterate(length, fromId, toId, options ? bitsOf(options) : 0);
+    if (outputLength < 0) throw new Error(ERRORS[outputLength]);
+    updateViews();
+    const start = words[outputAddress] >>> 1;
+    const end = start + outputLength;
+    if (bytes !== null) return bytes.toString('utf16le', start * 2, end * 2);
+    if (outputLength >= MIN_DECODER_UNITS) return decoder.decode(units.subarray(start, end));
+    return String.fromCharCode.apply(null, units.subarray(start, end));
   }
 
-  return { transliterate, preload: () => ex.lipi_preload(), memory, exports: ex };
+  return { transliterate, memory, exports };
 }

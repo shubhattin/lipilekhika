@@ -1,249 +1,229 @@
-//! Port of `transliterate/matcher.rs`. Step 1 of the transliteration (generic cursor path).
+//! Step 1 of the transliteration: the entry of the text to krama map to read at a position.
+//!
+//! The map holds the texts of more than one character (and the ones that do not map to a single
+//! krama entry). Every entry has the characters that can continue it, `match` follows them to the
+//! longest text. It does not back out of a longer text, the few cases where the longest text is not
+//! the one to read are handled here by name.
+//!
+//! (`run` is an `engine.Run`.)
 
 const std = @import("std");
+const data = @import("../script_data/data.zig");
+const ListKind = data.ListKind;
+const Map = data.Map;
+const encoding = @import("encoding.zig");
+const Utf8 = encoding.Utf8;
+const end_of_text = encoding.end_of_text;
 const helpers = @import("helpers.zig");
-const ctx_mod = @import("context.zig");
-const Ctx = ctx_mod.Ctx;
-const schema = @import("../script_data/schema.zig");
-const ScriptData = schema.ScriptData;
-const InputTextCursor = helpers.InputTextCursor;
-const SmallText = helpers.SmallText;
-const TaExtSuperscript = @import("tamil_ext.zig").TaExtSuperscript;
+const tamil_ext = @import("tamil_ext.zig");
 
-fn signHasBase(script_data: *const ScriptData, cursor: *const InputTextCursor, index: usize) bool {
-    var end = index;
-    while (end > 0 and helpers.isVedicSvaraTail(cursor.peekAt(end - 1))) end -= 1;
-    if (end == 0) return false;
-    const prev = cursor.peekAt(end - 1) orelse return false;
-    const krama_index: ?usize = script_data.kramaIndexOfChar(prev) orelse blk: {
-        if (end < 2) break :blk null;
-        const text = cursor.slice(end - 2, end) orelse break :blk null;
-        const map_index = script_data.textToKramaMapIndex(text, false) orelse break :blk null;
-        const krama = script_data.text_to_krama_map.krama(map_index) orelse break :blk null;
-        if (krama.len == 0 or krama[krama.len - 1] < 0) break :blk null;
-        break :blk @intCast(krama[krama.len - 1]);
+/// The characters before a position, the last one first
+fn CharsBefore(comptime E: type) type {
+    return struct {
+        text: []const E.Unit,
+
+        /// (`end_of_text` at the start of the text)
+        pub fn next(chars: *@This()) u21 {
+            const c = E.lastChar(chars.text);
+            if (c != end_of_text) chars.text.len -= E.charLen(c);
+            return c;
+        }
     };
-    const kind = script_data.kramaListMetaOfIndex(krama_index orelse return false).kind;
-    return kind == .vyanjana or kind == .svara or kind == .matra;
 }
 
-pub fn onlyReadInLongerText(script_data: *const ScriptData, cursor: *const InputTextCursor, index: usize) bool {
-    const ch = cursor.peekAt(index) orelse return false;
-    const hasKrama = struct {
-        fn f(data: *const ScriptData, i: usize) bool {
-            const krama = data.text_to_krama_map.krama(i) orelse return false;
-            return helpers.kramaHasOutput(krama);
-        }
-    }.f;
-    var map_index = script_data.textToKramaMapCharIndex(ch, false);
-    if (script_data.kramaIndexOfChar(ch) != null) return false;
-    if (map_index) |i| if (hasKrama(script_data, i)) return false;
-    var end = index + 1;
-    var read = false;
-    while (map_index) |i| {
-        const c = cursor.peekAt(end) orelse break;
-        const next_idx = script_data.text_to_krama_map.nextTarget(i, c) orelse break;
-        end += 1;
-        map_index = next_idx;
-        if (hasKrama(script_data, next_idx)) read = true;
+/// (they were read: they are valid)
+pub fn charsBefore(run: anytype, end: usize) CharsBefore(@TypeOf(run.*).Encoding) {
+    return .{ .text = run.text[0..end] };
+}
+
+fn lastCharStart(text: []const u8) usize {
+    return text.len - Utf8.charLen(Utf8.lastChar(text));
+}
+
+/// The entry of the text of `parts` together
+fn indexOfParts(map: *const Map, parts: []const []const u8) ?u16 {
+    var buffer: [64]u8 = undefined;
+    var len: usize = 0;
+    for (parts) |part| {
+        @memcpy(buffer[len..][0..part.len], part);
+        len += part.len;
     }
-    return read;
+    return map.indexOf(buffer[0..len]);
 }
 
-pub const TextMatch = struct {
-    index: ?usize = null,
-    superscript: ?TaExtSuperscript = null,
-
-    const none: TextMatch = .{};
-
-    inline fn of(index: usize) TextMatch {
-        return .{ .index = index };
-    }
-};
-
-noinline fn scanTextSkipping(ctx: *const Ctx, text_index: usize, end_index: usize, buf: *SmallText) ?[]const u8 {
-    const skip_index: usize = @intCast(ctx.ta_ext_skip_index);
-    const a = ctx.cursor.slice(text_index, skip_index) orelse "";
-    const b = if (end_index > skip_index) ctx.cursor.slice(skip_index + 1, end_index) orelse "" else "";
-    buf.* = .init(&.{ a, b });
-    return buf.get();
+/// The text of a character that was read
+fn textOf(c: u21, buffer: *[4]u8) []const u8 {
+    return buffer[0 .. std.unicode.utf8Encode(c, buffer) catch unreachable];
 }
 
-noinline fn nfdSplitBeforeMarkedLetter(ctx: *const Ctx, match_index: usize, text_index: usize, end_index: usize) ?usize {
-    const mark = ctx.cursor.peekAt(end_index) orelse return null;
-    if (!helpers.isLatinCombiningMark(mark) or ctx.text_to_krama_map.nextContains(match_index, mark)) return null;
-    const head = ctx.cursor.slice(text_index, end_index - 1) orelse return null;
-    const last = ctx.cursor.peekAt(end_index - 1) orelse return null;
-    const head_index = ctx.lookup_data.textToKramaMapIndex(head, ctx.use_typing_map) orelse return null;
-    if (!helpers.isFullyReadKrama(ctx.text_to_krama_map.krama(head_index))) return null;
-    var last_with_mark: SmallText = .{};
-    last_with_mark.appendChar(last);
-    last_with_mark.appendChar(mark);
-    _ = ctx.lookup_data.textToKramaMapIndex(last_with_mark.get().?, ctx.use_typing_map) orelse return null;
-    return head_index;
+/// Decomposed (NFD) text: a letter is its base + combining marks (ī is i + U+0304), and the base can
+/// continue the letter before it (a + i is ai, k + h is kh). When the match `text` cannot take the
+/// `mark` after it but its last letter can, the match stops before that letter: kaī is k a ī (कई),
+/// not kai + U+0304
+///
+/// Returns the index in the map of the match without its last letter
+fn splitBeforeMark(map: *const Map, text: []const u8, mark: u21) ?u16 {
+    const last = lastCharStart(text);
+    const head = map.indexOf(text[0..last]) orelse return null;
+    if (!map.entries[head].isFullyRead()) return null;
+    var buffer: [4]u8 = undefined;
+    _ = indexOfParts(map, &.{ text[last..], textOf(mark, &buffer) }) orelse return null;
+    return head;
 }
 
-noinline fn scanLongestMatchWithTaExtSkip(ctx: *const Ctx, text_index: usize) TextMatch {
-    const from_script_data = ctx.from_script_data;
-    const to_script_data = ctx.to_script_data;
-    const lookup_data = ctx.lookup_data;
-    const text_to_krama_map = ctx.text_to_krama_map;
-    const use_typing_map = ctx.use_typing_map;
-
-    var scan_units: usize = 0;
-    var last_valid_vowel_match_index: ?usize = null;
-    const check_vowel_retraction = ctx.mode == .other_to_brahmic and ctx.prevEndsWithVyanjana();
-
+/// ॐ inside a word (after a letter) is read as the letters of its text, the longest part of it which
+/// is read: IAST logoṃ is लोगों, SLP1 jAUM जाऊं (to a brahmic script the same is done after a
+/// vyanjana)
+fn splitOm(map: *const Map, om: []const u8) ?u16 {
+    var part = om;
     while (true) {
-        const next_char = ctx.cursor.peekAt(text_index + scan_units + 1);
-        if (next_char != null and helpers.isTaExtSuperscriptTail(next_char)) {
-            scan_units += 1;
-        }
-        const end_index = text_index + scan_units + 1;
-        var buf: SmallText = undefined;
-        const char_to_search = scanTextSkipping(ctx, text_index, end_index, &buf) orelse return .none;
-        const match_index = lookup_data.textToKramaMapIndex(char_to_search, use_typing_map) orelse return .none;
-        const entry = text_to_krama_map.entry(match_index);
-
-        if (check_vowel_retraction) {
-            if (text_to_krama_map.krama(match_index)) |krama| if (krama.len != 0) {
-                const krama_id = krama[0];
-                if (krama_id >= 0) {
-                    const kind = to_script_data.kramaKind(krama_id);
-                    const is_single_vowel = krama.len == 1 and (kind == .svara or kind == .matra);
-                    if (is_single_vowel) {
-                        last_valid_vowel_match_index = match_index;
-                    } else if (last_valid_vowel_match_index != null) {
-                        return .{ .index = last_valid_vowel_match_index };
-                    }
-                }
-            };
-        }
-
-        if (entry.hasTransitions()) {
-            const nth_next_character = ctx.cursor.peekAt(end_index);
-            if (ctx.is_from_tamil_ext) if (from_script_data.halant()) |halant| {
-                if (ctx.taExtMatchWithSuperscript(halant, entry, text_to_krama_map.overflow, end_index, nth_next_character)) |m| {
-                    return .{ .index = m.index, .superscript = m.superscript };
-                }
-                if (ctx.taExtSplitBeforeHalantMatra(halant, entry, text_to_krama_map.overflow, char_to_search, end_index, nth_next_character)) |index| {
-                    return .of(index);
-                }
-            };
-            if (nth_next_character) |nth_ch| {
-                if (entry.nextTarget(nth_ch, text_to_krama_map.overflow) != null) {
-                    scan_units += 1;
-                    continue;
-                }
-            }
-        }
-        return .of(match_index);
+        part = part[0..lastCharStart(part)];
+        if (part.len == 0) return null;
+        const index = map.indexOf(part) orelse continue;
+        if (map.entries[index].isFullyRead()) return index;
     }
 }
 
-inline fn scanLongestMatch(ctx: *const Ctx, ch: u21, text_index: usize) TextMatch {
-    if (ctx.ta_ext_skip_index != -1) {
-        return scanLongestMatchWithTaExtSkip(ctx, text_index);
+/// Whether the text before `start` is a syllable that a sign written as a dead consonant (the Tamil
+/// anusvAra ம், see `dead_consonant_sign`) can go with: a vyanjana (with its inherent vowel), a svara
+/// or a mAtrA, looking past Vedic svaras. Else (the start of a word, after a halant, a digit or a
+/// sign) it is the consonant + halant (ஸாத்ம்ய -> सात्म्य, not सात्ंय).
+fn signHasBase(run: anytype, start: usize) bool {
+    const from = run.config.from;
+    var before = charsBefore(run, start);
+    var prev = before.next();
+    while (helpers.isVedicSvara(prev)) prev = before.next();
+    if (prev == end_of_text) return false;
+    var krama = from.kramaOfChar(prev);
+    const first = before.next();
+    if (krama == -1 and first != end_of_text) {
+        // a vowel sign or vowel written as its parts (ௌ as ெ + ௗ): the text of the last two
+        var buffers: [2][4]u8 = undefined;
+        if (indexOfParts(&from.map, &.{ textOf(first, &buffers[0]), textOf(prev, &buffers[1]) })) |parts| {
+            const kramas = from.map.entries[parts].krama;
+            if (kramas.len != 0) krama = kramas[kramas.len - 1];
+        }
     }
+    return switch (from.kramaKind(krama)) {
+        .none, .anya => false,
+        else => true,
+    };
+}
 
-    const from_script_data = ctx.from_script_data;
-    const to_script_data = ctx.to_script_data;
-    const lookup_data = ctx.lookup_data;
-    const text_to_krama_map = ctx.text_to_krama_map;
-    const use_typing_map = ctx.use_typing_map;
-
-    var match_index = lookup_data.textToKramaMapCharIndex(ch, use_typing_map) orelse return .none;
-    var scan_units: usize = 0;
-    var last_valid_vowel_match_index: ?usize = null;
-    const check_vowel_retraction = ctx.mode == .other_to_brahmic and ctx.prevEndsWithVyanjana();
-
+/// After a vyanjana, a match that starts with a vowel and then becomes something else (`kAUM`: `A`
+/// `AU` `AUM` = ॐ) is read only up to that vowel.
+///
+/// Only for a match without a single krama, or ॐ (`0`): no other one is past a vowel and something
+/// else (see the test).
+///
+/// - `text`: of the match
+fn retractToVowel(run: anytype, text: []const u8) ?u16 {
+    const map = run.config.map;
+    var pos: usize = 0;
+    var c = Utf8.charAt(text, pos);
+    var index = map.chars.get(c);
+    var vowel: ?u16 = null;
     while (true) {
-        const end_index = text_index + scan_units + 1;
-        const entry = text_to_krama_map.entry(match_index);
-        const has_trans = entry.hasTransitions();
-
-        if (check_vowel_retraction and (last_valid_vowel_match_index != null or has_trans)) {
-            if (entry.single_krama >= 0) {
-                const kind = to_script_data.kramaKind(entry.single_krama);
-                if (kind == .svara or kind == .matra) {
-                    last_valid_vowel_match_index = match_index;
-                } else if (last_valid_vowel_match_index != null) {
-                    return .{ .index = last_valid_vowel_match_index };
-                }
-            } else if (last_valid_vowel_match_index != null) {
-                if (text_to_krama_map.krama(match_index)) |krama| {
-                    if (krama.len > 0 and krama[0] >= 0) {
-                        return .{ .index = last_valid_vowel_match_index };
-                    }
-                }
-            }
+        const entry = &map.entries[index];
+        const kind: ListKind = if (entry.singleKrama()) |krama| run.config.to.kramaKind(krama) else .none;
+        if (kind == .svara or kind == .matra) {
+            vowel = index;
+        } else if (vowel != null and entry.has_krama) {
+            return vowel;
         }
-
-        if (has_trans) {
-            const nth_next_character = ctx.cursor.peekAt(end_index);
-            if (ctx.is_from_tamil_ext) if (from_script_data.halant()) |halant| {
-                if (ctx.taExtMatchWithSuperscript(halant, entry, text_to_krama_map.overflow, end_index, nth_next_character)) |m| {
-                    return .{ .index = m.index, .superscript = m.superscript };
-                }
-                const char_to_search = text_to_krama_map.text(match_index);
-                if (ctx.taExtSplitBeforeHalantMatra(halant, entry, text_to_krama_map.overflow, char_to_search, end_index, nth_next_character)) |index| {
-                    return .of(index);
-                }
-            };
-            if (nth_next_character) |nth_ch| {
-                if (entry.nextTarget(nth_ch, text_to_krama_map.overflow)) |next_idx| {
-                    match_index = next_idx;
-                    scan_units += 1;
-                    continue;
-                }
-            }
-        }
-
-        if (scan_units > 0 and ctx.from_is_other) {
-            if (ctx.cursor.peekAt(end_index)) |c| if (helpers.isLatinCombiningMark(c)) {
-                if (nfdSplitBeforeMarkedLetter(ctx, match_index, text_index, end_index)) |head_index| {
-                    return .of(head_index);
-                }
-            };
-        }
-        return .of(match_index);
+        pos += Utf8.charLen(c);
+        c = Utf8.charAt(text, pos);
+        index = map.longer(index, c);
+        if (index == 0) return null;
     }
 }
 
-inline fn isDeadConsonantSignWithoutBase(ctx: *const Ctx, match_index: usize, text_index: usize) bool {
-    return ctx.from_script_data.dead_consonant_sign_index == match_index and
-        !ctx.use_typing_map and
-        !signHasBase(ctx.from_script_data, &ctx.cursor, text_index);
-}
-
-noinline fn splitOmInsideWord(ctx: *const Ctx, match_index: usize, text_index: usize) usize {
-    const text_to_krama_map = ctx.text_to_krama_map;
-    if (text_index == 0) return match_index;
-    const prev = ctx.cursor.peekAt(text_index - 1) orelse return match_index;
-    if (!helpers.isWordChar(prev)) return match_index;
-    const krama = text_to_krama_map.krama(match_index) orelse return match_index;
-    if (!(krama.len == 1 and krama[0] == helpers.om_krama_index)) return match_index;
-
-    const matched_text = text_to_krama_map.text(match_index);
-    var end = matched_text.len;
-    while (end > 0) {
-        end -= 1;
-        while (end > 0 and matched_text[end] & 0xC0 == 0x80) end -= 1;
-        if (end == 0) break;
-        if (ctx.lookup_data.textToKramaMapIndex(matched_text[0..end], ctx.use_typing_map)) |index| {
-            if (helpers.isFullyReadKrama(text_to_krama_map.krama(index))) return index;
+/// From an `other` script: the entry to read when the longest match `index` from `start` on, of
+/// several characters, is not the one
+fn shortenMatch(run: anytype, index: u16, start: usize) ?u16 {
+    const config = run.config;
+    const map = config.map;
+    const entry = &map.entries[index];
+    const krama = entry.singleKrama();
+    if ((krama == null or krama.? <= data.krama_om) and config.mode == .other_to_brahmic and
+        run.prev.endsWithVyanjana())
+    {
+        if (retractToVowel(run, entry.text)) |vowel| return vowel;
+    }
+    const next = @TypeOf(run.*).Encoding.charAt(run.text, run.pos);
+    if (helpers.isLatinCombiningMark(next)) {
+        if (splitBeforeMark(map, entry.text, next)) |head| return head;
+    }
+    if (krama == data.krama_om and helpers.isOmOnlyAtWordStart(config.from, config.to)) {
+        var before = charsBefore(run, start);
+        const prev = before.next();
+        if (if (prev == end_of_text) run.starts_in_word else helpers.isInWord(prev)) {
+            // (the next key can change where it is split, see `Run.canResume`)
+            run.is_om_split_at_end = next == end_of_text;
+            return splitOm(map, entry.text);
         }
     }
-    return match_index;
+    return null;
 }
 
-pub inline fn matchTextToKrama(ctx: *const Ctx, ch: u21, text_index: usize) TextMatch {
-    var text_match = scanLongestMatch(ctx, ch, text_index);
-    const match_index = text_match.index orelse return text_match;
-    if (isDeadConsonantSignWithoutBase(ctx, match_index, text_index)) {
-        text_match.index = null;
-    } else if (ctx.om_only_at_word_start) {
-        text_match.index = splitOmInsideWord(ctx, match_index, text_index);
+/// Step 1: the entry of the map to read, `run.pos` is moved to the end of its text.
+///
+/// - `first`: the entry of the first character, which starts at `start` (`run.pos` is after it)
+///
+/// Returns `null` if only the first character is read (in Step 2)
+pub inline fn match(run: anytype, first: u16, start: usize) ?u16 {
+    const E = @TypeOf(run.*).Encoding;
+    const map = run.config.map;
+    const from = run.config.from;
+    const first_end = run.pos;
+    var index = first;
+    if (run.config.isFromTamilExt()) {
+        index = tamil_ext.walk(run, first) orelse {
+            run.pos = first_end;
+            return null;
+        };
+    } else while (map.entries[index].hasLonger()) {
+        const c = E.charAt(run.text, run.pos);
+        if (c == end_of_text) break;
+        const next = map.longer(index, c);
+        if (next == 0) break;
+        index = next;
+        run.pos += E.charLen(c);
     }
-    return text_match;
+    if (from.is_brahmic) {
+        // (a sign written as a dead consonant (Tamil anusvAra ம்) with no syllable to go with, at the
+        // start of a word or after a halant: only the consonant is read, the halant next)
+        if (index != 0 and index == from.dead_consonant_sign and !signHasBase(run, start)) {
+            run.pos = first_end;
+            return null;
+        }
+    } else if (run.pos != first_end) {
+        if (shortenMatch(run, index, start)) |shorter| {
+            run.pos = start + E.lenOf(map.entries[shorter].text);
+            return shorter;
+        }
+    }
+    return index;
+}
+
+/// Whether the character `c`, which was just read, is not read by itself but starts a longer text
+/// that is. The Sinhala ZWJ + al-lakuna `‍්` is a halant, while the ZWJ by itself is a custom script
+/// character.
+pub fn isOnlyReadInLongerText(run: anytype, c: u21) bool {
+    const E = @TypeOf(run.*).Encoding;
+    const from = run.config.from;
+    if (from.kramaOfChar(c) != -1) return false;
+    var buffer: [4]u8 = undefined;
+    var index = from.map.indexOf(textOf(c, &buffer)) orelse return false;
+    var pos = run.pos;
+    var is_first = true;
+    while (true) {
+        const entry = &from.map.entries[index];
+        if (entry.has_krama and entry.hasOutput()) return !is_first;
+        is_first = false;
+        const next = E.charAt(run.text, pos);
+        index = from.map.longer(index, next);
+        if (index == 0) return false;
+        pos += E.charLen(next);
+    }
 }

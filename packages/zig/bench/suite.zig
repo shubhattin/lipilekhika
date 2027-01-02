@@ -179,53 +179,37 @@ pub fn main(init: std.process.Init) !void {
     }.f;
 
     if (categories) {
-        const isStd = struct {
-            fn f(s: lipi.Script) bool {
-                return switch (s) {
-                    .slp1, .harvard_kyoto, .itrans, .iast => true,
-                    else => false,
-                };
-            }
-        }.f;
+        // the categories of docs/PERFORMANCE.md
         const isOther = struct {
             fn f(s: lipi.Script) bool {
-                return switch (s) {
-                    .normal, .romanized, .slp1, .harvard_kyoto, .itrans, .iast => true,
-                    else => false,
-                };
+                return lipi.getSchwaStatusForScript(s) == null;
             }
         }.f;
-        var b2b: std.ArrayList(Case) = .empty;
-        var o2b: std.ArrayList(Case) = .empty;
-        var b2o: std.ArrayList(Case) = .empty;
-        var std_cases: std.ArrayList(Case) = .empty;
-        var opt_cases: std.ArrayList(Case) = .empty;
-        var ta_cases: std.ArrayList(Case) = .empty;
+        var lists: [6]std.ArrayList(Case) = @splat(.empty);
         for (cases.items) |c| {
-            if (c.options != null) {
-                try opt_cases.append(arena, c);
-            } else if (c.from == .tamil_extended or c.to == .tamil_extended) {
-                try ta_cases.append(arena, c);
-            } else if (isStd(c.from) or isStd(c.to)) {
-                try std_cases.append(arena, c);
-            } else if (!isOther(c.from) and !isOther(c.to)) {
-                try b2b.append(arena, c);
-            } else if (isOther(c.from) and !isOther(c.to)) {
-                try o2b.append(arena, c);
-            } else if (!isOther(c.from) and isOther(c.to)) {
-                try b2o.append(arena, c);
-            }
+            const list: usize = if (c.options != null)
+                5
+            else if (c.from == .tamil_extended or c.to == .tamil_extended)
+                4
+            else if (isOther(c.from))
+                (if (isOther(c.to)) 3 else 1)
+            else
+                (if (isOther(c.to)) 2 else 0);
+            try lists[list].append(arena, c);
         }
         const cats = [_]struct { []const u8, []const Case }{
-            .{ "cat_brahmic_to_brahmic", b2b.items },
-            .{ "cat_other_to_brahmic", o2b.items },
-            .{ "cat_brahmic_to_other", b2o.items },
-            .{ "cat_standard_schemes", std_cases.items },
-            .{ "cat_custom_options", opt_cases.items },
-            .{ "cat_tamil_extended", ta_cases.items },
+            .{ "cat_brahmic_to_brahmic", lists[0].items },
+            .{ "cat_other_to_brahmic", lists[1].items },
+            .{ "cat_brahmic_to_other", lists[2].items },
+            .{ "cat_other_to_other", lists[3].items },
+            .{ "cat_tamil_extended", lists[4].items },
+            .{ "cat_custom_options", lists[5].items },
         };
         for (cats) |cat| {
             if (selected(filter, cat[0])) {
+                var bytes: usize = 0;
+                for (cat[1]) |c| bytes += c.input.len;
+                std.debug.print("{s}: {d} cases, {d} KB\n", .{ cat[0], cat[1].len, bytes / 1000 });
                 try results.append(arena, try harness.bench(io, arena, config, cat[0], true, transliterationAllCases, .{cat[1]}));
             }
         }

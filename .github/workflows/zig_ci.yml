@@ -39,7 +39,7 @@ jobs:
         run: |
           bun install --frozen-lockfile --filter './'
           bun run gen:test-data
-      # writes packages/zig/src/generated/lipi_data.bin and runs `zig build gen-data`
+      # writes packages/zig/src/generated/script_data.txt and runs `zig build gen-data`
       # (the Rust and Go steps only warn here without Cargo and Go)
       - name: Generate Script Data
         run: |
@@ -48,7 +48,7 @@ jobs:
       - name: Format
         working-directory: packages/zig
         run: zig fmt --check build.zig src datagen tests bench wasm
-      # `make-script-data` above regenerated `lipi_data.bin`, `scripts.zig`, and
+      # `make-script-data` above regenerated `script_data.txt`, `scripts.zig`, and
       # `custom_options.zig`: they must match the committed ones.
       - name: Verify Generated Files Are Current
         run: git diff --exit-code packages/zig/src/generated

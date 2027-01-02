@@ -1,172 +1,148 @@
-//! Port of `transliterate/tamil_ext.rs`.
+//! From Tamil-Extended: an aspirated / voiced consonant is the Tamil consonant + a superscript
+//! number (க² is ख), and the writer puts the halant, the mAtrA and the Vedic svaras **before** the
+//! superscript (க்² is ख्, கி⁴ is घि). So the superscript is read with the consonant before these.
+//! (Going to it these are written before the superscript, see `moveBeforeSuperscript`.)
+//!
+//! (`run` is an `engine.Run`.)
 
 const std = @import("std");
+const encoding = @import("encoding.zig");
+const Utf8 = encoding.Utf8;
+const end_of_text = encoding.end_of_text;
 const helpers = @import("helpers.zig");
-const Ctx = @import("context.zig").Ctx;
-const schema = @import("../script_data/schema.zig");
-const SmallText = helpers.SmallText;
-const Error = helpers.Error;
+const matcher = @import("matcher.zig");
 
-pub const TaExtSuperscript = struct {
-    index: usize,
-    detached: bool,
-};
-
-pub const MatchWithSuperscript = struct { index: usize, superscript: TaExtSuperscript };
-
-pub noinline fn taExtMatchWithSuperscript(
-    ctx: *const Ctx,
-    halant: []const u8,
-    entry: schema.CompactMapEntry,
-    overflow: schema.Overflow,
-    end_index: usize,
-    nth_next_character: ?u21,
-) ?MatchWithSuperscript {
-    const from_script_data = ctx.from_script_data;
-    var sup_index = end_index;
-    var sign: ?u21 = null;
-    if (nth_next_character) |c| {
-        if (helpers.charEqStr(c, halant) or from_script_data.isMatraChar(c)) sign = c;
+/// The superscript at `pos` or after the Vedic svaras there, `null` if there is none. `pos` is moved
+/// to it.
+fn superscriptAfterSvaras(run: anytype, pos: *usize) ?u21 {
+    const E = @TypeOf(run.*).Encoding;
+    while (true) {
+        const c = E.charAt(run.text, pos.*);
+        if (!helpers.isVedicSvara(c)) return if (helpers.isSuperscript(c)) c else null;
+        pos.* += E.charLen(c);
     }
-    if (sign) |s| {
-        sup_index += 1;
-        if (from_script_data.isMatraChar(s)) {
-            if (ctx.cursor.peekAt(sup_index)) |c| if (from_script_data.isMatraChar(c)) {
-                sup_index += 1;
-            };
-        }
-    }
-    const svaras_start = sup_index;
-    while (helpers.isVedicSvaraTail(ctx.cursor.peekAt(sup_index))) sup_index += 1;
-    const sup_character = ctx.cursor.peekAt(sup_index);
-    if (!(sign != null or sup_index > svaras_start) or
-        !helpers.isTaExtSuperscriptTail(sup_character) or
-        !(ctx.ta_ext_skip_index == -1 or (sign == null and ctx.ta_ext_skip_index < @as(isize, @intCast(end_index)))))
-    {
-        return null;
-    }
-    const match_index = entry.nextTarget(sup_character.?, overflow) orelse return null;
-    return .{
-        .index = match_index,
-        .superscript = .{ .index = sup_index, .detached = sign == null and ctx.ta_ext_skip_index == -1 },
-    };
 }
 
-pub noinline fn taExtSplitBeforeHalantMatra(
-    ctx: *const Ctx,
-    halant: []const u8,
-    entry: schema.CompactMapEntry,
-    overflow: schema.Overflow,
-    char_to_search: []const u8,
-    end_index: usize,
-    nth_next_character: ?u21,
-) ?usize {
-    const from_script_data = ctx.from_script_data;
-    const last = helpers.lastCodepoint(char_to_search) orelse return null;
-    const last_start = char_to_search.len - last.len;
-    var tail_start: usize = undefined;
-    var back: usize = undefined;
-    if (helpers.charEqStr(last.cp, halant)) {
-        tail_start = last_start;
-        back = 1;
-    } else {
-        const second = helpers.lastCodepoint(char_to_search[0..last_start]) orelse return null;
-        if (!helpers.charEqStr(second.cp, halant)) return null;
-        tail_start = last_start - second.len;
-        back = 2;
+/// Looks past a halant or mAtrA and Vedic svaras for a superscript which belongs to the match
+/// `index` (which ends at `run.pos`):
+///   `[halant | mAtrA | mAtrA mAtrA]? svara* superscript`
+///
+/// Examples: க்² (ख्), கி⁴ (घि), கொ⁴ (घो as ெ + ா), க॒॑⁴ (घ॒॑), க்॒² (ख्॒), கி॒⁴ (घि॒), ரு॒॑² (ऋ॒॑).
+///
+/// `run.pos` is not moved past the signs: the consonant with the superscript is written now, the
+/// signs are read next, and the superscript is skipped when it is reached (`skipped_superscript`).
+///
+/// Returns the index in the map of the match with the superscript.
+fn matchWithLaterSuperscript(run: anytype, index: u16) ?u16 {
+    const E = @TypeOf(run.*).Encoding;
+    const from = run.config.from;
+    var pos = run.pos;
+    const c = E.charAt(run.text, pos);
+    if (c == from.halant_char) {
+        pos += E.charLen(c);
+    } else for (0..2) |_| {
+        // up to two mAtrAs: the parts of one (கொ⁴ = க + ெ + ா + ⁴)
+        const matra = E.charAt(run.text, pos);
+        if (from.kramaKind(from.kramaOfChar(matra)) != .matra) break;
+        pos += E.charLen(matra);
     }
-    const nth_ch = nth_next_character orelse return null;
-    if (tail_start == 0 or
-        entry.nextTarget(nth_ch, overflow) != null or
-        end_index < back)
-    {
-        return null;
-    }
-    const input_tail = ctx.cursor.slice(end_index - back, end_index) orelse return null;
-    if (!std.mem.eql(u8, input_tail, char_to_search[tail_start..])) return null;
+    const has_sign = pos > run.pos;
+    const superscript = superscriptAfterSvaras(run, &pos) orelse return null;
+    // One that is still to be skipped is kept, unless it is behind `run.pos` already: in `க்²ரு॑²`
+    // (`खृ॑`) the match `்ரு` was followed past the first `²` (see `walk`), and has only the
+    // svara before the second one
+    if (run.skipped_superscript) |skipped| if (has_sign or skipped >= run.pos) return null;
+    if (pos == run.pos) return null;
+    const with_superscript = from.map.longer(index, superscript);
+    if (with_superscript == 0) return null;
+    run.skipped_superscript = pos;
+    return with_superscript;
+}
 
-    var tail: SmallText = .init(&.{char_to_search[tail_start..]});
-    var tail_end = end_index;
-    while (ctx.cursor.peekAt(tail_end)) |c| {
-        if (helpers.isTaExtSuperscriptTail(c)) break;
-        tail.appendChar(c);
-        if (tail.get() == null or from_script_data.textToKramaMapIndex(tail.get().?, false) == null) {
-            if (tail.overflow) return null;
-            tail.pop();
+/// The match `index` ends with a halant, or a halant + a letter, that cannot be continued (ல் and
+/// ல்ர are the start of ல்ரி² ல்ரீ² (ऌ ॡ)), but the halant starts a mAtrA ending in a superscript
+/// (்ரு² ்ரூ² ்ல்ரி² ்ல்ரீ²): stop the match before the halant, so ல்ரு² is read as ல + ்ரு² (लृ)
+/// and ல்ல்ரி² as ல + ்ல்ரி² (लॢ, like க்ல்ரி² कॢ)
+///
+/// Returns the index in the map of the text before the halant, `run.pos` is then moved there
+fn splitBeforeHalantMatra(run: anytype, index: u16) ?u16 {
+    const E = @TypeOf(run.*).Encoding;
+    const from = run.config.from;
+    const text = from.map.entries[index].text;
+    // the halant is the last char of the match, or the one before it
+    var tail_start = text.len;
+    for (0..2) |_| {
+        if (tail_start == 0) return null;
+        const c = Utf8.lastChar(text[0..tail_start]);
+        tail_start -= Utf8.charLen(c);
+        if (c == from.halant_char) break;
+    } else return null;
+    if (tail_start == 0) return null;
+    const tail = text[tail_start..];
+    // (the end of the match in the input can also have a skipped superscript in it)
+    var before = matcher.charsBefore(run, run.pos);
+    var left = tail;
+    while (left.len != 0) {
+        const c = Utf8.lastChar(left);
+        if (before.next() != c) return null;
+        left.len -= Utf8.charLen(c);
+    }
+    // the longest text from the halant up to the superscript (after Vedic svaras)
+    var buffer: [96]u8 = undefined;
+    var tail_text: std.ArrayList(u8) = .initBuffer(&buffer);
+    tail_text.appendSliceAssumeCapacity(tail);
+    var pos = run.pos;
+    while (true) {
+        const c = E.charAt(run.text, pos);
+        if (c == end_of_text or c == encoding.invalid or helpers.isSuperscript(c)) break;
+        const len = tail_text.items.len;
+        appendChar(&tail_text, c);
+        if (from.map.indexOf(tail_text.items) == null) {
+            tail_text.items.len = len;
             break;
         }
-        tail_end += 1;
+        pos += E.charLen(c);
     }
-    while (helpers.isVedicSvaraTail(ctx.cursor.peekAt(tail_end))) tail_end += 1;
-    const tail_sup = ctx.cursor.peekAt(tail_end);
-    if (!helpers.isTaExtSuperscriptTail(tail_sup)) return null;
-    tail.appendChar(tail_sup.?);
-    const tail_is_matra = blk: {
-        const i = from_script_data.textToKramaMapIndex(tail.get() orelse break :blk false, false) orelse break :blk false;
-        const krama = from_script_data.text_to_krama_map.krama(i) orelse break :blk false;
-        if (krama.len != 1) break :blk false;
-        break :blk from_script_data.kramaKind(krama[0]) == .matra;
-    };
-    if (!tail_is_matra) return null;
-    return from_script_data.textToKramaMapIndex(char_to_search[0..tail_start], false);
+    appendChar(&tail_text, superscriptAfterSvaras(run, &pos) orelse return null);
+    const matra = from.map.indexOf(tail_text.items) orelse return null;
+    const kramas = from.map.entries[matra].krama;
+    if (kramas.len != 1 or from.kramaKind(kramas[0]) != .matra) return null;
+    const head = from.map.indexOf(text[0..tail_start]) orelse return null;
+    run.pos -= E.lenOf(tail);
+    return head;
 }
 
-pub inline fn taExtUnconsumedSuperscriptUnits(
-    ctx: *const Ctx,
-    superscript_detached: bool,
-    matched_text: []const u8,
-    matched_char_count: usize,
-    krama_opt: ?[]const i16,
-) usize {
-    if (superscript_detached) return 1;
-    if (ctx.ta_ext_skip_index == -1 or matched_char_count <= 1) return 0;
-    const krama = krama_opt orelse return 0;
-    if (krama.len == 0) return 0;
-    if (ctx.from_script_data.kramaKind(krama[0]) != .vyanjana) return 0;
-    const last = helpers.lastCodepoint(matched_text) orelse return 0;
-    return @intFromBool(helpers.isTaExtSuperscriptTail(last.cp));
+fn appendChar(list: *std.ArrayList(u8), c: u21) void {
+    const len = std.unicode.utf8Encode(c, list.unusedCapacitySlice()) catch unreachable;
+    list.items.len += len;
 }
 
-pub noinline fn emitKramaAfterTaExtSuperscript(ctx: *Ctx, krama: []const i16, to_halant: []const u8) Error!void {
-    const to_script_data = ctx.to_script_data;
-    var pieces_buf: [8][]const u8 = undefined;
-    var pieces_len: usize = 0;
-    for (krama) |k| {
-        if (k < 0) continue;
-        if (pieces_len < pieces_buf.len) {
-            pieces_buf[pieces_len] = to_script_data.kramaTextOrEmpty(k);
-            pieces_len += 1;
+/// Follows the map from its text `first` to the longest text, and moves `run.pos` with it.
+///
+/// A superscript that was read with the match before (`skipped_superscript`) is skipped, so that
+/// signs around it are read as one: in `க்⁴ரு²` (`ghR`) the `⁴` was read with the `க`, and this
+/// reads `்`, skips the `⁴` and goes on with `ரு²`, the mAtrA `்ரு²` (`ृ`).
+pub fn walk(run: anytype, first: u16) ?u16 {
+    const E = @TypeOf(run.*).Encoding;
+    const map = run.config.map;
+    var index = first;
+    while (true) {
+        var next = E.charAt(run.text, run.pos);
+        if (run.skipped_superscript != null and helpers.isSuperscript(next)) {
+            // (another one continues the match, like the last `²` of `்ரு²`)
+            if (run.skipped_superscript != run.pos) {
+                index = map.longer(index, next);
+                if (index == 0) return null;
+            }
+            run.pos += E.charLen(next);
+            next = E.charAt(run.text, run.pos);
         }
+        if (!map.entries[index].hasLonger()) return index;
+        if (matchWithLaterSuperscript(run, index)) |with_superscript| return with_superscript;
+        if (next == end_of_text) return index;
+        const longer = map.longer(index, next);
+        if (longer == 0) return splitBeforeHalantMatra(run, index) orelse index;
+        index = longer;
+        run.pos += E.charLen(next);
     }
-    const pieces = pieces_buf[0..pieces_len];
-    const last_is_matra = krama.len > 0 and to_script_data.kramaKind(krama[krama.len - 1]) == .matra;
-    if ((pieces.len == 1 and std.mem.eql(u8, pieces[0], to_halant)) or last_is_matra) {
-        try ctx.result.emitPiecesWithReorder(pieces, to_halant, true);
-    } else if (pieces.len > 0 and endsWithVedicSvara(pieces[pieces.len - 1])) {
-        const last = ctx.result.popLastChar() orelse 0;
-        try ctx.result.emitPieces(pieces);
-        try ctx.result.emitChar(last);
-    } else {
-        try ctx.result.emitPieces(pieces);
-    }
-}
-
-pub noinline fn emitPieceAfterTaExtSuperscript(ctx: *Ctx, krama_index: usize, to_halant: []const u8) Error!void {
-    const to_script_data = ctx.to_script_data;
-    const piece = to_script_data.kramaTextOfIndex(krama_index);
-    const is_matra = to_script_data.kramaMetaOf(krama_index).kind == .matra;
-    if (std.mem.eql(u8, piece, to_halant) or is_matra) {
-        try ctx.result.emitPiecesWithReorder(&.{piece}, to_halant, true);
-    } else if (endsWithVedicSvara(piece)) {
-        const last = ctx.result.popLastChar() orelse 0;
-        try ctx.result.emit(piece);
-        try ctx.result.emitChar(last);
-    } else {
-        try ctx.result.emit(piece);
-    }
-}
-
-inline fn endsWithVedicSvara(s: []const u8) bool {
-    const last = helpers.lastCodepoint(s) orelse return false;
-    return helpers.isVedicSvaraTail(last.cp);
 }

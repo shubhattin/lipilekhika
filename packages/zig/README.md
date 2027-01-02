@@ -16,9 +16,10 @@
 - 🔄 **Bidirectional Transliteration** — Supports all the modern Indian scripts, along with the standard romanization schemes such as IAST, ITRANS, SLP1 and Harvard-Kyoto ([script guide](https://lipilekhika.in/reference/script_guide/))
 - ⌨️ **Realtime Typing** — Stateful context for key-by-key input
 - 🎯 **Customizable Options** — Fine-tune transliteration and typing behaviour
-- 📦 **Embedded Script Data** — `lipi_data.bin` is embedded and read in place: no heap allocations for the script data, nothing to load at runtime
+- ⚡ **Fast** — about 490 MB/s on one thread and 30 ns per typed key, [the fastest of the Lipi Lekhika packages](../../docs/PERFORMANCE.md)
+- 📦 **Small, Embedded Script Data** — 15 KB for all scripts, each decoded into static storage on its first use: no heap allocations for it, nothing to load at runtime. A minimal program is 75 KB
 - 🧠 **Explicit Memory** — Every function that allocates takes the allocator; tested for leaks, use-after-free, double free and out-of-memory recovery
-- 🕸️ **WebAssembly** — A small `wasm32-freestanding` build with a 3 KB JS loader (see [WebAssembly](#-webassembly))
+- 🕸️ **WebAssembly** — A 48 KB (21 KB gzipped) `wasm32-freestanding` build with a 3 KB JS loader (see [WebAssembly](#-webassembly))
 
 Requires **Zig 0.17.1** (the `minimum_zig_version` of [`build.zig.zon`](build.zig.zon)).
 
@@ -72,7 +73,7 @@ test "transliterate" {
 
 ### Many Calls: `Transliterator`
 
-A `Transliterator` keeps its buffers between calls. The text it returns is borrowed from it, valid until its next call (copy it to keep it):
+A `Transliterator` keeps its buffer between calls. The text it returns is borrowed from it, valid until its next call (copy it to keep it):
 
 ```zig
 var t = lipi.Transliterator.init(gpa);
@@ -112,10 +113,11 @@ const diff = try ctx.takeKeyInputChar('n');
 ## 📚 API
 
 - `transliterate(gpa, text, from, to, options)` — returns memory the caller owns
-- `Transliterator` (`init`, `transliterate`, `deinit`) — reuses its buffers, returns borrowed text
+- `Transliterator` (`init`, `transliterate`, `deinit`) — reuses its buffer, returns borrowed text
+- `transliterateUtf16`, `TransliteratorUtf16` — the same for UTF-16 text (`[]const u16`), which is not converted
 - `Script` (an enum), `scripts.fromName(name)` / `Script.fromName`, `scripts.name(script)`
 - `CustomOptions`, `custom_options.setByKey` / `getByKey`, `getAllOptions(from, to)`
-- `TypingContext` (`init`, `takeKeyInput`, `takeKeyInputChar`, `clearContext`, `deinit`, …), `TypingContextOptions`, `TypingDiff`
+- `TypingContext` (`init`, `takeKeyInput`, `takeKeyInputChar`, `takeKeyInputCharAt` with the time of the key for the automatic clearing, `takeKeyInputCharUtf16` for UTF-16 apps, `clearContext`, `deinit`, …), `TypingContextOptions`, `TypingDiff`
 - `emulateTyping(gpa, text, script, options)`
 - `getSchwaStatusForScript(script)`, `preloadScriptData()`
 
@@ -123,7 +125,7 @@ Errors: invalid UTF-8 input gives `error.InvalidUtf8` (nothing is read past the 
 
 ## 🕸️ WebAssembly
 
-`zig build wasm` writes `zig-out/wasm/lipilekhika-small.wasm` (`ReleaseSmall`) and `lipilekhika-fast.wasm` (`ReleaseFast`): a minimal C ABI ([`wasm/exports.zig`](wasm/exports.zig)) loaded by [`wasm/lipi.mjs`](wasm/lipi.mjs). It is not published to npm; see [docs/PERFORMANCE.md](../../docs/PERFORMANCE.md) for how it compares with the Rust WebAssembly build of [`lipilekhika/wasm`](https://lipilekhika.in/getting-started/wasm).
+`zig build wasm` writes `zig-out/wasm/lipilekhika-small.wasm` (`ReleaseSmall`) and `lipilekhika-fast.wasm` (`ReleaseFast`): a minimal C ABI ([`wasm/exports.zig`](wasm/exports.zig)) on the UTF-16 engine, loaded by [`wasm/lipi.mjs`](wasm/lipi.mjs). It is not published to npm; see [docs/PERFORMANCE.md](../../docs/PERFORMANCE.md) for how it compares with the Rust WebAssembly build of [`lipilekhika/wasm`](https://lipilekhika.in/getting-started/wasm).
 
 ## ⚡ Performance
 

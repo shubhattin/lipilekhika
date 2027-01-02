@@ -42,7 +42,7 @@ jobs:
           bun install --frozen-lockfile --filter './'
           bun run gen:test-data
 
-      # writes packages/zig/src/generated/lipi_data.bin and runs `zig build gen-data`
+      # writes packages/zig/src/generated/script_data.txt and runs `zig build gen-data`
       - name: Generate Script Data
         run: |
           bun install --frozen-lockfile --filter './' --filter '@lipilekhika/script-data'

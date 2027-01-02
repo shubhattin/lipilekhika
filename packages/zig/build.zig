@@ -91,6 +91,9 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("bench/suite.zig"),
             .target = target,
             .optimize = .ReleaseFast,
+            // (only for its threads, which are the ones of the Rust bench: glibc keeps the stacks of
+            // threads that ended, Zig maps new ones. All else is the same without it.)
+            .link_libc = true,
             .imports = &.{
                 .{ .name = "lipilekhika", .module = bench_mod },
                 .{ .name = "test_cases", .module = testCases(b, target, .ReleaseFast) },

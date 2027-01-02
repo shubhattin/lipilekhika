@@ -1,24 +1,17 @@
-//! Port of `typing.rs`: per-key typing emulation (`TypingContext`), diffs for incremental UI
-//! updates, and script typing-data helpers.
-//!
-//! Optimized for O(1) work and zero heap allocations per keystroke in steady state:
-//! - Incremental checkpointing: saves `(in_pos, out_len, prev_ctx)` right before the last
-//!   unsettled token, so each keystroke only transliterates the 1-2 byte unsettled tail and diffs
-//!   only the 3-6 byte tail output (mathematically identical to full re-transliteration).
-//! - Direct fast paths for both `Normal -> Brahmic` and `Normal -> Other` (`trusted_utf8 = true`).
-//! - Zero-copy `diff_add_text` referencing `curr_output` / `spare` directly.
-//! - Stack-backed output buffer inside `emulateTyping` (1 exact allocation per call).
+//! Per-key typing emulation: stateful `TypingContext`, diffs for incremental UI updates, and script
+//! typing-data helpers.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const loader = @import("script_data/loader.zig");
-const schema = @import("script_data/schema.zig");
-const ScriptData = schema.ScriptData;
-const ListKind = schema.ListKind;
-const core = @import("transliterate/core.zig");
+const data = @import("script_data/data.zig");
+const decode = @import("script_data/decode.zig");
+const encoding = @import("transliterate/encoding.zig");
+const Utf8 = encoding.Utf8;
+const engine = @import("transliterate/engine.zig");
+const Run = engine.Run(Utf8, .typing);
 const helpers = @import("transliterate/helpers.zig");
-const Script = @import("scripts.zig").Script;
-const CustomOptions = @import("custom_options.zig").CustomOptions;
+const scripts = @import("scripts.zig");
+const Script = scripts.Script;
 
 pub const Error = Allocator.Error || error{
     /// A key or text is not valid UTF-8.
@@ -27,415 +20,272 @@ pub const Error = Allocator.Error || error{
     InvalidCodepoint,
 };
 
+/// The current time for `TypingContext.takeKeyInputAt`
 pub fn nowMs(io: std.Io) i64 {
     return @intCast(@divFloor(std.Io.Timestamp.now(io, .awake).nanoseconds, std.time.ns_per_ms));
 }
 
+/// Default time in milliseconds after which the context is cleared
 pub const default_auto_context_clear_time_ms: u64 = 4500;
 
+/// Typing keeps the input of the current context: a key transliterates it from the last token on
+/// (see `engine.Checkpoints`), an option change all of it. The context is cleared at a space or
+/// punctuation, but a long run of letters would keep growing.
+/// Once the context input is `context_trim_length` keys long, its start is committed, keeping about
+/// the last `context_keep_length` (see `TypingContext.commitContextStart`). Counted in characters,
+/// like the other packages, so all of them commit at the same keys.
 const context_trim_length = 64;
 const context_keep_length = 32;
+/// Number of split points tried for one commit
 const context_trim_tries = 4;
 
 pub const TypingContextOptions = struct {
+    /// The time in milliseconds after which the context is cleared, for the keys that are given with
+    /// their time (`takeKeyInputAt`). `0` clears it after any pause.
     auto_context_clear_time_ms: u64 = default_auto_context_clear_time_ms,
+    /// Use native numerals (`1` -> `१`)
     use_native_numerals: bool = true,
+    /// - `true`: `k` -> `क` (eg. Hindi, Bengali, Gujarati)
+    /// - `false`: `k` -> `क्` (eg. Sanskrit, Telugu, Tamil, Kannada)
     include_inherent_vowel: bool = false,
 };
 
+/// Result of a key in a typing context
 pub const TypingDiff = struct {
+    /// How much to delete before the cursor: in characters (code points), or in UTF-16 units from
+    /// `takeKeyInputCharUtf16`
     to_delete_chars_count: usize,
-    /// Borrowed from the context: valid until its next call.
+    /// What to insert then. Borrowed from the context: valid until its next call.
     diff_add_text: []const u8,
+    /// `0` if the context was cleared
     context_length: usize,
 };
 
+/// Stateful isolated context for character-by-character input typing.
+///
+/// It has no clock: the context is cleared after a pause only when the keys are given with their
+/// time (`takeKeyInputAt`, `takeKeyInputCharAt`), else with `clearContext`.
 pub const TypingContext = struct {
     gpa: Allocator,
-    typing_script: Script,
-    use_native_numerals: bool,
-    include_inherent_vowel: bool,
+    config: Run.Config,
     auto_context_clear_time_ms: u64,
     last_time_ms: ?i64 = null,
 
     curr_input: std.ArrayList(u8) = .empty,
     curr_output: std.ArrayList(u8) = .empty,
+    /// The key before `curr_input` is a letter of the same word: its context was cleared as no key
+    /// changes it any more, or committed. (Between two romanizations ॐ is read only at the start of
+    /// a word.)
+    starts_in_word: bool = false,
+    /// context length returned for the last key (0 after a clear)
     curr_context_length: usize = 0,
+    /// `curr_input` length at which `commitContextStart` is tried next
     next_trim_length: usize = context_trim_length,
+    /// `curr_input` length in keys
     curr_input_length: usize = 0,
-    /// Incremental checkpoint (settled prefix of `curr_input` / `curr_output`).
-    checkpoint: core.TypingCheckpoint = .{},
-
-    from_script_data: *const ScriptData,
-    to_script_data: *const ScriptData,
-    spare: std.ArrayList(u8) = .empty,
-    head: std.ArrayList(u8) = .empty,
-    /// Only populated on the rare `commitContextStart` trim path.
-    diff: std.ArrayList(u8) = .empty,
-    scratch: core.Scratch = .{},
+    /// Where the transliteration of the next key resumes: only the rest of `curr_input` is
+    /// transliterated and compared (the same work for every key, not the whole context)
+    checkpoints: engine.Checkpoints = .{},
+    /// The output of the last key from its checkpoint on. Its memory is used again by the next key.
+    last_output: encoding.Output(u8),
 
     pub fn init(gpa: Allocator, typing_script: Script, options: TypingContextOptions) TypingContext {
-        const data = loader.get();
+        var config: Run.Config = .init(decode.getScriptData(.normal), decode.getScriptData(typing_script));
+        config.use_native_numerals = options.use_native_numerals;
+        config.include_inherent_vowel = options.include_inherent_vowel;
         return .{
             .gpa = gpa,
-            .typing_script = typing_script,
-            .use_native_numerals = options.use_native_numerals,
-            .include_inherent_vowel = options.include_inherent_vowel,
+            .config = config,
+            .last_output = .{ .gpa = gpa },
             .auto_context_clear_time_ms = options.auto_context_clear_time_ms,
-            .from_script_data = data.get(.normal),
-            .to_script_data = data.get(typing_script),
         };
     }
 
     pub fn deinit(c: *TypingContext) void {
         c.curr_input.deinit(c.gpa);
         c.curr_output.deinit(c.gpa);
-        c.spare.deinit(c.gpa);
-        c.head.deinit(c.gpa);
-        c.diff.deinit(c.gpa);
-        c.scratch.deinit(c.gpa);
+        c.last_output.deinit();
         c.* = undefined;
     }
 
+    /// Clears the context: what was typed before is not changed by the next keys.
     pub fn clearContext(c: *TypingContext) void {
         c.last_time_ms = null;
         c.curr_input.clearRetainingCapacity();
         c.curr_output.clearRetainingCapacity();
+        c.starts_in_word = false;
         c.curr_context_length = 0;
         c.next_trim_length = context_trim_length;
         c.curr_input_length = 0;
-        c.checkpoint = .{};
+        c.checkpoints = .{};
     }
 
-    /// Full (non-checkpointed) transliteration used by `commitContextStart` and fallback scripts
-    /// (Tamil-Extended, Normal).
-    fn transliterateInputFull(c: *TypingContext, input: []const u8, at_text_end: bool, out: *std.ArrayList(u8)) Error!usize {
-        const include_inherent_vowel = c.include_inherent_vowel and at_text_end;
-        if (c.typing_script != .tamil_extended) {
-            if (c.to_script_data.kind == .brahmic) {
-                const b = c.to_script_data.kind.brahmic;
-                const r = core.transliterateOtherToBrahmicFast(
-                    true,
-                    true,
-                    false,
-                    false,
-                    c.gpa,
-                    out,
-                    null,
-                    input,
-                    0,
-                    .{},
-                    c.from_script_data,
-                    c.to_script_data,
-                    b.halant,
-                    b.nuqta,
-                    c.use_native_numerals,
-                    include_inherent_vowel,
-                ) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.InvalidUtf8 => unreachable,
-                };
-                return r.context_length;
-            } else if (c.typing_script != .normal) {
-                const om_word_start = helpers.isStandardScheme(c.typing_script);
-                const r = core.transliterateOtherToOtherFast(
-                    true,
-                    true,
-                    false,
-                    c.gpa,
-                    out,
-                    null,
-                    input,
-                    0,
-                    .{},
-                    c.from_script_data,
-                    c.to_script_data,
-                    c.use_native_numerals,
-                    om_word_start,
-                ) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.InvalidUtf8 => unreachable,
-                };
-                return r.context_length;
-            }
-        }
-        const no_options: CustomOptions = .{};
-        return core.transliterateTextCore(true, c.gpa, &c.scratch, out, input, .normal, c.typing_script, c.from_script_data, c.to_script_data, &no_options, &.{}, .{
-            .typing_mode = true,
-            .use_native_numerals = c.use_native_numerals,
-            .include_inherent_vowel = include_inherent_vowel,
-        });
-    }
-
-    noinline fn commitContextStart(c: *TypingContext) Error!void {
+    /// Commits the start of a long context, so that a long run of letters does not make each key
+    /// slower (quadratic time). The input is split into a head and about the last
+    /// `context_keep_length` of it, the split is only used when it does not change anything: the
+    /// head and the tail transliterated on their own give the current output, and the tail keeps the
+    /// whole context. The head's output is then final, the context continues with the tail.
+    noinline fn commitContextStart(c: *TypingContext) Allocator.Error!void {
         @branchHint(.cold);
-        const input = c.curr_input.items;
-        var split = input.len;
-        var skipped: usize = 0;
-        while (skipped < context_keep_length - 1 and split > 0) : (skipped += 1) split = prevBoundary(input, split);
-        var tries: usize = 0;
-        while (tries < context_trim_tries and split > 0) : (tries += 1) {
-            split = prevBoundary(input, split);
-            if (split == 0) break;
-            const tail_ctx_len = try c.transliterateInputFull(input[split..], true, &c.spare);
-            const tail = c.spare.items;
-            if (tail.len != 0 and tail_ctx_len == c.curr_context_length and std.mem.endsWith(u8, c.curr_output.items, tail)) {
-                _ = try c.transliterateInputFull(input[0..split], false, &c.head);
-                const head = c.head.items;
-                if (head.len + tail.len == c.curr_output.items.len and std.mem.startsWith(u8, c.curr_output.items, head)) {
-                    const keep = input.len - split;
-                    std.mem.copyForwards(u8, c.curr_input.items[0..keep], input[split..]);
-                    c.curr_input.items.len = keep;
-                    c.curr_input_length = context_keep_length + tries;
-                    std.mem.swap(std.ArrayList(u8), &c.curr_output, &c.spare);
-                    c.next_trim_length = context_trim_length;
-                    c.checkpoint = .{};
-                    return;
-                }
-            }
-        }
+        // if no split point is found (or there is no memory for it), try again after some more keys
         c.next_trim_length = c.curr_input_length + context_keep_length;
+        var out: encoding.Output(u8) = .{ .gpa = c.gpa };
+        defer out.deinit();
+        const input = c.curr_input.items;
+        const output = c.curr_output.items;
+        var split = input.len;
+        for (1..context_keep_length + context_trim_tries) |kept| {
+            split = prevBoundary(input, split);
+            if (split == 0) return;
+            if (kept < context_keep_length) continue;
+            const head = input[0..split];
+            const tail = input[split..];
+            const tail_in_word = c.endsInWord(head);
+            var checkpoints: engine.Checkpoints = .{};
+            const typed = try typeValid(&c.config, tail, tail_in_word, &checkpoints, &out);
+            const tail_len = out.list.items.len;
+            if (tail_len == 0 or typed.context_length != c.curr_context_length or
+                !std.mem.endsWith(u8, output, out.list.items)) continue;
+            // The inherent vowel option is only for the last vyanjana of the text, not for the one of
+            // the head (`kkk` is क्क्क, its head `kk` on its own would be क्क)
+            var head_config = c.config;
+            head_config.include_inherent_vowel = false;
+            checkpoints = .{};
+            _ = try typeValid(&head_config, head, c.starts_in_word, &checkpoints, &out);
+            if (!std.mem.eql(u8, output[0 .. output.len - tail_len], out.list.items)) continue;
+
+            c.starts_in_word = tail_in_word;
+            c.curr_input.replaceRangeAssumeCapacity(0, split, "");
+            c.curr_output.replaceRangeAssumeCapacity(0, output.len - tail_len, "");
+            c.curr_input_length = kept;
+            c.next_trim_length = context_trim_length;
+            // the input and output were cut: start over (once) from the tail
+            c.checkpoints = .{};
+            return;
+        }
     }
 
+    /// Process one key, the first character of `key`. (An empty one changes nothing.)
     pub fn takeKeyInput(c: *TypingContext, key: []const u8) Error!TypingDiff {
         return c.takeKeyInputAt(key, null);
     }
 
+    /// `takeKeyInput`, and the context is cleared first if the key before it was more than
+    /// `auto_context_clear_time_ms` ago. (`now_ms`: of any clock, see `nowMs`.)
     pub fn takeKeyInputAt(c: *TypingContext, key: []const u8, now_ms: ?i64) Error!TypingDiff {
         if (!std.unicode.utf8ValidateSlice(key)) return error.InvalidUtf8;
         if (key.len == 0) return .{ .to_delete_chars_count = 0, .diff_add_text = "", .context_length = c.curr_context_length };
-        return c.takeKeyInputCharAt(helpers.decodeAt(key), now_ms);
+        return c.takeKeyInputCharAt(Utf8.charAt(key, 0), now_ms);
     }
 
+    /// Process one character of typing input.
     pub fn takeKeyInputChar(c: *TypingContext, ch: u21) Error!TypingDiff {
-        return c.takeKeyInputCharAt(ch, null);
+        return c.takeKey(.characters, ch, null);
     }
 
     pub fn takeKeyInputCharAt(c: *TypingContext, ch: u21, now_ms: ?i64) Error!TypingDiff {
-        var utf8_buf: [4]u8 = undefined;
-        const key_len: usize = if (ch < 0x80) blk: {
-            @branchHint(.likely);
-            utf8_buf[0] = @intCast(ch);
-            break :blk 1;
-        } else blk: {
-            const cs = helpers.CharStr.initChecked(ch) orelse return error.InvalidCodepoint;
-            @memcpy(utf8_buf[0..cs.len], cs.slice());
-            break :blk cs.len;
-        };
+        return c.takeKey(.characters, ch, now_ms);
+    }
 
-        try c.curr_input.ensureUnusedCapacity(c.gpa, key_len);
+    /// `takeKeyInputCharAt` for an app whose text is UTF-16: what to delete is counted in its units.
+    pub fn takeKeyInputCharUtf16(c: *TypingContext, ch: u21, now_ms: ?i64) Error!TypingDiff {
+        return c.takeKey(.utf16_units, ch, now_ms);
+    }
+
+    fn takeKey(c: *TypingContext, comptime deleted_unit: enum { characters, utf16_units }, ch: u21, now_ms: ?i64) Error!TypingDiff {
+        var utf8: [4]u8 = undefined;
+        const key = helpers.typingAlias(ch, c.config.to) orelse utf8[0 .. std.unicode.utf8Encode(ch, &utf8) catch return error.InvalidCodepoint];
+        try c.curr_input.ensureUnusedCapacity(c.gpa, key.len);
+        if (c.curr_input.items.len > engine.max_typed_len) c.clearContext();
         if (now_ms) |now| if (c.last_time_ms) |last| {
-            if (now - last > @as(i64, @intCast(@min(c.auto_context_clear_time_ms, std.math.maxInt(i64))))) c.clearContext();
+            if (now -| last > c.auto_context_clear_time_ms) c.clearContext();
         };
-        c.curr_input.appendSliceAssumeCapacity(utf8_buf[0..key_len]);
-        c.curr_input_length += 1;
-        errdefer {
-            c.curr_input.items.len -= key_len;
-            c.curr_input_length -= 1;
+
+        // (if a part fails the context is as it was before the key)
+        helpers.copyShort(c.curr_input.items.ptr + c.curr_input.items.len, key);
+        c.curr_input.items.len += key.len;
+        errdefer c.curr_input.items.len -= key.len;
+        const checkpoints = c.checkpoints;
+        errdefer c.checkpoints = checkpoints;
+        const typed = try typeValid(&c.config, c.curr_input.items, c.starts_in_word, &c.checkpoints, &c.last_output);
+        const output = c.last_output.list.items;
+
+        // the output before `settled` is the same, compare the rest (up to the start of a character,
+        // two of them can share leading bytes)
+        const prev_output = c.curr_output.items[typed.settled..];
+        var common = helpers.commonPrefixLen(prev_output, output);
+        while (common < prev_output.len and prev_output[common] & 0xc0 == 0x80) common -= 1;
+        var deleted: usize = 0;
+        for (prev_output[common..]) |byte| {
+            deleted += @intFromBool(byte & 0xc0 != 0x80);
+            if (deleted_unit == .utf16_units) deleted += @intFromBool(byte >= 0xf0);
         }
+        const added = output[common..];
 
-        // Incremental checkpointed fast path for plain Brahmic and plain Other (non-Normal) scripts.
-        const use_checkpoint = c.typing_script != .tamil_extended and c.typing_script != .normal;
-        if (use_checkpoint) {
-            const old_cp = c.checkpoint;
-            const res: core.CheckpointResult = if (c.to_script_data.kind == .brahmic) blk: {
-                const b = c.to_script_data.kind.brahmic;
-                if (c.use_native_numerals and !c.include_inherent_vowel) {
-                    @branchHint(.likely);
-                    break :blk core.transliterateOtherToBrahmicFast(
-                        true,
-                        true,
-                        true,
-                        true,
-                        c.gpa,
-                        &c.spare,
-                        null,
-                        c.curr_input.items,
-                        old_cp.in_pos,
-                        old_cp.prev_ctx,
-                        c.from_script_data,
-                        c.to_script_data,
-                        b.halant,
-                        b.nuqta,
-                        true,
-                        false,
-                    ) catch |err| switch (err) {
-                        error.OutOfMemory => return error.OutOfMemory,
-                        error.InvalidUtf8 => unreachable,
-                    };
-                }
-                break :blk core.transliterateOtherToBrahmicFast(
-                    true,
-                    true,
-                    true,
-                    false,
-                    c.gpa,
-                    &c.spare,
-                    null,
-                    c.curr_input.items,
-                    old_cp.in_pos,
-                    old_cp.prev_ctx,
-                    c.from_script_data,
-                    c.to_script_data,
-                    b.halant,
-                    b.nuqta,
-                    c.use_native_numerals,
-                    c.include_inherent_vowel,
-                ) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.InvalidUtf8 => unreachable,
-                };
-            } else blk: {
-                const om_word_start = helpers.isStandardScheme(c.typing_script);
-                break :blk core.transliterateOtherToOtherFast(
-                    true,
-                    true,
-                    true,
-                    c.gpa,
-                    &c.spare,
-                    null,
-                    c.curr_input.items,
-                    old_cp.in_pos,
-                    old_cp.prev_ctx,
-                    c.from_script_data,
-                    c.to_script_data,
-                    c.use_native_numerals,
-                    om_word_start,
-                ) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.InvalidUtf8 => unreachable,
-                };
-            };
-
-            // Only diff the unsettled tail (`curr_output[old_cp.out_len..]` vs `spare`), since the
-            // prefix `0..old_cp.out_len` is provably unchanged.
-            const prev_tail = c.curr_output.items[old_cp.out_len..];
-            const new_tail = c.spare.items;
-            var common_tail: usize = 0;
-            var to_delete_chars_count: usize = 0;
-            if (prev_tail.len != 0) {
-                common_tail = helpers.commonPrefixBytes(prev_tail, new_tail);
-                while (common_tail > 0 and common_tail < prev_tail.len and (prev_tail[common_tail] & 0xC0) == 0x80) common_tail -= 1;
-                if (common_tail < prev_tail.len) {
-                    to_delete_chars_count = helpers.codepointCount(prev_tail[common_tail..]);
-                }
-            }
-            const add_slice = new_tail[common_tail..];
-
-            var diff_slice: []const u8 = undefined;
-            if (res.context_length > 0) {
-                const keep_len = old_cp.out_len + common_tail;
-                if (c.curr_input_length >= c.next_trim_length) {
-                    @branchHint(.cold);
-                    c.diff.clearRetainingCapacity();
-                    try helpers.appendSmall(c.gpa, &c.diff, add_slice);
-                    try c.curr_output.ensureTotalCapacity(c.gpa, keep_len + add_slice.len);
-                    c.curr_output.items.len = keep_len;
-                    c.curr_output.appendSliceAssumeCapacity(add_slice);
-                    c.curr_context_length = res.context_length;
-                    c.checkpoint = .{
-                        .in_pos = res.next_in_pos,
-                        .out_len = old_cp.out_len + res.tail_settled_len,
-                        .prev_ctx = res.next_prev_ctx,
-                    };
-                    c.commitContextStart() catch {
-                        c.next_trim_length = c.curr_input_length + context_keep_length;
-                    };
-                    diff_slice = c.diff.items;
-                } else {
-                    try c.curr_output.ensureTotalCapacity(c.gpa, keep_len + add_slice.len);
-                    c.curr_output.items.len = keep_len;
-                    c.curr_output.appendSliceAssumeCapacity(add_slice);
-                    c.curr_context_length = res.context_length;
-                    c.checkpoint = .{
-                        .in_pos = res.next_in_pos,
-                        .out_len = old_cp.out_len + res.tail_settled_len,
-                        .prev_ctx = res.next_prev_ctx,
-                    };
-                    diff_slice = c.curr_output.items[keep_len..];
-                }
-            } else {
-                c.clearContext();
-                diff_slice = c.spare.items[common_tail..];
-            }
-            c.last_time_ms = now_ms;
-            return .{
-                .to_delete_chars_count = to_delete_chars_count,
-                .diff_add_text = diff_slice,
-                .context_length = res.context_length,
-            };
-        }
-
-        // Non-checkpointed path (Tamil-Extended, Normal).
-        const context_length = try c.transliterateInputFull(c.curr_input.items, true, &c.spare);
-        const prev = c.curr_output.items;
-        const output = c.spare.items;
-        var common: usize = 0;
-        var to_delete_chars_count: usize = 0;
-        if (prev.len != 0) {
-            common = helpers.commonPrefixBytes(prev, output);
-            while (common > 0 and common < prev.len and (prev[common] & 0xC0) == 0x80) common -= 1;
-            if (common < prev.len) {
-                to_delete_chars_count = helpers.codepointCount(prev[common..]);
-            }
-        }
-
-        var diff_slice: []const u8 = undefined;
-        if (context_length > 0) {
-            if (c.curr_input_length >= c.next_trim_length) {
-                @branchHint(.cold);
-                c.diff.clearRetainingCapacity();
-                try helpers.appendSmall(c.gpa, &c.diff, output[common..]);
-                std.mem.swap(std.ArrayList(u8), &c.curr_output, &c.spare);
-                c.curr_context_length = context_length;
-                c.commitContextStart() catch {
-                    c.next_trim_length = c.curr_input_length + context_keep_length;
-                };
-                diff_slice = c.diff.items;
-            } else {
-                std.mem.swap(std.ArrayList(u8), &c.curr_output, &c.spare);
-                c.curr_context_length = context_length;
-                diff_slice = c.curr_output.items[common..];
-            }
+        if (typed.context_length > 0) {
+            const kept = typed.settled + common;
+            try c.curr_output.ensureTotalCapacity(c.gpa, kept + added.len);
+            c.curr_output.items.len = kept + added.len;
+            helpers.copyShort(c.curr_output.items.ptr + kept, added);
+            c.curr_context_length = typed.context_length;
+            c.curr_input_length += 1;
+            if (c.curr_input_length >= c.next_trim_length) c.commitContextStart() catch {};
         } else {
+            const starts_in_word = c.endsInWord(c.curr_input.items);
             c.clearContext();
-            diff_slice = c.spare.items[common..];
+            c.starts_in_word = starts_in_word;
         }
         c.last_time_ms = now_ms;
-
-        return .{
-            .to_delete_chars_count = to_delete_chars_count,
-            .diff_add_text = diff_slice,
-            .context_length = context_length,
-        };
+        return .{ .to_delete_chars_count = deleted, .diff_add_text = added, .context_length = typed.context_length };
     }
 
+    /// Whether what is typed after `input` goes on in a word (`false` if ॐ is read anywhere)
+    fn endsInWord(c: *const TypingContext, input: []const u8) bool {
+        return helpers.isOmOnlyAtWordStart(c.config.from, c.config.to) and helpers.isInWord(Utf8.lastChar(input));
+    }
+
+    /// Updates whether native numerals are used for the next keys.
     pub fn updateUseNativeNumerals(c: *TypingContext, use_native_numerals: bool) void {
-        if (c.use_native_numerals != use_native_numerals) {
-            c.use_native_numerals = use_native_numerals;
-            c.checkpoint = .{};
-        }
+        if (c.config.use_native_numerals == use_native_numerals) return;
+        c.config.use_native_numerals = use_native_numerals;
+        // the settled output was for the other option
+        c.checkpoints = .{};
     }
 
+    /// Updates whether inherent vowels are included for the next keys.
     pub fn updateIncludeInherentVowel(c: *TypingContext, include_inherent_vowel: bool) void {
-        if (c.include_inherent_vowel != include_inherent_vowel) {
-            c.include_inherent_vowel = include_inherent_vowel;
-            c.checkpoint = .{};
-        }
+        if (c.config.include_inherent_vowel == include_inherent_vowel) return;
+        c.config.include_inherent_vowel = include_inherent_vowel;
+        c.checkpoints = .{};
     }
 
     pub fn getUseNativeNumerals(c: *const TypingContext) bool {
-        return c.use_native_numerals;
+        return c.config.use_native_numerals;
     }
 
     pub fn getIncludeInherentVowel(c: *const TypingContext) bool {
-        return c.include_inherent_vowel;
+        return c.config.include_inherent_vowel;
     }
 
+    /// The name of the script that is typed
     pub fn getNormalizedScript(c: *const TypingContext) []const u8 {
-        return c.to_script_data.script_name;
+        return c.config.to.script.name();
     }
 };
+
+/// `Run.typeText` for a text that was checked
+inline fn typeValid(
+    config: *const Run.Config,
+    text: []const u8,
+    starts_in_word: bool,
+    checkpoints: *engine.Checkpoints,
+    out: *encoding.Output(u8),
+) Allocator.Error!@typeInfo(@typeInfo(@TypeOf(Run.typeText)).@"fn".return_type.?).error_union.payload {
+    return Run.typeText(config, text, starts_in_word, checkpoints, out) catch |err| switch (err) {
+        error.OutOfMemory => |e| e,
+        error.InvalidUtf8 => unreachable,
+    };
+}
 
 fn prevBoundary(s: []const u8, i: usize) usize {
     var j = i - 1;
@@ -447,89 +297,89 @@ const emulate_typing_stack_bytes = 6144;
 
 /// Emulates typing `text` key by key and returns the final output (owned by the caller).
 pub fn emulateTyping(gpa: Allocator, text: []const u8, typing_script: Script, options: TypingContextOptions) Error![]u8 {
-    if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidUtf8;
-    // Working buffers of `TypingContext` AND the accumulating result live on the stack for
-    // normal inputs, so only the final exact-sized output slice is allocated from `gpa`.
+    // The buffers of the context and the result are on the stack for usual inputs, so only the
+    // result is allocated, with its length.
     var stack_buf: [emulate_typing_stack_bytes]u8 = undefined;
-    var bf: std.heap.BufferFirstAllocator = .init(&stack_buf, gpa);
-    const work_gpa = bf.allocator();
+    var buffer_first: std.heap.BufferFirstAllocator = .init(&stack_buf, gpa);
+    const work_gpa = buffer_first.allocator();
     var ctx: TypingContext = .init(work_gpa, typing_script, options);
     defer ctx.deinit();
-
-    // Pre-size context buffers once in the stack buffer to avoid geometric resizing per case.
     try ctx.curr_input.ensureTotalCapacity(work_gpa, 128);
     try ctx.curr_output.ensureTotalCapacity(work_gpa, 256);
-    try ctx.spare.ensureTotalCapacity(work_gpa, 256);
-
+    try ctx.last_output.reserve(256);
     var result: std.ArrayList(u8) = .empty;
     defer result.deinit(work_gpa);
-    const est_cap = if (ctx.to_script_data.isBrahmic()) text.len *| 3 else text.len;
-    if (est_cap > 0) try result.ensureTotalCapacity(work_gpa, est_cap);
+    try result.ensureTotalCapacity(work_gpa, if (ctx.config.to.is_brahmic) text.len *| 3 else text.len);
 
-    var i: usize = 0;
-    while (i < text.len) {
-        const d = helpers.decodeUnchecked(text, i);
-        i += d.len;
-        const diff = try ctx.takeKeyInputChar(d.cp);
-        if (diff.to_delete_chars_count > 0) {
-            truncateLastChars(&result, diff.to_delete_chars_count);
-        }
-        if (diff.diff_add_text.len > 0) {
-            try helpers.appendSmall(work_gpa, &result, diff.diff_add_text);
-        }
+    var pos: usize = 0;
+    while (pos < text.len) {
+        const c = Utf8.charAt(text, pos);
+        if (c == encoding.invalid) return error.InvalidUtf8;
+        pos += Utf8.charLen(c);
+        const diff = try ctx.takeKeyInputChar(c);
+        truncateLastChars(&result, diff.to_delete_chars_count);
+        const added = diff.diff_add_text;
+        try result.ensureUnusedCapacity(work_gpa, added.len);
+        helpers.copyShort(result.items.ptr + result.items.len, added);
+        result.items.len += added.len;
     }
     return gpa.dupe(u8, result.items);
 }
 
 fn truncateLastChars(s: *std.ArrayList(u8), n: usize) void {
-    var len = s.items.len;
-    var left = n;
-    while (left > 0 and len > 0) : (left -= 1) len = prevBoundary(s.items, len);
-    s.items.len = len;
+    for (0..n) |_| {
+        if (s.items.len == 0) return;
+        s.items.len = prevBoundary(s.items, s.items.len);
+    }
 }
 
 // ---- script typing data ----
 
-pub const ListType = ListKind;
+/// Type of a character in a script's list
+pub const ListType = data.ListKind;
 
+/// A character of a script and its type
 pub const KramaDataItem = struct { text: []const u8, list_type: ListType };
 
+/// The kramas of a script (owned by the caller). The same index is the same letter in every script.
 pub fn getScriptKramaData(gpa: Allocator, script: Script) Error![]KramaDataItem {
-    const data = loader.get().get(script);
-    const out = try gpa.alloc(KramaDataItem, data.krama_meta.len);
-    for (data.krama_meta, out, 0..) |m, *o, i| {
-        o.* = .{ .text = data.kramaTextOfIndex(i), .list_type = ListType.fromTag(m.kind) };
-    }
-    return out;
+    const script_data = decode.getScriptData(script);
+    const items = try gpa.alloc(KramaDataItem, script_data.krama_texts.len);
+    for (items, script_data.krama_texts, 0..) |*item, text, i| item.* = .{ .text = text, .list_type = listType(script_data.kramaKind(@intCast(i))) };
+    return items;
 }
 
+/// (what is in no list is `anya`)
+fn listType(kind: data.ListKind) ListType {
+    return if (kind == .none) .anya else kind;
+}
+
+/// Every text a script reads when converting from it (the list is owned by the caller): the main
+/// text of each character and its other spellings (`R^i` beside `RRi` in ITRANS, `x` for क्ष). The
+/// texts which are only a step towards a longer one are included too (`O` of ITRANS, on the way to
+/// `OM`), so to get the other spellings of a text keep the ones which convert to the same text as it.
 pub fn getScriptInputTexts(gpa: Allocator, script: Script) Error![]const []const u8 {
-    const data = loader.get().get(script);
-    var out: std.ArrayList([]const u8) = .empty;
-    errdefer out.deinit(gpa);
-    const map = data.text_to_krama_map;
-    for (0..map.len()) |i| {
-        const t = map.text(i);
-        if (t.len == 0) continue;
-        const krama = map.krama(i) orelse continue;
-        if (krama.len == 0) continue;
-        if (for (krama) |k| {
-            if (k < 0) break true;
-        } else false) continue;
-        try out.append(gpa, t);
+    var texts: std.ArrayList([]const u8) = .empty;
+    errdefer texts.deinit(gpa);
+    for (decode.getScriptData(script).map.entries) |*entry| {
+        if (entry.text.len != 0 and entry.isFullyRead()) try texts.append(gpa, entry.text);
     }
-    return out.toOwnedSlice(gpa);
+    return texts.toOwnedSlice(gpa);
 }
 
+/// A character, its type and the keys it is typed with
 pub const TypingDataMapItem = struct {
     text: []const u8,
     list_type: ListType,
     mappings: []const []const u8,
 };
 
+/// The typing data of a script, free it with `deinit`
 pub const ScriptTypingDataMap = struct {
     arena: std.heap.ArenaAllocator,
+    /// The characters common across scripts
     common_krama_map: []const TypingDataMapItem,
+    /// The characters of this script only
     script_specific_krama_map: []const TypingDataMapItem,
 
     pub fn deinit(m: *ScriptTypingDataMap) void {
@@ -544,129 +394,85 @@ const BuildItem = struct {
     mappings: std.ArrayList([]const u8) = .empty,
 };
 
-fn mergeDuplicateTextMappings(arena: Allocator, items: []BuildItem) Error![]const TypingDataMapItem {
-    var out: std.ArrayList(BuildItem) = .empty;
-    for (items) |item| {
-        const existing = for (out.items) |*o| {
-            if (o.list_type == item.list_type and std.mem.eql(u8, o.text, item.text)) break o;
-        } else null;
-        const target = existing orelse blk: {
-            try out.append(arena, .{ .text = item.text, .list_type = item.list_type });
-            break :blk &out.items[out.items.len - 1];
-        };
-        for (item.mappings.items) |m| {
-            if (!containsStr(target.mappings.items, m)) try target.mappings.append(arena, m);
-        }
-    }
-    var result: std.ArrayList(TypingDataMapItem) = .empty;
-    for (out.items) |o| {
-        if (o.mappings.items.len == 0 or o.text.len == 0) continue;
-        try result.append(arena, .{ .text = o.text, .list_type = o.list_type, .mappings = o.mappings.items });
-    }
-    return result.items;
-}
-
-fn containsStr(list: []const []const u8, s: []const u8) bool {
-    for (list) |x| if (std.mem.eql(u8, x, s)) return true;
-    return false;
-}
-
+/// The keys that each character of a script is typed with
 pub fn getScriptTypingDataMap(gpa: Allocator, typing_script: Script) Error!ScriptTypingDataMap {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena_state.deinit();
     const arena = arena_state.allocator();
-    const lipi_data = loader.get();
-    const data = lipi_data.get(typing_script);
+    const script_data = decode.getScriptData(typing_script);
+    const typing_map = decode.getTypingMap(script_data);
 
-    const common = try arena.alloc(BuildItem, data.krama_meta.len);
-    for (data.krama_meta, common, 0..) |m, *o, i| {
-        o.* = .{ .text = data.kramaTextOfIndex(i), .list_type = ListType.fromTag(m.kind) };
+    var common: std.ArrayList(BuildItem) = .empty;
+    for (script_data.krama_texts, 0..) |text, i| {
+        try common.append(arena, .{ .text = text, .list_type = listType(script_data.kramaKind(@intCast(i))) });
     }
-    const customs = data.custom_script_chars_arr;
-    const specific = try arena.alloc(BuildItem, customs.len());
-    for (0..customs.len()) |i| {
-        const c = customs.at(i);
-        const kind = if (c.list_ref) |li| data.listMetaOf(li).kind else schema.ListKindTag.none;
-        specific[i] = .{ .text = c.text, .list_type = ListType.fromTag(kind) };
-    }
+    const specific = try arena.alloc(BuildItem, typing_map.customs.len);
+    for (specific, typing_map.customs) |*item, custom| item.* = .{ .text = custom.text, .list_type = listType(custom.kind) };
 
-    const normal = lipi_data.get(.normal);
-    const NormalKrama = struct { text: []const u8, index: usize };
-    var normal_krama_index: std.ArrayList(NormalKrama) = .empty;
-    for (0..normal.krama_meta.len) |i| {
-        const t = normal.kramaTextOfIndex(i);
-        if (t.len == 0) continue;
-        if (for (normal_krama_index.items) |n| {
-            if (std.mem.eql(u8, n.text, t)) break true;
-        } else false) continue;
-        try normal_krama_index.append(arena, .{ .text = t, .index = i });
-    }
-    const kramaIndexOfNormalText = struct {
-        fn f(list: []const NormalKrama, text: []const u8) ?usize {
-            for (list) |n| if (std.mem.eql(u8, n.text, text)) return n.index;
-            return null;
-        }
-    }.f;
-
-    var typing_map_texts: std.StringHashMapUnmanaged(void) = .empty;
     var multi_krama_keys: std.ArrayList(BuildItem) = .empty;
-
-    const typing_map = data.typing_text_to_krama_map;
-    for (0..typing_map.len()) |i| {
-        const normal_text = typing_map.text(i);
-        const entry = typing_map.entry(i);
-        const krama_opt = typing_map.krama(i);
-        try typing_map_texts.put(arena, normal_text, {});
-        if (normal_text.len == 0) continue;
-
-        if (entry.custom_back_ref < 0 and (krama_opt == null or krama_opt.?.len == 0)) {
-            if (kramaIndexOfNormalText(normal_krama_index.items, normal_text)) |ki| {
-                if (ki < common.len) try common[ki].mappings.append(arena, normal_text);
-            }
-            continue;
-        }
-
-        if (entry.custom_back_ref >= 0) {
-            const bi: usize = @intCast(entry.custom_back_ref);
-            if (bi < specific.len) try specific[bi].mappings.append(arena, normal_text);
-        } else if (krama_opt) |krama| {
-            if (krama.len == 1) {
-                const ki = krama[0];
-                if (ki >= 0 and @as(usize, @intCast(ki)) < common.len) {
-                    try common[@intCast(ki)].mappings.append(arena, normal_text);
-                }
-            } else if (!entry.hasNext() and for (krama) |k| {
-                if (k < 0) break false;
-            } else true) {
-                var text: std.ArrayList(u8) = .empty;
-                for (krama) |k| {
-                    if (data.kramaTextOrNull(k)) |kt| try text.appendSlice(arena, kt);
-                }
-                const last = krama[krama.len - 1];
-                const list_type = ListType.fromTag(data.kramaKind(last));
-                var mappings: std.ArrayList([]const u8) = .empty;
-                try mappings.append(arena, normal_text);
-                try multi_krama_keys.append(arena, .{ .text = text.items, .list_type = list_type, .mappings = mappings });
-            }
+    for (typing_map.map.entries) |*entry| {
+        if (entry.text.len == 0) continue;
+        if (entry.custom != data.Entry.no_custom) {
+            try specific[entry.custom].mappings.append(arena, entry.text);
+        } else if (entry.krama.len == 1) {
+            // (one without a krama of its own is a prefix of longer keys which is a character too:
+            // `sh` -> श, the start of `shh`)
+            if (entry.krama[0] >= 0) try common.items[@intCast(entry.krama[0])].mappings.append(arena, entry.text);
+        } else if (!entry.hasLonger() and entry.isFullyRead()) {
+            // A key of several krama (`x` -> क्ष). An intermediate typing state (`AU` of `AUM`) is not
+            // a key of its own
+            var text: std.ArrayList(u8) = .empty;
+            for (entry.krama) |krama| try text.appendSlice(arena, script_data.kramaText(krama));
+            var item: BuildItem = .{ .text = text.items, .list_type = listType(script_data.kramaKind(entry.krama[entry.krama.len - 1])) };
+            try item.mappings.append(arena, entry.text);
+            try multi_krama_keys.append(arena, item);
         }
     }
-
-    for (normal_krama_index.items) |n| {
-        if (typing_map_texts.contains(n.text) or helpers.codepointCount(n.text) != 1) continue;
-        if (n.index < common.len) try common[n.index].mappings.append(arena, n.text);
+    // the keys which are not in the typing map at all (`m` -> म), read by their character
+    const normal = decode.getScriptData(.normal);
+    for (normal.krama_texts, common.items, 0..) |text, *item, i| {
+        const c = Utf8.charAt(text, 0);
+        const is_char = text.len != 0 and text.len == Utf8.charLen(c);
+        if (is_char and normal.kramaOfChar(c) == @as(i16, @intCast(i)) and typing_map.map.indexOf(text) == null) {
+            try item.mappings.append(arena, text);
+        }
     }
+    try common.appendSlice(arena, multi_krama_keys.items);
 
-    var all_common: std.ArrayList(BuildItem) = .empty;
-    try all_common.appendSlice(arena, common);
-    try all_common.appendSlice(arena, multi_krama_keys.items);
-
-    const common_krama_map = try mergeDuplicateTextMappings(arena, all_common.items);
-    const script_specific_krama_map = try mergeDuplicateTextMappings(arena, specific);
+    const common_krama_map = try mergeItems(arena, common.items);
+    const script_specific_krama_map = try mergeItems(arena, specific);
     return .{
         .arena = arena_state,
         .common_krama_map = common_krama_map,
         .script_specific_krama_map = script_specific_krama_map,
     };
+}
+
+/// The items with the same text (and type) as one. A key whose character the script lacks falls back
+/// to an empty text (`.a1` to the a1 mAtrA, which is the empty a mAtrA in Devanagari), nothing to
+/// show for it. The context clearing `q` has no text either.
+fn mergeItems(arena: Allocator, items: []const BuildItem) Error![]const TypingDataMapItem {
+    var merged: std.ArrayList(BuildItem) = .empty;
+    for (items) |item| {
+        if (item.text.len == 0 or item.mappings.items.len == 0) continue;
+        const same = for (merged.items) |*other| {
+            if (other.list_type == item.list_type and std.mem.eql(u8, other.text, item.text)) break other;
+        } else {
+            try merged.append(arena, item);
+            continue;
+        };
+        for (item.mappings.items) |mapping| {
+            if (!containsStr(same.mappings.items, mapping)) try same.mappings.append(arena, mapping);
+        }
+    }
+    const result = try arena.alloc(TypingDataMapItem, merged.items.len);
+    for (result, merged.items) |*item, m| item.* = .{ .text = m.text, .list_type = m.list_type, .mappings = m.mappings.items };
+    return result;
+}
+
+fn containsStr(list: []const []const u8, s: []const u8) bool {
+    for (list) |x| if (std.mem.eql(u8, x, s)) return true;
+    return false;
 }
 
 // ---- tests ----
@@ -680,37 +486,169 @@ test "typing context" {
     try testing.expectEqualStrings("नमस्ते", out);
 }
 
-test "checkpointed typing matches full re-transliteration on every keystroke" {
-    const gpa = testing.allocator;
-    const cases = [_]struct { script: Script, text: []const u8, opts: TypingContextOptions }{
-        .{ .script = .devanagari, .text = "namaskAraH kAUM k.h kqq kc k0 x #x ka\u{0069}\u{0304} k\u{0068}\u{0323} shhaShTha", .opts = .{} },
-        .{ .script = .devanagari, .text = "kakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakaka", .opts = .{ .include_inherent_vowel = true } },
-        .{ .script = .telugu, .text = "namaskAraM shrIkRShNa 12345", .opts = .{ .use_native_numerals = false } },
-        .{ .script = .brahmi, .text = "namaskAraH shaGkhaH k.A1 123", .opts = .{} },
-        .{ .script = .iast, .text = "namaskAraH AUM logoM kRShNa shh chh aiI .L 123", .opts = .{} },
-        .{ .script = .romanized, .text = "namaskAraH shh sh^ chh aiI .L 123", .opts = .{} },
+/// Types `text` key by key into a context, and into one that transliterates all of its input on every
+/// key (its checkpoints are reset before each key), and checks that every key gives the same.
+///
+/// `toggles(i)`: which options to change before key `i` (the native numerals, the inherent vowel)
+fn checkTypingParity(script: Script, text: []const u8, options: TypingContextOptions, toggles: anytype) !void {
+    var contexts: [2]TypingContext = @splat(.init(testing.allocator, script, options));
+    defer for (&contexts) |*ctx| ctx.deinit();
+    const resumed, const full = .{ &contexts[0], &contexts[1] };
+    var pos: usize = 0;
+    var i: usize = 0;
+    while (pos < text.len) : (i += 1) {
+        const key = Utf8.charAt(text, pos);
+        pos += Utf8.charLen(key);
+        const toggle_numerals, const toggle_inherent_vowel = toggles.at(i);
+        for (&contexts) |*ctx| {
+            if (toggle_numerals) ctx.updateUseNativeNumerals(!ctx.getUseNativeNumerals());
+            if (toggle_inherent_vowel) ctx.updateIncludeInherentVowel(!ctx.getIncludeInherentVowel());
+        }
+        full.checkpoints = .{};
+        const diff = try resumed.takeKeyInputChar(key);
+        const diff_full = try full.takeKeyInputChar(key);
+        errdefer std.debug.print("{s} key {d} of \"{s}\" {any}\n", .{ script.name(), i, text, options });
+        try testing.expectEqual(diff_full.to_delete_chars_count, diff.to_delete_chars_count);
+        try testing.expectEqualStrings(diff_full.diff_add_text, diff.diff_add_text);
+        try testing.expectEqual(diff_full.context_length, diff.context_length);
+        try testing.expectEqualStrings(full.curr_output.items, resumed.curr_output.items);
+        try testing.expectEqualStrings(full.curr_input.items, resumed.curr_input.items);
+    }
+}
+
+const Toggles = struct {
+    /// the native numerals before this key, the inherent vowel before this one
+    numerals: usize = std.math.maxInt(usize),
+    inherent_vowel: usize = std.math.maxInt(usize),
+    /// or both of them every few keys
+    often: bool = false,
+
+    fn at(t: Toggles, i: usize) struct { bool, bool } {
+        return .{ i == t.numerals or (t.often and i % 7 == 3), i == t.inherent_vowel or (t.often and i % 5 == 2) };
+    }
+};
+
+const option_combos = [_]TypingContextOptions{
+    .{},
+    .{ .include_inherent_vowel = true },
+    .{ .use_native_numerals = false },
+    .{ .use_native_numerals = false, .include_inherent_vowel = true },
+};
+
+fn allScripts() [scripts.count]Script {
+    var all: [scripts.count]Script = undefined;
+    for (&all, 0..) |*script, i| script.* = @fromBackingInt(@intCast(i));
+    return all;
+}
+
+test "checkpointed typing matches full re-transliteration on every key" {
+    const texts = [_][]const u8{
+        "namaskAraH kAUM k.h kqq kc k0 x #x ka\u{0069}\u{0304} k\u{0068}\u{0323} shhaShTha",
+        "kakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakaka",
+        "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+        "namaskAraM shrIkRShNa 12345 rAmaH sItA rRRi rR lRi",
+        "namaskAraH shaGkhaH k.A1 123 AUM jAUM logoM",
+        "namaskAraH AUM logoM kRShNa shh chh aiI .L 123 sh^ ~N ~a",
+        "saMskRRitamsaMskRRitamsaMskRRitamsaMskRRitamsaMskRRitamsaMskRRitamsaMskRRitam",
+        "kSh ksh kS ks k s h kaa kAA ka.a k.a a.a .. ... aa ii uu RR LL",
+        "ab abc kAUMx AUMa AU AUM kau kai k_ k' k'' k_' gu~ chchh chhh",
+        "jJN GY dny j~n ~n ~N Ng nG .n .m .h .N M H 0123456789",
     };
+    for (allScripts()) |script| for (texts) |text| {
+        for (option_combos) |options| try checkTypingParity(script, text, options, Toggles{});
+        try checkTypingParity(script, text, .{}, Toggles{ .often = true });
+    };
+}
 
-    for (cases) |tc| {
-        var ctx_cp: TypingContext = .init(gpa, tc.script, tc.opts);
-        defer ctx_cp.deinit();
-        var ctx_full: TypingContext = .init(gpa, tc.script, tc.opts);
-        defer ctx_full.deinit();
+test "checkpointed typing matches full re-transliteration on random keys" {
+    var prng: std.Random.DefaultPrng = .init(0xd1b5_4a32);
+    const random = prng.random();
+    // the marks change the letter before them
+    const others = [_][]const u8{ " ", "a", "k", "x", "1", "~", ".", "_", "'", "\u{0304}", "\u{0323}", "\u{0951}", "AUM", "é", "字" };
+    for (allScripts()) |script| {
+        const keys = decode.getTypingMap(decode.getScriptData(script)).map.entries;
+        for (option_combos) |options| for (0..100) |i| {
+            var buffer: [256]u8 = undefined;
+            var text: std.ArrayList(u8) = .initBuffer(&buffer);
+            for (0..random.intRangeAtMost(usize, 1, 12)) |_| {
+                const k = random.uintLessThan(usize, keys.len + 4 * others.len);
+                text.appendSliceAssumeCapacity(if (k < keys.len) keys[k].text else others[(k - keys.len) % others.len]);
+            }
+            try checkTypingParity(script, text.items, options, Toggles{ .often = i % 4 == 0 });
+        };
+    }
+}
 
-        var i: usize = 0;
-        while (i < tc.text.len) {
-            const d = helpers.decodeUnchecked(tc.text, i);
-            i += d.len;
-            // Force non-checkpointed path on `ctx_full` by resetting checkpoint before every key.
-            ctx_full.checkpoint = .{};
-            const d_cp = try ctx_cp.takeKeyInputChar(d.cp);
-            const d_full = try ctx_full.takeKeyInputChar(d.cp);
-            try testing.expectEqual(d_full.to_delete_chars_count, d_cp.to_delete_chars_count);
-            try testing.expectEqualStrings(d_full.diff_add_text, d_cp.diff_add_text);
-            try testing.expectEqual(d_full.context_length, d_cp.context_length);
-            try testing.expectEqualStrings(ctx_full.curr_output.items, ctx_cp.curr_output.items);
+test "checkpointed typing matches after an option change at any key" {
+    const texts = [_][]const u8{ "kcakcak kca1k", "k.k.ak.N k1k2 kkk", "namaskAraH kAUM k.h kqq", "shh sh^ chh aiI .L 123" };
+    for (allScripts()) |script| for (option_combos) |options| for (texts) |text| for (0..text.len) |at| {
+        try checkTypingParity(script, text, options, Toggles{ .numerals = at });
+        try checkTypingParity(script, text, options, Toggles{ .inherent_vowel = at });
+    };
+}
+
+/// Words of consonants and vowels, in the keys of Normal. (Without two vowels in a row: `aa` is a key
+/// for आ when typing.)
+fn appendRandomWord(random: std.Random, word: *std.ArrayList(u8), consonants: []const []const u8) void {
+    const starts = [_][]const u8{ "", "a", "AUM", "E" };
+    const vowels = [_][]const u8{ "", "", "a", "A", "i", "I", "u", "U", "R", "RR", "LR", "E", "ai", "O", "au", "aM", "aH", "AU", "AUM", "AUMM" };
+    word.appendSliceAssumeCapacity(starts[random.uintLessThan(usize, starts.len)]);
+    for (0..random.intRangeAtMost(usize, 1, 4)) |_| {
+        word.appendSliceAssumeCapacity(consonants[random.uintLessThan(usize, consonants.len)]);
+        word.appendSliceAssumeCapacity(vowels[random.uintLessThan(usize, vowels.len)]);
+    }
+}
+
+fn checkTypedText(text: []const u8, script: Script) !void {
+    const gpa = testing.allocator;
+    const typed = try emulateTyping(gpa, text, script, .{});
+    defer gpa.free(typed);
+    const expected = try @import("root.zig").transliterate(gpa, text, .normal, script, null);
+    defer gpa.free(expected);
+    errdefer std.debug.print("{s} \"{s}\"\n", .{ script.name(), text });
+    try testing.expectEqualStrings(expected, typed);
+}
+
+// Into the romanization schemes `lAUM` was typed as l + ॐ: the context is cleared after `l`, as no
+// longer key starts with it (#267)
+test "typed words match their transliteration" {
+    const consonants = decode.getScriptData(.normal).krama_texts[52..101];
+    var prng: std.Random.DefaultPrng = .init(0x1234);
+    for (allScripts()) |script| {
+        var buffer: [256]u8 = undefined;
+        for (consonants) |consonant| for ([_][]const u8{ "AUM", "AUMM", "AU", "aM" }) |vowel| {
+            try checkTypedText(try std.fmt.bufPrint(&buffer, "{s}{s}", .{ consonant, vowel }), script);
+        };
+        for (0..300) |_| {
+            var text: std.ArrayList(u8) = .initBuffer(&buffer);
+            appendRandomWord(prng.random(), &text, consonants);
+            text.appendAssumeCapacity(' ');
+            appendRandomWord(prng.random(), &text, consonants);
+            try checkTypedText(text.items, script);
         }
     }
+}
+
+test "a cleared context is not inside a word: the caret may be somewhere else" {
+    for ([_]struct { bool, []const u8 }{ .{ false, "M" }, .{ true, "OM" } }) |case| {
+        var ctx: TypingContext = .init(testing.allocator, .harvard_kyoto, .{});
+        defer ctx.deinit();
+        _ = try ctx.takeKeyInputChar('l');
+        if (case[0]) ctx.clearContext();
+        _ = try ctx.takeKeyInputChar('A');
+        _ = try ctx.takeKeyInputChar('U');
+        try testing.expectEqualStrings(case[1], (try ctx.takeKeyInputChar('M')).diff_add_text);
+    }
+}
+
+test "the deleted characters in UTF-16 units" {
+    var ctx: TypingContext = .init(testing.allocator, .brahmi, .{});
+    defer ctx.deinit();
+    _ = try ctx.takeKeyInputCharUtf16('k', null);
+    // (the halant, a surrogate pair)
+    try testing.expectEqual(2, (try ctx.takeKeyInputCharUtf16('a', null)).to_delete_chars_count);
+    _ = try ctx.takeKeyInputChar('k');
+    try testing.expectEqual(1, (try ctx.takeKeyInputChar('a')).to_delete_chars_count);
 }
 
 test "empty key does not change the context" {
@@ -738,32 +676,30 @@ test "auto clear after the idle time" {
     try testing.expectEqualStrings("अ", d2.diff_add_text);
 }
 
-test "long context is committed" {
-    const gpa = testing.allocator;
-    const text = "kakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakakaka";
-    const out = try emulateTyping(gpa, text, .devanagari, .{});
-    defer gpa.free(out);
-    const direct = try @import("root.zig").transliterate(gpa, text, .normal, .devanagari, null);
-    defer gpa.free(direct);
-    try testing.expectEqualStrings(direct, out);
-}
-
-test "the diff is by codepoint" {
-    var ctx: TypingContext = .init(testing.allocator, .devanagari, .{});
-    defer ctx.deinit();
-    try ctx.curr_output.appendSlice(testing.allocator, "कक");
-    try ctx.spare.appendSlice(testing.allocator, "कख");
-    const prev = ctx.curr_output.items;
-    const output = ctx.spare.items;
-    var common = helpers.commonPrefixBytes(prev, output);
-    while (common > 0 and common < prev.len and prev[common] & 0xC0 == 0x80) common -= 1;
-    try testing.expectEqual("क".len, common);
-    const text = "kakhagaghaGa chaChajajhaJa TaThaDaDhaNa tathadadhana pa pha ba bha ma kSha j~ja shrI";
-    const typed = try emulateTyping(testing.allocator, text, .devanagari, .{});
-    defer testing.allocator.free(typed);
-    const direct = try @import("root.zig").transliterate(testing.allocator, text, .normal, .devanagari, null);
-    defer testing.allocator.free(direct);
-    try testing.expectEqualStrings(direct, typed);
+test "a long text without a context break is committed" {
+    // (with the inherent vowel, the head of a run of consonants on its own lost its last halant)
+    for ([_]struct { []const u8, []const u8, []const u8, bool }{
+        .{ "ka", "क", "क", false },
+        .{ "k", "क्", "क", true },
+    }) |case| {
+        var ctx: TypingContext = .init(testing.allocator, .devanagari, .{ .include_inherent_vowel = case[3] });
+        defer ctx.deinit();
+        var result: std.ArrayList(u8) = .empty;
+        defer result.deinit(testing.allocator);
+        const count = 2000;
+        for (0..count) |_| for (case[0]) |key| {
+            const diff = try ctx.takeKeyInputChar(key);
+            truncateLastChars(&result, diff.to_delete_chars_count);
+            try result.appendSlice(testing.allocator, diff.diff_add_text);
+            try testing.expect(ctx.curr_input.items.len <= context_trim_length);
+        };
+        var rest: []const u8 = result.items;
+        for (0..count - 1) |_| {
+            try testing.expect(std.mem.startsWith(u8, rest, case[1]));
+            rest = rest[case[1].len..];
+        }
+        try testing.expectEqualStrings(case[2], rest);
+    }
 }
 
 test "invalid input is an error and changes nothing" {
@@ -795,8 +731,8 @@ test "a key that failed (out of memory) can be given again" {
         var result: std.ArrayList(u8) = .empty;
         defer result.deinit(testing.allocator);
         var i: usize = 0;
-        while (i < text.len) : (i += helpers.seqLen(text[i])) {
-            const ch = helpers.decodeAt(text[i..]);
+        while (i < text.len) : (i += 1) {
+            const ch = text[i];
             const diff = ctx.takeKeyInputChar(ch) catch |err| switch (err) {
                 error.OutOfMemory => retry: {
                     failing.fail_index = std.math.maxInt(usize);
@@ -856,4 +792,29 @@ test "typing data map" {
     } else return error.TestExpectedKa;
     try testing.expectEqual(.vyanjana, ka.list_type);
     try testing.expect(containsStr(ka.mappings, "k"));
+}
+
+test "typing data map shows the keys read from the Normal krama" {
+    var m = try getScriptTypingDataMap(testing.allocator, .devanagari);
+    defer m.deinit();
+    for ([_]struct { []const u8, []const []const u8 }{
+        .{ "म", &.{"m"} },
+        .{ "ङ", &.{"G"} },
+        .{ "ः", &.{"H"} },
+        .{ "श", &.{"sh"} },
+        .{ "व", &.{ "v", "w" } },
+        .{ "०", &.{ "0", ".0" } },
+        .{ "\u{095f}", &.{"yz"} },
+        .{ "ऍ", &.{"aiI"} },
+        .{ "ै", &.{".ai"} },
+        .{ "क्ष", &.{"x"} },
+    }) |case| {
+        const item = for (m.common_krama_map) |item| {
+            if (std.mem.eql(u8, item.text, case[0])) break item;
+        } else return error.NoItem;
+        for (case[1]) |key| try testing.expect(containsStr(item.mappings, key));
+    }
+    for ([_][]const TypingDataMapItem{ m.common_krama_map, m.script_specific_krama_map }) |items| {
+        for (items) |item| try testing.expect(item.text.len != 0 and item.mappings.len != 0);
+    }
 }

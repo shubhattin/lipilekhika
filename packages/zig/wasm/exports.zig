@@ -1,86 +1,56 @@
-//! The WebAssembly build of the package (`zig build wasm`): a minimal C ABI over `lipilekhika`,
-//! with no generated JS glue.
+//! The WebAssembly build of the package (`zig build wasm`): a minimal C ABI over `lipilekhika`, with
+//! no generated JS glue. The texts go through two buffers in the linear memory, in UTF-16 like the
+//! strings of JS: nothing is converted. See `lipi.mjs` for the other side.
 //!
-//! Fast path (zero per-call malloc/free, single WASM crossing per transliteration):
-//! 1. Call `lipi_in_buf(min_cap)` once to get/grow the reusable input scratch buffer.
-//! 2. Encode UTF-8 input into it with `TextEncoder.encodeInto`.
-//! 3. Call `lipi_transliterate_buf(len, from_id, to_id, options, has_options)`.
-//! 4. Read the output pointer from linear memory at `lipi_result_ptr_addr()` and decode `n` bytes.
-//!
-//! Classic pointer ABI (`lipi_alloc`, `lipi_free`, `lipi_transliterate`, `lipi_result_ptr`) is
-//! also exported for arbitrary C-ABI callers.
+//! 1. `lipi_input(size)` once, to get a buffer for texts of up to `size` units (it can be asked for a
+//!    larger one later)
+//! 2. write the text there, then `lipi_transliterate(length, from_id, to_id, options)`
+//! 3. the result is at the address which is at `lipi_output_address()`, until the next call
 
 const std = @import("std");
 const lipi = @import("lipilekhika");
 
 const gpa = std.heap.wasm_allocator;
 
-var transliterator: lipi.Transliterator = .{ .gpa = gpa };
-var scratch_in: std.ArrayList(u8) = .empty;
-var result_ptr_word: u32 = 0;
+var transliterator: lipi.TransliteratorUtf16 = .init(gpa);
+var input: []u16 = &.{};
+var output: [*]const u16 = undefined;
 
-/// Returns the fixed linear-memory address holding the `u32` pointer to the latest result.
-export fn lipi_result_ptr_addr() *const u32 {
-    return &result_ptr_word;
+/// The address of the pointer to the output of the last call. It is always the same.
+export fn lipi_output_address() *const [*]const u16 {
+    return &output;
 }
 
-/// Ensures the reusable input scratch buffer has at least `min_cap` bytes and returns its pointer,
-/// or `null` on out-of-memory.
-export fn lipi_in_buf(min_cap: usize) ?[*]u8 {
-    if (scratch_in.capacity < min_cap) {
-        scratch_in.ensureTotalCapacity(gpa, min_cap) catch return null;
-    }
-    return scratch_in.items.ptr;
+/// Makes the input buffer `size` units long. Returns its address, `null` if there is no memory (there
+/// is no buffer then).
+export fn lipi_input(size: usize) ?[*]u16 {
+    // (the old one is freed first, nothing is kept of it)
+    gpa.free(input);
+    input = &.{};
+    input = gpa.alloc(u16, size) catch return null;
+    return input.ptr;
 }
 
-/// `len` bytes for the caller (the input), or null. Free them with `lipi_free`.
-export fn lipi_alloc(len: usize) ?[*]u8 {
-    const s = gpa.alloc(u8, len) catch return null;
-    return s.ptr;
-}
-
-export fn lipi_free(ptr: [*]u8, len: usize) void {
-    gpa.free(ptr[0..len]);
-}
-
-/// Validates and initializes the embedded `lipi_data.bin` now (else on the first call).
-export fn lipi_preload() void {
-    lipi.preloadScriptData();
-}
-
-fn runTransliterate(input: []const u8, from_id: u32, to_id: u32, options: u32, has_options: u32) i32 {
-    const from = lipi.Script.fromId(std.math.cast(u8, from_id) orelse return -3) orelse return -3;
-    const to = lipi.Script.fromId(std.math.cast(u8, to_id) orelse return -3) orelse return -3;
-    var opts: ?lipi.CustomOptions = null;
-    if (has_options != 0) {
-        var o: lipi.CustomOptions = .{};
-        for (0..lipi.CustomOptions.keys.len) |i| {
-            o.set(@fromBackingInt(@intCast(i)), options & (@as(u32, 1) << @intCast(i)) != 0);
-        }
-        opts = o;
-    }
-    const out = transliterator.transliterate(input, from, to, opts) catch |err| return switch (err) {
-        error.OutOfMemory => -1,
-        error.InvalidUtf8 => -2,
-        error.InputTooLong => -4,
+/// Transliterates the first `length` units of the input buffer.
+///
+/// - `from_id`, `to_id`: script ids of `script_list.json`
+/// - `options`: bit `i` is the custom option `i` of `custom_options.json`
+///
+/// Returns the length of the output, or a negative number: -1 out of memory, -2 unknown script id or
+/// `length`
+export fn lipi_transliterate(length: usize, from_id: u32, to_id: u32, options: u32) i32 {
+    const from = scriptOf(from_id) orelse return -2;
+    const to = scriptOf(to_id) orelse return -2;
+    if (length > input.len) return -2;
+    var enabled: lipi.CustomOptions = .{};
+    if (options != 0) for (0..lipi.CustomOptions.keys.len) |i| {
+        enabled.set(@fromBackingInt(@intCast(i)), options >> @intCast(i) & 1 != 0);
     };
-    result_ptr_word = @intCast(@intFromPtr(out.ptr));
-    return @intCast(out.len);
+    const text = transliterator.transliterate(input[0..length], from, to, if (options != 0) enabled else null) catch return -1;
+    output = text.ptr;
+    return @intCast(text.len);
 }
 
-/// Transliterates `len` bytes from the reusable input scratch buffer (`lipi_in_buf`).
-/// Stores the output pointer at `lipi_result_ptr_addr()` and returns byte length, or negative error:
-/// -1 out of memory, -2 invalid UTF-8, -3 unknown script id, -4 input too long / out of bounds.
-export fn lipi_transliterate_buf(len: usize, from_id: u32, to_id: u32, options: u32, has_options: u32) i32 {
-    if (len > scratch_in.capacity) return -4;
-    return runTransliterate(scratch_in.items.ptr[0..len], from_id, to_id, options, has_options);
-}
-
-/// Transliterates `len` bytes at `ptr` from `from_id` to `to_id`.
-export fn lipi_transliterate(ptr: [*]const u8, len: usize, from_id: u32, to_id: u32, options: u32, has_options: u32) i32 {
-    return runTransliterate(ptr[0..len], from_id, to_id, options, has_options);
-}
-
-export fn lipi_result_ptr() u32 {
-    return result_ptr_word;
+fn scriptOf(id: u32) ?lipi.Script {
+    return lipi.Script.fromId(std.math.cast(u8, id) orelse return null);
 }

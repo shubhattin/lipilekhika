@@ -18,6 +18,20 @@ const HardenedAllocator = std.heap.DebugAllocator(.{
     .thread_safe = true,
 });
 
+/// Pages which are never moved. (`never_unmap` counts on an address not being used again, but when a
+/// large allocation is moved by `remap` its old pages are unmapped, and a later one can get them:
+/// `DebugAllocator` then fails an assertion of its own.) The old memory of a list that grew also
+/// stays poisoned this way.
+const unmovable_pages: Allocator = .{
+    .ptr = std.heap.page_allocator.ptr,
+    .vtable = &.{
+        .alloc = std.heap.page_allocator.vtable.alloc,
+        .resize = std.heap.page_allocator.vtable.resize,
+        .remap = Allocator.noRemap,
+        .free = std.heap.page_allocator.vtable.free,
+    },
+};
+
 fn repeatText(gpa: Allocator, unit: []const u8, count: usize) ![]u8 {
     const out = try gpa.alloc(u8, unit.len * count);
     for (0..count) |i| {
@@ -27,12 +41,12 @@ fn repeatText(gpa: Allocator, unit: []const u8, count: usize) ![]u8 {
 }
 
 test "hardened DebugAllocator: large (>16 KB) stack-to-heap spillover across all paths" {
-    var dba: HardenedAllocator = .init;
+    var dba: HardenedAllocator = .{ .backing_allocator = unmovable_pages };
     defer std.debug.assert(dba.deinit() == .ok);
     const gpa = dba.allocator();
 
-    // Inputs large enough to exceed one_shot_stack_bytes (4 KB) and emulate_typing_stack_bytes (6 KB),
-    // exercising `FastOut` stack->heap promotion and `BufferFirstAllocator` heap fallback.
+    // Inputs larger than the buffers on the stack (4 KB for a text, 6 KB for typing): the output moves
+    // to the heap.
     const dev_big = try repeatText(gpa, "नमस्कारः श्रीकृष्णः क्षत्रियः १२३ ", 400);
     defer gpa.free(dev_big);
     const nor_big = try repeatText(gpa, "namaskAraH shrIkRShNaH kShatriyaH 123 ", 500);
@@ -42,7 +56,7 @@ test "hardened DebugAllocator: large (>16 KB) stack-to-heap spillover across all
     const taext_big = try repeatText(gpa, "க்²ரு॑² கௌ⁴ம் ல்ரி² 123 ", 350);
     defer gpa.free(taext_big);
 
-    // 1. One-shot `transliterate` across all 4 fast paths + Tamil-Extended + custom options
+    // 1. `transliterate` between every type of scripts, with Tamil-Extended and custom options
     const Cases = [_]struct { []const u8, lipi.Script, lipi.Script, ?lipi.CustomOptions }{
         .{ dev_big, .devanagari, .telugu, null },
         .{ dev_big, .devanagari, .brahmi, null },
@@ -66,6 +80,14 @@ test "hardened DebugAllocator: large (>16 KB) stack-to-heap spillover across all
 
         const borrowed = try reused.transliterate(c[0], c[1], c[2], c[3]);
         try testing.expectEqualStrings(owned, borrowed);
+
+        const units = try std.unicode.utf8ToUtf16LeAlloc(gpa, c[0]);
+        defer gpa.free(units);
+        const utf16 = try lipi.transliterateUtf16(gpa, units, c[1], c[2], c[3]);
+        defer gpa.free(utf16);
+        const utf8 = try std.unicode.utf16LeToUtf8Alloc(gpa, utf16);
+        defer gpa.free(utf8);
+        try testing.expectEqualStrings(owned, utf8);
     }
 
     // 2. Large `emulateTyping` spillover (>6 KB output)
@@ -81,7 +103,7 @@ test "hardened DebugAllocator: large (>16 KB) stack-to-heap spillover across all
 }
 
 test "OOM fault injection on stack-to-heap spillover and Transliterator recovery" {
-    var dba: HardenedAllocator = .init;
+    var dba: HardenedAllocator = .{ .backing_allocator = unmovable_pages };
     defer std.debug.assert(dba.deinit() == .ok);
     const backing = dba.allocator();
 
@@ -95,7 +117,7 @@ test "OOM fault injection on stack-to-heap spillover and Transliterator recovery
 
     try testing.checkAllAllocationFailures(backing, struct {
         fn run(gpa: Allocator, dev: []const u8, nor: []const u8, iast: []const u8) !void {
-            // One-shot fast paths spilling past the 4 KB stack buffer
+            // Outputs larger than the 4 KB buffer on the stack
             const a = try lipi.transliterate(gpa, dev, .devanagari, .telugu, null);
             gpa.free(a);
             const b = try lipi.transliterate(gpa, nor, .normal, .devanagari, null);
@@ -104,7 +126,7 @@ test "OOM fault injection on stack-to-heap spillover and Transliterator recovery
             gpa.free(c);
             const d = try lipi.transliterate(gpa, iast, .iast, .slp1, null);
             gpa.free(d);
-            // Generic path with custom rules (input & output replace + piece tracking)
+            // Custom rules (the start of each text written is kept)
             const e = try lipi.transliterate(gpa, "रञ्जितरङ्ग", .devanagari, .normal, .{
                 .all_to_normal_replace_pancham_varga_varna_with_n = true,
                 .all_to_normal_replace_avagraha_with_a = true,
@@ -125,7 +147,7 @@ test "OOM fault injection on stack-to-heap spillover and Transliterator recovery
 }
 
 test "Transliterator remains valid and leak-free after OOM and invalid UTF-8" {
-    var dba: HardenedAllocator = .init;
+    var dba: HardenedAllocator = .{ .backing_allocator = unmovable_pages };
     defer std.debug.assert(dba.deinit() == .ok);
     const backing = dba.allocator();
 
@@ -155,7 +177,7 @@ test "Transliterator remains valid and leak-free after OOM and invalid UTF-8" {
 }
 
 test "TypingContext OOM recovery across Brahmic, Other, Tamil-Extended, and option changes" {
-    var dba: HardenedAllocator = .init;
+    var dba: HardenedAllocator = .{ .backing_allocator = unmovable_pages };
     defer std.debug.assert(dba.deinit() == .ok);
     const backing = dba.allocator();
 
@@ -204,7 +226,7 @@ test "TypingContext OOM recovery across Brahmic, Other, Tamil-Extended, and opti
 }
 
 test "TypingContext option toggles mid-word stay consistent with checkpoint invalidation" {
-    var dba: HardenedAllocator = .init;
+    var dba: HardenedAllocator = .{ .backing_allocator = unmovable_pages };
     defer std.debug.assert(dba.deinit() == .ok);
     const gpa = dba.allocator();
 
@@ -225,7 +247,7 @@ test "TypingContext option toggles mid-word stay consistent with checkpoint inva
 }
 
 test "concurrent multi-threaded stress test under thread-safe hardened DebugAllocator" {
-    var dba: HardenedAllocator = .init;
+    var dba: HardenedAllocator = .{ .backing_allocator = unmovable_pages };
     defer std.debug.assert(dba.deinit() == .ok);
     const gpa = dba.allocator();
 
@@ -281,7 +303,7 @@ test "concurrent multi-threaded stress test under thread-safe hardened DebugAllo
 }
 
 test "invalid UTF-8 boundary cases never read out of bounds or leak" {
-    var dba: HardenedAllocator = .init;
+    var dba: HardenedAllocator = .{ .backing_allocator = unmovable_pages };
     defer std.debug.assert(dba.deinit() == .ok);
     const gpa = dba.allocator();
 

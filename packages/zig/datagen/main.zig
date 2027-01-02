@@ -5,7 +5,7 @@
 //! - `src/generated/scripts.zig` (committed): the `Script` enum and the script / language / alias lists
 //! - `src/generated/custom_options.zig` (committed): the `CustomOptions` struct and its keys
 //!
-//! `src/generated/lipi_data.bin` is written directly by `bun run make-script-data`.
+//! `src/generated/script_data.txt` is written directly by `bun run make-script-data`.
 //!
 //! A file is only rewritten when its content changes. With `--check` nothing is written: it
 //! fails (exit code 1) when a committed file is out of date.
