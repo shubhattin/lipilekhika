@@ -1,0 +1,98 @@
+name: Release C Package
+
+# C has no central registry: a release has the two ways to get the library as files,
+# - lipilekhika-c-v<version>.tar.gz: the CMake package (`FetchContent`, or build and install it)
+# - lipilekhika-c-v<version>-files.zip: lipilekhika.c, lipilekhika.h and lipilekhika.hpp to add to a project
+
+on:
+  push:
+    tags:
+      - "c-lib@v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to attach the files to (e.g. c-lib@v1.2.3); for a dry run it does not have to exist"
+        required: true
+      dry_run:
+        description: "Dry run: run the whole workflow (tests, files, checks), but upload nothing"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write # Required for uploading to releases
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+
+      # the release has the committed generated files: they must be current
+      - name: Generate Test Data and Script Data
+        run: |
+          bun install --frozen-lockfile --filter './' --filter '@lipilekhika/script-data'
+          bun run gen:test-data
+          bun run make-script-data
+      - name: Verify Generated Files Are Current
+        run: git diff --exit-code -- packages/c/src/generated packages/c/include/lipilekhika_ids.h
+
+      - name: Verify tag matches version
+        id: version
+        env:
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          VERSION=$(sed -nE 's/#define LIPI_VERSION "(.+)"/\1/p' packages/c/include/lipilekhika.h)
+          if [[ "$TAG" != "c-lib@v$VERSION" ]]; then
+            echo "Tag ($TAG) does not match LIPI_VERSION as c-lib@v$VERSION. Aborting."
+            exit 1
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "TAG=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Test
+        working-directory: packages/c
+        run: |
+          cmake -B build/release -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/release --parallel
+          ctest --test-dir build/release --output-on-failure --parallel 4
+          ./scripts/check_install.sh build/release
+
+      # (fixed order, owner and time, so the same commit gives the same bytes)
+      - name: Pack
+        working-directory: packages/c
+        env:
+          NAME: lipilekhika-c-v${{ steps.version.outputs.VERSION }}
+        run: |
+          mkdir -p build/out
+          tar --sort=name --owner=0 --group=0 --numeric-owner --mtime='2000-01-01 00:00:00Z' \
+            --transform "s,^,$NAME/," -cf - \
+            CMakeLists.txt cmake include src LICENCE README.md CHANGELOG.md | gzip -9 -n > "build/out/$NAME.tar.gz"
+          bun scripts/amalgamate.ts "build/$NAME-files"
+          (cd build && zip -r "out/$NAME-files.zip" "$NAME-files")
+          ls -l build/out
+
+      # the tarball the way a user gets it (it has no tests, and needs no Bun or C++ compiler)
+      - name: Build from the tarball
+        working-directory: packages/c/build
+        run: |
+          mkdir unpacked
+          tar -xzf out/*.tar.gz -C unpacked --strip-components=1
+          cmake -S unpacked -B unpacked/build
+          cmake --build unpacked/build
+
+      - name: Upload as artifact (dry run)
+        if: ${{ inputs.dry_run }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: lipilekhika-c
+          path: packages/c/build/out/*
+          retention-days: 7
+
+      - name: Upload to release
+        if: ${{ !inputs.dry_run }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.TAG }}
+        run: gh release upload "$TAG" packages/c/build/out/* --clobber

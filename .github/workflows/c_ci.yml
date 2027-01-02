@@ -1,0 +1,137 @@
+name: C Package CI
+
+on:
+  push:
+    paths:
+      - "packages/c/**"
+      - "lipi_script_data/**"
+      - "package.json"
+      - "bun.lock"
+      - "bunfig.toml"
+      - "test_data/**"
+      - "scripts/**"
+      - ".github/workflows/c_ci.yml"
+  workflow_dispatch:
+
+# a newer push to the same branch cancels the run still in progress
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # every compiler: GCC, Clang, Apple Clang and MSVC. The memory tests (an allocator that finds bad
+  # accesses, `tests/guard_alloc.h`) are in all of them.
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, cc: gcc, cxx: g++ }
+          - { os: ubuntu-latest, cc: clang, cxx: clang++ }
+          - { os: ubuntu-24.04-arm, cc: gcc, cxx: g++ }
+          - { os: macos-latest, cc: clang, cxx: clang++ }
+          - { os: windows-latest }
+    runs-on: ${{ matrix.os }}
+    env:
+      CC: ${{ matrix.cc }}
+      CXX: ${{ matrix.cxx }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+      - name: Generate Test Data
+        run: |
+          bun install --frozen-lockfile --filter './'
+          bun run gen:test-data
+      - name: Build
+        working-directory: packages/c
+        run: |
+          if [[ -z "$CC" ]]; then unset CC CXX; fi
+          cmake -B build/ci -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/ci --config Release --parallel
+      - name: Test
+        working-directory: packages/c
+        run: ctest --test-dir build/ci -C Release --output-on-failure --parallel 4
+      # the library as another project uses it: installed (`find_package`), and as the two files of
+      # the release
+      - name: Install and use it
+        if: runner.os != 'Windows'
+        working-directory: packages/c
+        run: ./scripts/check_install.sh build/ci
+
+  # memory errors, undefined behaviour, data races, reads of memory that was not written, and random
+  # input
+  sanitizers:
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [asan, tsan, msan]
+    runs-on: ubuntu-latest
+    env:
+      CC: clang
+      CXX: clang++
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+      - name: Generate Test Data
+        run: |
+          bun install --frozen-lockfile --filter './'
+          bun run gen:test-data
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Test
+        working-directory: packages/c
+        run: |
+          cmake --preset ${{ matrix.preset }}
+          cmake --build --preset ${{ matrix.preset }}
+          ctest --preset ${{ matrix.preset }}
+
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Fuzz for a minute
+        working-directory: packages/c
+        run: |
+          cmake --preset fuzz
+          cmake --build --preset fuzz
+          ./build/fuzz/lipi_fuzz -max_total_time=60 -max_len=300
+
+  wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Generate Test Data
+        run: |
+          bun install --frozen-lockfile --filter './'
+          bun run gen:test-data
+      - name: Build and check every case
+        working-directory: packages/c
+        run: |
+          ./wasm/build.sh
+          bun scripts/gen_test_cases.ts build/cases
+          bun wasm/compare.mjs
+
+  format-and-generated-files:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+      - uses: astral-sh/setup-uv@v7
+      - name: Format
+        run: packages/c/scripts/format.sh --check
+      # (the Rust and Go steps only warn here without Cargo and Go)
+      - name: Generate Script Data
+        run: |
+          bun install --frozen-lockfile --filter './' --filter '@lipilekhika/script-data'
+          bun run make-script-data
+      - name: Verify Generated Files Are Current
+        run: git diff --exit-code -- packages/c/src/generated packages/c/include/lipilekhika_ids.h

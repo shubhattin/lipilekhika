@@ -37,6 +37,8 @@ Get them all from **[lipilekhika.in/download](https://lipilekhika.in/download/)*
 
 - **Go** - [`github.com/shubhattin/lipilekhika/packages/go/lipilekhika`](https://pkg.go.dev/github.com/shubhattin/lipilekhika/packages/go/lipilekhika) · [Package README](./packages/go/lipilekhika/README.md) · [Docs](https://lipilekhika.in/getting-started/go)
 
+- **C / C++** _(in development)_ - one C file with no dependencies, and a C++ header · [Package README](./packages/c/README.md) · [Docs](https://lipilekhika.in/getting-started/c)
+
 ## 🚀 Quick Start
 
 **Web App**: [lipilekhika.in/app](https://lipilekhika.in/app) - Try it instantly in your browser

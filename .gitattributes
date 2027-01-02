@@ -4,5 +4,7 @@
 packages/rust/src/generated/*.bin binary
 packages/go/lipilekhika/data/*.bin binary
 packages/go/lipilekhika/internal/scriptdata/script_list_gen.go linguist-generated
+packages/c/src/generated/*.h linguist-generated
+packages/c/include/lipilekhika_ids.h linguist-generated
 packages/rust/src/scripts.rs linguist-generated
 packages/rust/src/custom_options.rs linguist-generated

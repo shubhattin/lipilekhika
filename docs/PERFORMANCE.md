@@ -184,6 +184,32 @@ What makes them fast (in brackets what each gave when it was added):
 
 The strings of JavaScript, Java and Dart are UTF-16. Converting a text to UTF-8 for the engine and the result back took longer than transliterating it. The Rust engine is generic over an `Encoding` (`encoding.rs`): how a character is read, and what a krama text looks like. `transliterate` is the UTF-8 copy of them, `transliterate_utf16` the UTF-16 one, and a program only contains the ones it calls. The WASM, N-API, Python, Kotlin and Dart bindings all use UTF-16.
 
+### What the C Engine Does Differently
+
+The C package ([`engine.h`](../packages/c/src/engine.h)) has the design and the tables of the Rust crate: each krama is stored twice (on its own, and with what a vyanjana before it still needs), and one test per character tells if the loop can go on ([#274](https://github.com/shubhattin/lipilekhika/pull/274)). What is its own:
+
+- The loop is compiled for each of the four pairs of script types. An `other` script has no block, its loop does not look for one.
+- The bits which say that three bytes are a character of the script's block are all that make them valid UTF-8: the input is checked at no cost (Rust gets a checked `&str`).
+- What is only called once per script is marked `cold`, and is never called on the usual path: GCC takes all code after such a call for cold as well, and makes it small instead of fast (the general step took twice as long).
+
+Measured one after the other on one core (`taskset`), `-O3`, the mean of 200 passes ([`bench.c`](../packages/c/bench/bench.c)), two runs. Rust is criterion in the same session:
+
+| | Transliteration | UTF-16 | Typing (`Normal → others`) |
+|---|---:|---:|---:|
+| **C** (Clang 23) | 4.3–4.4 ms | 3.5 ms | 20.6–20.9 ms |
+| **C** (GCC 16) | 4.5–4.6 ms | 3.4–3.5 ms | 19.4–19.9 ms |
+| Rust | 4.6 ms | | 21.4–22.7 ms |
+
+As WebAssembly, each build called in the same way from Node.js over all cases ([`compare.mjs`](../packages/c/wasm/compare.mjs)). The same source compiled as C++ gives the same result:
+
+| | Raw | Gzip | Brotli | Node.js (median) | Bun (median) |
+|---|---:|---:|---:|---:|---:|
+| **C** (`zig cc -Os` + `wasm-opt -O3`) | 46 KB | 21 KB | 18 KB | 8.1 ms | 6.7 ms |
+| **C++** | 46 KB | 22 KB | 18 KB | 7.9 ms | 6.8 ms |
+| Rust (`gen_wasm.sh`) | 59 KB | 26 KB | 22 KB | 7.6 ms | 6.5 ms |
+
+(Without the lookups of the names and options of the npm package, so the times are lower than the ones of the WASM rows above. `-O2` makes the C build 2% faster and 8 KB larger.)
+
 ### Incremental Typing
 
 Typing used to transliterate the whole pending word again on every key, so a word of `n` keys cost `O(n²)`. The typing context now saves two checkpoints `(input position, output length, context)`, before the last token and after it, so each key costs about the same whatever the word length: it resumes after the last token, or before it if the key can continue it (the map tells that: `h` after `k`). The diff against the previous output compares 8 bytes at a time in Rust (`u64` XOR + `trailing_zeros`), and `emulate_typing` borrows the added text instead of allocating a `String` per key. This took Rust typing from `57.3 ms` to `25.6 ms` (**−55%**), and every binding with it (Kotlin `154 → 119 ms`, Python `168 → 136 ms`, N-API Node `166 → 143 ms`). It was a large part of `344 → 148 ms` in JS and of `132 → 53 ms` in Go. Tests check every key of the corpus and of random texts against a full re-transliteration, including option changes mid-word.

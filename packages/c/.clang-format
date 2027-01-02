@@ -1,0 +1,11 @@
+BasedOnStyle: Google
+ColumnLimit: 100
+DerivePointerAlignment: false
+PointerAlignment: Right
+AllowShortFunctionsOnASingleLine: All
+AllowShortCaseLabelsOnASingleLine: true
+SortIncludes: Never
+IncludeBlocks: Preserve
+InsertNewlineAtEOF: true
+SpacesBeforeTrailingComments: 1
+ReflowComments: false

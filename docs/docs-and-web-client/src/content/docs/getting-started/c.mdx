@@ -1,0 +1,132 @@
+---
+title: C and C++
+description: Lipi Lekhika usage in C and C++
+sidebar:
+  order: 7
+---
+
+import { LinkCard } from '@astrojs/starlight/components';
+import { Aside } from '@astrojs/starlight/components';
+
+Lipi Lekhika is available as a C11 library with no dependencies, and a C++17 API in one header over it.
+
+<Aside type="note">The C package is in development, its first release is not out yet.</Aside>
+
+## Installation
+
+Each [release](https://github.com/shubhattin/lipilekhika/releases) (`c-lib@v<version>`) has two files:
+
+- `lipilekhika-c-v<version>-files.zip` — add `lipilekhika.c` and `lipilekhika.h` (and `lipilekhika.hpp` for C++) to your project. There is nothing else to set up.
+- `lipilekhika-c-v<version>.tar.gz` — the CMake package:
+
+```cmake
+include(FetchContent)
+FetchContent_Declare(lipilekhika URL https://github.com/shubhattin/lipilekhika/releases/download/c-lib%40v0.1.0/lipilekhika-c-v0.1.0.tar.gz)
+FetchContent_MakeAvailable(lipilekhika)
+target_link_libraries(my_app PRIVATE lipilekhika::lipilekhika)
+```
+
+It can also be installed with `cmake --install`, and then found with `find_package(lipilekhika)` or `pkg-config`.
+
+## Basic Usage
+
+```c
+#include <lipilekhika.h>
+#include <stdio.h>
+
+int main(void) {
+  lipi_buffer out = {0};
+  lipi_status status = lipi_transliterate("na jAyatE mriyatE vA", LIPI_NUL_TERMINATED,
+                                          LIPI_SCRIPT_NORMAL, LIPI_SCRIPT_DEVANAGARI, 0, &out);
+  if (status != LIPI_OK) {
+    fprintf(stderr, "%s\n", lipi_status_message(status));
+    return 1;
+  }
+  puts(out.data); // न जायते म्रियते वा
+  lipi_buffer_free(&out);
+}
+```
+
+- The length of the text is in bytes, or `LIPI_NUL_TERMINATED`.
+- A `lipi_buffer` starts as `{0}`. Give the same one to many calls: its memory is used again.
+- `lipi_transliterate_utf16` reads and writes UTF-16 directly, for Windows, Qt, ICU and the like.
+- `lipi_script_from_name("hindi")` gives the script of a name, language or alias, `LIPI_SCRIPT_NONE` if there is none.
+
+In C++:
+
+```cpp
+#include <lipilekhika.hpp>
+
+std::string text =
+    lipilekhika::transliterate("namaste", LIPI_SCRIPT_NORMAL, LIPI_SCRIPT_DEVANAGARI);
+```
+
+A `std::u16string_view` gives a `std::u16string`. Errors are thrown as `lipilekhika::Error`.
+
+### Custom Transliteration Options
+
+The options are flags, combined with `|`:
+
+```c
+lipi_transliterate("गङ्गा", LIPI_NUL_TERMINATED, LIPI_SCRIPT_DEVANAGARI, LIPI_SCRIPT_GUJARATI,
+                   LIPI_OPT_BRAHMIC_TO_BRAHMIC_REPLACE_PANCHAM_VARGA_VARNA_WITH_ANUSVARA, &out);
+puts(out.data); // ગંગા
+```
+
+`lipi_option_from_key` gives the flag of a key as it is in the other languages, and `lipi_options_for` the options of a pair of scripts.
+
+<LinkCard
+  title="Custom Transliteration Options"
+  href="/reference/custom_trans_options"
+  description="List of available transliteration option keys"
+/>
+<LinkCard
+  title="Supported Scripts and Languages"
+  href="/reference/supported_scripts"
+  description="Complete script/language list and aliases"
+/>
+
+## Realtime Typing
+
+```c
+lipi_typing *typing;
+lipi_typing_diff diff;
+if (lipi_typing_new(LIPI_SCRIPT_DEVANAGARI, NULL, &typing) != LIPI_OK) return 1;
+
+lipi_typing_key(typing, 'k', &diff); // insert "क्"
+lipi_typing_key(typing, 'i', &diff); // delete 1 character, insert "ि"
+
+lipi_typing_free(typing);
+```
+
+For each key, delete `diff.delete_count` characters before the caret (`delete_count_utf16` units in a UTF-16 text), then insert the `diff.add_len` bytes of `diff.add_text`. Call `lipi_typing_clear` when the caret moves.
+
+The options are a struct:
+
+```c
+lipi_typing_options options = lipi_typing_default_options();
+options.use_native_numerals = false;
+options.include_inherent_vowel = true;
+options.auto_clear_ms = LIPI_NEVER_CLEAR; // 4500 by default
+lipi_typing_new(LIPI_SCRIPT_DEVANAGARI, &options, &typing);
+```
+
+In C++ it is `lipilekhika::TypingContext`, with `take_key`.
+
+### Typing Data
+
+- `lipi_script_typing_chars` — a script's characters along with the keys that type them
+- `lipi_script_chars` — a script's characters in krama (alphabetical) order with their types
+- `lipi_script_input_texts` — every text a script recognizes when transliterating from it, with the alternate spellings
+
+<LinkCard
+  title="Realtime Typing Reference"
+  href="/reference/realtime_typing"
+  description="Reference for implementing low-latency typing"
+/>
+
+## Errors, Memory and Threads
+
+- Text that is not valid UTF-8 gives `LIPI_ERR_INVALID_UTF8`, an unknown script `LIPI_ERR_INVALID_SCRIPT`. In UTF-16 a surrogate without its other half is read as U+FFFD.
+- The data of a script is read on its first use and kept. `lipi_cleanup` frees it.
+- Functions can be called from several threads, as long as they do not share a `lipi_buffer` or `lipi_typing`.

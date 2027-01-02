@@ -53,6 +53,7 @@ The script data that every package uses is defined in [`lipi_script_data`](lipi_
 | JS | `packages/js/src/script_data/index.ts` (the compact encoded data of all scripts and delta-encoded shared typing maps, embedded in every build and decoded per script on first use), `src/custom_options.json` | no |
 | Rust | `src/generated/script_data.txt` (the same encoded data, written by `make-script-data` itself), and the JSON in `packages/rust/data/`, from which `lipilekhika-datagen` writes `src/scripts.rs`, `src/custom_options.rs` | the generated files |
 | Go | `packages/go/lipilekhika/data/script_data.txt` (the same file as for Rust) and `internal/scriptdata/script_list_gen.go` (written by `make-script-data` itself) | yes |
+| C | `packages/c/src/generated/script_data.h` (the lines of `script_data.txt`), `src/generated/names.h` and `include/lipilekhika_ids.h` (written by `make-script-data` itself) | yes |
 | Python | `packages/python/lipilekhika/types.py` | yes |
 
 So it also needs [**Rust**](https://www.rust-lang.org) / [**Cargo**](https://doc.rust-lang.org/cargo/) with the `rustfmt` component (included by default with rustup) and [**Go**](https://go.dev). Without them the rest of the data is still generated, but it warns that the committed Rust (or Go) data was not updated. Run it after changing the script data, and commit the updated files.
@@ -163,6 +164,28 @@ go run ./bench/benchmark.go                # cold single-pass benchmark (see Ben
 go test -run '^$' -bench . -benchmem       # statistical benchmark suite
 ```
 
+## C package (`packages/c`)
+
+Requires [**CMake**](https://cmake.org) >= 3.21, [Ninja](https://ninja-build.org) (for the presets) and a C and C++ compiler (the C++ one only for the tests). The script data is committed, so building the library itself needs only a C compiler. The tests read the test data, which Bun converts from YAML: run `bun run gen:test-data` from the repo root first.
+
+From `packages/c`:
+
+```sh
+cmake --preset release && cmake --build --preset release   # also: debug, asan, tsan, msan, fuzz
+ctest --preset release                                     # tests (the presets of the sanitizers too)
+./build/release/bench build/release/cases                  # benchmark
+./build/fuzz/lipi_fuzz -max_total_time=60                  # fuzz test (preset `fuzz`, Clang)
+./wasm/build.sh                                            # WebAssembly (needs Zig, and binaryen for wasm-opt)
+bun scripts/gen_test_cases.ts build/cases && node wasm/compare.mjs   # C vs C++ vs Rust WebAssembly (or bun)
+./scripts/format.sh                                        # format
+```
+
+- [`src/lipilekhika.c`](packages/c/src/lipilekhika.c) is the only file to compile, it includes the others. They have the design of the Rust crate, so a change there can be followed here: `script_data.h` is `script_data/`, `engine.h` is `transliterate/` and `typing.h` is `typing.rs`. `engine.h` is included twice, for UTF-8 and UTF-16 (the generics of Rust).
+- C does not check memory accesses, so the tests do. **Run `asan` after every change**, and `tsan` and `msan` after one of the script data or of what threads share. `tests/test_memory.cpp` also finds bad accesses in a normal build, on every platform: in its allocator ([`guard_alloc.h`](packages/c/tests/guard_alloc.h)) every block ends at a page that can not be accessed and is never used again, and every allocation is made to fail once. Something new that allocates or writes needs a case there.
+- The output is written without a check for every character: the loop of the usual characters has `LIPI_ROOM` free units at the start of a step. The limits it relies on (the length of a krama, the indexes in the data) are checked by the test `data_limits`.
+- The source is also valid C++ (the WebAssembly build is made from both), which needs the casts of `malloc`.
+- `src/generated/alphabetic.h` (the Unicode `Alphabetic` property) is not script data: `bun scripts/gen_alphabetic.ts` writes it.
+
 ## Kotlin package (`packages/kotlin`)
 
 Kotlin bindings of the Rust library for the native Android app (JNI, with the [`jni`](https://crates.io/crates/jni) crate). It is internal, not published (like the Dart package). See [its README](packages/kotlin/README.md) for the API.
@@ -244,6 +267,7 @@ Format your changes before committing. Run the formatter for each package you to
 | All Rust crates (one Cargo workspace) | [rustfmt](https://github.com/rust-lang/rustfmt) | repo root | `cargo fmt --all` (check: `cargo fmt --all --check`) |
 | Python package (`packages/python`) | [Ruff](https://docs.astral.sh/ruff/) | `packages/python` | `uvx ruff format .` (check: `uvx ruff format --check .`) |
 | Go package (`packages/go/lipilekhika`) | gofmt | `packages/go/lipilekhika` | `gofmt -w .` (check: `gofmt -l .` lists unformatted files) |
+| C package (`packages/c`) | [clang-format](https://clang.llvm.org/docs/ClangFormat.html), a fixed version through `uvx` | `packages/c` | `./scripts/format.sh` (check: `./scripts/format.sh --check`) |
 | Kotlin package (`packages/kotlin`) | [ktfmt](https://github.com/facebook/ktfmt) (kotlinlang style) via [Spotless](https://github.com/diffplug/spotless) | `packages/kotlin` | `./gradlew spotlessApply` (check: `./gradlew spotlessCheck`) |
 | Android app (`mobile-app/android`) | [ktfmt](https://github.com/facebook/ktfmt) (kotlinlang style) via [Spotless](https://github.com/diffplug/spotless) | `mobile-app/android` | `./gradlew spotlessApply` (check: `./gradlew spotlessCheck`) |
 | Dart package & old Flutter app (`packages/dart/lipilekhika`, `mobile-app/flutter`) | [dart format](https://dart.dev/tools/dart-format) (ships with the Dart/Flutter SDK) | that directory | `dart format .` (check: `dart format --output=none --set-exit-if-changed .`) |
@@ -270,6 +294,7 @@ Warm-up, many samples and statistics (spread / percentiles, memory or allocation
 | JS, Node | `bun run bench:suite` | [mitata](https://github.com/evanwashere/mitata) on the built package, JS vs WASM vs N-API |
 | JS, Bun | `bun run bench:suite:bun` | same suite under Bun |
 | Go | `go test -run '^$' -bench . -benchmem -count 10` | `testing.B`, compare runs with [benchstat](https://pkg.go.dev/golang.org/x/perf/cmd/benchstat) |
+| C | `./build/release/bench build/release/cases` | [`bench.c`](packages/c/bench/bench.c), also the cold pass (pin it to one core with `taskset -c 2` to compare versions) |
 | Python | `uv run pytest benchmarks/bench_lipilekhika.py` | [pytest-benchmark](https://pytest-benchmark.readthedocs.io) |
 | Kotlin | `./gradlew :lipilekhika:testDebugUnitTest --tests '*Benchmark*' -Plipilekhika.bench=true --rerun` | [`Benchmark.kt`](packages/kotlin/lipilekhika/src/test/kotlin/com/shubhattin/lipilekhika/core/Benchmark.kt) (JUnit, skipped in the normal test run), on this machine's JVM |
 | Dart | `dart run scripts/benchmark.dart` | [`benchmark.dart`](packages/dart/lipilekhika/scripts/benchmark.dart), the first pass and the average of the next 20; needs the generated code and `libdart_binding.so` ([`rebuild.sh`](packages/dart/rebuild.sh)) |
