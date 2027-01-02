@@ -1,12 +1,9 @@
 /*
- * The benchmarks, over the same cases as the ones of the other packages:
- *
- *   bench <folder of the cases> [samples]
- *
- * First one cold pass (the first use of every script is in it), then statistics of warm passes.
+ * Benchmark runner over the shared test cases:
+ *   bench <cases folder> [samples]
  */
-#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
-#define _POSIX_C_SOURCE 199309L
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE) && !defined(__APPLE__)
+#define _POSIX_C_SOURCE 200809L
 #endif
 #include <time.h>
 
@@ -25,11 +22,9 @@ static double now_ms(void) {
 static trans_case *cases;
 static typing_case *typing_cases;
 static size_t case_count, typing_count;
-/** UTF-16 copies of the inputs */
 static uint16_t **inputs16;
 static size_t *lengths16;
-/** So that nothing is optimized out */
-static size_t total;
+static size_t total; /* prevents dead-code elimination */
 
 static void check(lipi_status status) {
   if (status == LIPI_OK) return;
@@ -65,15 +60,10 @@ static void transliterate_utf16(void) {
   }
 }
 
-static lipi_typing_options typing_options(void) {
-  lipi_typing_options options = lipi_typing_default_options();
-  options.auto_clear_ms = LIPI_NEVER_CLEAR;
-  return options;
-}
-
 static void type_normal_to_others(void) {
   static typed_text text;
-  lipi_typing_options options = typing_options();
+  lipi_typing_options options = lipi_typing_default_options();
+  options.auto_clear_ms = LIPI_NEVER_CLEAR;
   for (size_t i = 0; i < case_count; i++) {
     if (cases[i].from != LIPI_SCRIPT_NORMAL) continue;
     type_all(&text, cases[i].input, cases[i].to, &options);
@@ -103,7 +93,6 @@ static double timed(void (*pass)(void), int times) {
 static void bench(const char *name, void (*pass)(void), int samples) {
   double *times = (double *)malloc((size_t)samples * sizeof(double));
   if (times == NULL) exit(1);
-  /* warm up, and make a sample at least a millisecond long */
   double one = timed(pass, 3);
   int repeat = one < 1 ? (int)(1 / one) + 1 : 1;
   double sum = 0;
@@ -116,7 +105,7 @@ static void bench(const char *name, void (*pass)(void), int samples) {
 
 int main(int argc, char **argv) {
   if (argc < 2) {
-    fprintf(stderr, "usage: bench <folder of the cases> [samples]\n");
+    fprintf(stderr, "usage: bench <cases folder> [samples]\n");
     return 2;
   }
   int samples = argc > 2 ? atoi(argv[2]) : 200;
@@ -128,14 +117,7 @@ int main(int argc, char **argv) {
   for (size_t i = 0; i < case_count; i++) {
     bytes += cases[i].input_len;
     inputs16[i] = (uint16_t *)malloc((cases[i].input_len + 1) * sizeof(uint16_t));
-    for (const char *rest = cases[i].input; *rest != '\0';) {
-      uint32_t c = next_char(&rest);
-      if (c >= 0x10000) {
-        inputs16[i][lengths16[i]++] = (uint16_t)(0xD7C0 + (c >> 10));
-        c = 0xDC00 | (c & 0x3FF);
-      }
-      inputs16[i][lengths16[i]++] = (uint16_t)c;
-    }
+    lengths16[i] = utf8_to_utf16(cases[i].input, inputs16[i]);
   }
   printf("%zu cases, %.2f MB of UTF-8\n\n", case_count, (double)bytes / 1e6);
 

@@ -21,12 +21,11 @@
 
 namespace {
 
-constexpr unsigned char NEW = 0xAA, AROUND = 0xCD;
+constexpr unsigned char FILL_NEW = 0xAA, FILL_CANARY = 0xCD;
 
 struct Block {
   unsigned char *pages;
-  /** without the page that can not be accessed */
-  std::size_t pages_size;
+  std::size_t pages_size; /* excluding trailing guard page */
   std::size_t size;
   bool is_freed;
 };
@@ -56,58 +55,54 @@ std::size_t page_size() {
 unsigned char *map_pages(std::size_t size) {
 #ifdef _WIN32
   void *pages = VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-  if (pages == nullptr) fail("no memory for the test");
+  if (pages == nullptr) fail("VirtualAlloc failed");
 #else
   void *pages = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  if (pages == MAP_FAILED) fail("no memory for the test");
+  if (pages == MAP_FAILED) fail("mmap failed");
 #endif
   return static_cast<unsigned char *>(pages);
 }
 
-/** Every access to them crashes from now on, and no other block gets their addresses */
 void forbid_pages(unsigned char *pages, std::size_t size) {
 #ifdef _WIN32
-  DWORD before;
-  if (!VirtualProtect(pages, size, PAGE_NOACCESS, &before)) fail("VirtualProtect");
+  DWORD prev;
+  if (!VirtualProtect(pages, size, PAGE_NOACCESS, &prev)) fail("VirtualProtect failed");
 #else
-  /* (mapped again: the memory itself is given back) */
   if (mmap(pages, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
-    fail("mmap");
+    fail("mmap guard failed");
 #endif
 }
 
 void *allocate(std::size_t size, std::size_t align) {
   static const std::size_t PAGE = page_size();
   std::size_t used = (size + align - 1) / align * align;
-  /* (there is always something before the block) */
   std::size_t pages_size = (used + 16 + PAGE - 1) / PAGE * PAGE;
   unsigned char *pages = map_pages(pages_size + PAGE);
   forbid_pages(pages + pages_size, PAGE);
-  std::memset(pages, AROUND, pages_size);
+  std::memset(pages, FILL_CANARY, pages_size);
   unsigned char *block = pages + pages_size - used;
-  std::memset(block, NEW, size);
+  std::memset(block, FILL_NEW, size);
   blocks[block] = {pages, pages_size, size, false};
   live_blocks++;
   return block;
 }
 
-void release(void *pointer) {
-  auto found = blocks.find(pointer);
-  if (found == blocks.end()) fail("what is freed is not a block");
-  Block &block = found->second;
-  if (block.is_freed) fail("a block is freed twice");
-  unsigned char *start = static_cast<unsigned char *>(pointer);
-  for (unsigned char *at = block.pages; at < start; at++)
-    if (*at != AROUND) fail("something was written before a block");
-  for (unsigned char *at = start + block.size; at < block.pages + block.pages_size; at++)
-    if (*at != AROUND) fail("something was written after a block");
-  forbid_pages(block.pages, block.pages_size);
-  block.is_freed = true;
+void release(void *ptr) {
+  auto it = blocks.find(ptr);
+  if (it == blocks.end()) fail("free of unknown pointer");
+  Block &b = it->second;
+  if (b.is_freed) fail("double free");
+  unsigned char *start = static_cast<unsigned char *>(ptr);
+  for (unsigned char *p = b.pages; p < start; p++)
+    if (*p != FILL_CANARY) fail("underflow before block");
+  for (unsigned char *p = start + b.size; p < b.pages + b.pages_size; p++)
+    if (*p != FILL_CANARY) fail("overflow in alignment padding");
+  forbid_pages(b.pages, b.pages_size);
+  b.is_freed = true;
   live_blocks--;
 }
 
-/** Whether this allocation is the one that fails */
-bool is_out_of_memory() {
+bool should_fail() {
   if (allocations_left < 0) return false;
   if (allocations_left-- > 0) return false;
   has_failed = true;
@@ -120,18 +115,18 @@ std::size_t guard_chunk_size = 8192;
 
 void *guard_malloc(std::size_t size) {
   std::lock_guard<std::mutex> lock(mutex);
-  return is_out_of_memory() ? nullptr : allocate(size, 8);
+  return should_fail() ? nullptr : allocate(size, 8);
 }
 
 void *guard_realloc(void *block, std::size_t size) {
   std::lock_guard<std::mutex> lock(mutex);
-  if (is_out_of_memory()) return nullptr;
+  if (should_fail()) return nullptr;
   void *moved = allocate(size, 8);
   if (block != nullptr) {
-    auto found = blocks.find(block);
-    if (found == blocks.end() || found->second.is_freed) fail("what is moved is not a block");
-    std::size_t before = found->second.size;
-    std::memcpy(moved, block, before < size ? before : size);
+    auto it = blocks.find(block);
+    if (it == blocks.end() || it->second.is_freed) fail("realloc of invalid block");
+    std::size_t prev = it->second.size;
+    std::memcpy(moved, block, prev < size ? prev : size);
     release(block);
   }
   return moved;
@@ -171,10 +166,9 @@ static LONG WINAPI on_bad_access(EXCEPTION_POINTERS *) { fail("bad access"); }
 void guard_catch_bad_access(void) { SetUnhandledExceptionFilter(on_bad_access); }
 #else
 static void on_bad_access(int) {
-  /* (only what is allowed in a signal handler) */
-  static const char MESSAGE[] = "guard: bad access\n";
-  ssize_t written = write(2, MESSAGE, sizeof(MESSAGE) - 1);
-  _exit(written > 0 ? 1 : 2);
+  static const char MSG[] = "guard: bad access\n";
+  ssize_t n = write(2, MSG, sizeof(MSG) - 1);
+  _exit(n > 0 ? 1 : 2);
 }
 void guard_catch_bad_access(void) {
   signal(SIGSEGV, on_bad_access);

@@ -1,16 +1,9 @@
 /*
- * A hardened allocator for the memory tests, in every kind of build (the sanitizers need a build of
- * their own, and are not on every platform):
- *
- * - Each block ends at a page that can not be accessed: reading or writing past it crashes at once.
- *   (Blocks start at a multiple of 8. The up to 7 bytes this leaves are checked when it is freed.)
- * - What is before it has a pattern, which is checked when it is freed.
- * - A freed block can not be accessed any more, and its memory is never used again. A block that grows
- *   is always moved, so that old pointers to it crash too.
- * - New memory is filled with 0xAA, so that reading it before it is written shows.
- * - Freeing twice, or what is not a block, and blocks that are never freed are found.
- *
- * What it finds is printed as `guard: ...`, and ends the program.
+ * Guard-page allocator for cross-platform memory safety testing (runs in release builds too):
+ *   - Every allocation ends at an inaccessible guard page (immediate crash on overrun).
+ *   - Leading bytes and alignment padding are canary-filled and verified on free.
+ *   - Freed pages are permanently quarantined (PROT_NONE / PAGE_NOACCESS); realloc always moves.
+ *   - Detects double-free, invalid-free, leaks, and supports deterministic OOM injection.
  */
 #ifndef LIPI_GUARD_ALLOC_H
 #define LIPI_GUARD_ALLOC_H
@@ -25,22 +18,18 @@ void *guard_malloc(size_t size);
 void *guard_realloc(void *block, size_t size);
 void guard_free(void *block);
 
-/** A copy of some bytes that ends exactly at the page which can not be accessed, for texts */
+/** Copies `bytes` into an unaligned block ending directly against a guard page. */
 char *guard_copy(const void *bytes, size_t size);
 
-/** Lets `count` more allocations work, then one fails. Negative: none fails. */
+/** Succeeds `count` more allocations then fails the next (`count < 0` disables OOM injection). */
 void guard_fail_after(long count);
-/** Whether the allocation that the last `guard_fail_after(count)` is about has failed */
 int guard_has_failed(void);
-
-/** The blocks that are not freed */
 size_t guard_live_blocks(void);
 
-/** The size of the memory that the library divides for its data. `0`: every part is a block of its own,
- * so that what is written past it is found too (slower). */
+/** Arena chunk size (`0` gives each arena allocation its own guarded page). */
 extern size_t guard_chunk_size;
 
-/** Prints a bad access and ends the program with an error, in place of a crash */
+/** Installs a fault handler that reports `guard: bad access` and exits cleanly. */
 void guard_catch_bad_access(void);
 
 #ifdef __cplusplus

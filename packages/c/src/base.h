@@ -1,4 +1,4 @@
-/* The types and helpers that everything else uses: texts, memory, UTF-8. */
+/* Shared primitives: string slices, UTF-8 helpers, arena allocator, and atomics. */
 #ifndef LIPI_BASE_H
 #define LIPI_BASE_H
 
@@ -9,7 +9,7 @@
 
 #include "lipilekhika.h"
 
-/* Other allocation functions: define all three */
+/* Override all three macros to plug in a custom allocator. */
 #ifndef LIPI_MALLOC
 #include <stdlib.h>
 #define LIPI_MALLOC(size) malloc(size)
@@ -21,30 +21,28 @@
 #define LIPI_INLINE static inline __attribute__((always_inline))
 #define LIPI_COLD static __attribute__((noinline, cold))
 #define LIPI_NOINLINE static __attribute__((noinline))
-#define LIPI_LIKELY(condition) __builtin_expect(!!(condition), 1)
-#define LIPI_UNLIKELY(condition) __builtin_expect(!!(condition), 0)
+#define LIPI_LIKELY(cond) __builtin_expect(!!(cond), 1)
+#define LIPI_UNLIKELY(cond) __builtin_expect(!!(cond), 0)
 #elif defined(_MSC_VER)
 #define LIPI_INLINE static __forceinline
 #define LIPI_COLD static __declspec(noinline)
 #define LIPI_NOINLINE static __declspec(noinline)
-#define LIPI_LIKELY(condition) (condition)
-#define LIPI_UNLIKELY(condition) (condition)
+#define LIPI_LIKELY(cond) (cond)
+#define LIPI_UNLIKELY(cond) (cond)
 #else
 #define LIPI_INLINE static inline
 #define LIPI_COLD static
 #define LIPI_NOINLINE static
-#define LIPI_LIKELY(condition) (condition)
-#define LIPI_UNLIKELY(condition) (condition)
+#define LIPI_LIKELY(cond) (cond)
+#define LIPI_UNLIKELY(cond) (cond)
 #endif
 
-/* A pointer that is set once, by whichever thread is first: everything before the store is seen by a
- * thread that loads it. (C11 atomics are still experimental in MSVC.) */
+/* Write-once atomic pointer (avoids MSVC's experimental <stdatomic.h>). */
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>
 LIPI_INLINE void *lipi_load_once(void *volatile *slot) {
   return _InterlockedCompareExchangePointer(slot, NULL, NULL);
 }
-/** Returns the value that is in the slot then: `value`, or the one of the thread that was first */
 LIPI_INLINE void *lipi_store_once(void *volatile *slot, void *value) {
   void *first = _InterlockedCompareExchangePointer(slot, value, NULL);
   return first != NULL ? first : value;
@@ -53,7 +51,6 @@ LIPI_INLINE void *lipi_store_once(void *volatile *slot, void *value) {
 LIPI_INLINE void *lipi_load_once(void *volatile *slot) {
   return __atomic_load_n(slot, __ATOMIC_ACQUIRE);
 }
-/** Returns the value that is in the slot then: `value`, or the one of the thread that was first */
 LIPI_INLINE void *lipi_store_once(void *volatile *slot, void *value) {
   void *first = NULL;
   return __atomic_compare_exchange_n(slot, &first, value, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)
@@ -62,43 +59,41 @@ LIPI_INLINE void *lipi_store_once(void *volatile *slot, void *value) {
 }
 #endif
 
-/* ---- Texts ---- */
+/* ---- String slices (non-owning, not NUL-terminated) ---- */
 
-/** A text that is not owned (and not NUL-terminated) */
 typedef struct lipi_str {
   const char *data;
   size_t len;
 } lipi_str;
 
 LIPI_INLINE lipi_str lipi_str_of(const char *data, size_t len) {
-  lipi_str text;
-  text.data = data;
-  text.len = len;
-  return text;
+  lipi_str s = {data, len};
+  return s;
 }
+
+#define LIPI_STR_EMPTY lipi_str_of("", 0)
 
 LIPI_INLINE bool lipi_str_eq(lipi_str a, lipi_str b) {
   return a.len == b.len && (a.len == 0 || memcmp(a.data, b.data, a.len) == 0);
 }
 
-LIPI_INLINE bool lipi_str_starts_with(lipi_str text, lipi_str start) {
-  return text.len >= start.len && (start.len == 0 || memcmp(text.data, start.data, start.len) == 0);
+LIPI_INLINE bool lipi_str_starts_with(lipi_str s, lipi_str prefix) {
+  return s.len >= prefix.len && (prefix.len == 0 || memcmp(s.data, prefix.data, prefix.len) == 0);
 }
 
-/** The order of the bytes, which is the one of the code points too */
 static int lipi_str_cmp(lipi_str a, lipi_str b) {
   size_t len = a.len < b.len ? a.len : b.len;
-  int order = len == 0 ? 0 : memcmp(a.data, b.data, len);
-  return order != 0 ? order : (a.len > b.len) - (a.len < b.len);
+  int cmp = len == 0 ? 0 : memcmp(a.data, b.data, len);
+  return cmp != 0 ? cmp : (a.len > b.len) - (a.len < b.len);
 }
 
-static bool lipi_str_is(lipi_str text, const char *literal) {
-  return lipi_str_eq(text, lipi_str_of(literal, strlen(literal)));
+static bool lipi_str_is(lipi_str s, const char *lit) {
+  return lipi_str_eq(s, lipi_str_of(lit, strlen(lit)));
 }
 
-/* ---- Characters ---- */
+/* ---- UTF-8 & code points ---- */
 
-/** Code points, and two values that are none and that no lookup finds */
+/* Sentinel values that never match any valid Unicode scalar value. */
 #define LIPI_END 0xFFFFFFFFu
 #define LIPI_INVALID 0xFFFFFFFEu
 
@@ -110,23 +105,23 @@ LIPI_INLINE size_t lipi_utf8_len(uint32_t c) {
   return c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
 }
 
-/** Writes a code point, returns its length */
-static size_t lipi_utf8_put(char *at, uint32_t c) {
+/** Encodes `c` as UTF-8 into `dst` (must hold at least 4 bytes) and returns bytes written. */
+static size_t lipi_utf8_put(char *dst, uint32_t c) {
   size_t len = lipi_utf8_len(c);
   if (len == 1) {
-    at[0] = (char)c;
+    dst[0] = (char)c;
     return 1;
   }
-  static const uint8_t FIRST[5] = {0, 0, 0xC0, 0xE0, 0xF0};
+  static const uint8_t LEAD[5] = {0, 0, 0xC0, 0xE0, 0xF0};
   for (size_t i = len - 1; i > 0; i--) {
-    at[i] = (char)(0x80 | (c & 0x3F));
+    dst[i] = (char)(0x80 | (c & 0x3F));
     c >>= 6;
   }
-  at[0] = (char)(FIRST[len] | c);
+  dst[0] = (char)(LEAD[len] | c);
   return len;
 }
 
-/** See `lipi_utf8_at`, for a byte that is not ASCII */
+/* Kept out-of-line so `lipi_utf8_at` inlines cleanly on the ASCII fast path. */
 LIPI_NOINLINE uint32_t lipi_utf8_at_multi(const char *data, size_t len, size_t pos) {
   const uint8_t *s = (const uint8_t *)data + pos;
   size_t left = len - pos;
@@ -150,37 +145,35 @@ LIPI_NOINLINE uint32_t lipi_utf8_at_multi(const char *data, size_t len, size_t p
   return LIPI_INVALID;
 }
 
-/**
- * The code point at `pos`. `LIPI_END` at the end of the text, `LIPI_INVALID` where it is not valid
- * UTF-8 (cut, overlong, a surrogate, above U+10FFFF).
- */
+/** Decodes one UTF-8 scalar at `pos`, returning `LIPI_END` at EOF or `LIPI_INVALID` on bad UTF-8. */
 LIPI_INLINE uint32_t lipi_utf8_at(const char *data, size_t len, size_t pos) {
   if (pos >= len) return LIPI_END;
   uint8_t first = (uint8_t)data[pos];
   return LIPI_LIKELY(first < 0x80) ? first : lipi_utf8_at_multi(data, len, pos);
 }
 
-/** The last code point of a valid text, `LIPI_END` if it is empty */
+/** Returns the last code point of valid UTF-8, or `LIPI_END` if empty. */
 static uint32_t lipi_utf8_last(const char *data, size_t len) {
   if (len == 0) return LIPI_END;
-  size_t start = len - 1;
-  while (start > 0 && ((uint8_t)data[start] & 0xC0) == 0x80) start--;
-  return lipi_utf8_at(data, len, start);
+  size_t pos = len - 1;
+  while (pos > 0 && ((uint8_t)data[pos] & 0xC0) == 0x80) pos--;
+  return lipi_utf8_at(data, len, pos);
 }
 
-static uint32_t lipi_str_at(lipi_str text, size_t pos) {
-  return lipi_utf8_at(text.data, text.len, pos);
+LIPI_INLINE uint32_t lipi_str_at(lipi_str s, size_t pos) {
+  return lipi_utf8_at(s.data, s.len, pos);
 }
 
-/** The code point of a text of one, else `LIPI_END` */
-static uint32_t lipi_single_char(lipi_str text) {
-  uint32_t c = lipi_str_at(text, 0);
-  return c != LIPI_END && lipi_utf8_len(c) == text.len ? c : LIPI_END;
+/** Returns the single code point of `s`, or `LIPI_END` if `s` has 0 or >1 code points. */
+static uint32_t lipi_single_char(lipi_str s) {
+  uint32_t c = lipi_str_at(s, 0);
+  return c != LIPI_END && lipi_utf8_len(c) == s.len ? c : LIPI_END;
 }
 
-/** `text` without its last code point */
-static lipi_str lipi_without_last(lipi_str text) {
-  return lipi_str_of(text.data, text.len - lipi_utf8_len(lipi_utf8_last(text.data, text.len)));
+/** Returns `s` with its last code point removed (empty if already empty). */
+static lipi_str lipi_without_last(lipi_str s) {
+  if (s.len == 0) return s;
+  return lipi_str_of(s.data, s.len - lipi_utf8_len(lipi_utf8_last(s.data, s.len)));
 }
 
 static bool lipi_is_valid_utf8(const char *data, size_t len) {
@@ -192,84 +185,85 @@ static bool lipi_is_valid_utf8(const char *data, size_t len) {
   return true;
 }
 
-/* ---- Memory ---- */
+/* ---- Memory: zeroed alloc, arena, and growable arrays ---- */
 
-/** Memory that is freed all at once. The blocks are zeroed. */
+static void *lipi_zalloc(size_t size) {
+  void *p = LIPI_MALLOC(size);
+  if (p != NULL) memset(p, 0, size);
+  return p;
+}
+
 typedef struct lipi_arena_chunk {
-  struct lipi_arena_chunk *before;
+  struct lipi_arena_chunk *prev;
   size_t used;
   size_t size;
 } lipi_arena_chunk;
 
 typedef struct lipi_arena {
   lipi_arena_chunk *last;
-  /** An allocation failed: what was built is not complete */
   bool failed;
 } lipi_arena;
 
-#define LIPI_ALIGN 8
-/** (a multiple of `LIPI_ALIGN`) */
-#define LIPI_CHUNK_START ((sizeof(lipi_arena_chunk) + LIPI_ALIGN - 1) / LIPI_ALIGN * LIPI_ALIGN)
+#define LIPI_ALIGN 8u
+#define LIPI_ALIGN_UP(n) (((n) + LIPI_ALIGN - 1) & ~(size_t)(LIPI_ALIGN - 1))
+#define LIPI_CHUNK_HDR LIPI_ALIGN_UP(sizeof(lipi_arena_chunk))
 #ifndef LIPI_CHUNK_SIZE
 #define LIPI_CHUNK_SIZE 8192
 #endif
 
 static void *lipi_arena_alloc(lipi_arena *arena, size_t size) {
-  size = (size + LIPI_ALIGN - 1) / LIPI_ALIGN * LIPI_ALIGN;
+  size = LIPI_ALIGN_UP(size);
   lipi_arena_chunk *chunk = arena->last;
   if (chunk == NULL || chunk->size - chunk->used < size) {
     size_t chunk_size = size > LIPI_CHUNK_SIZE ? size : LIPI_CHUNK_SIZE;
-    chunk = (lipi_arena_chunk *)LIPI_MALLOC(LIPI_CHUNK_START + chunk_size);
+    chunk = (lipi_arena_chunk *)LIPI_MALLOC(LIPI_CHUNK_HDR + chunk_size);
     if (chunk == NULL) {
       arena->failed = true;
       return NULL;
     }
-    chunk->before = arena->last;
+    chunk->prev = arena->last;
     chunk->used = 0;
     chunk->size = chunk_size;
     arena->last = chunk;
   }
-  char *block = (char *)chunk + LIPI_CHUNK_START + chunk->used;
+  char *block = (char *)chunk + LIPI_CHUNK_HDR + chunk->used;
   chunk->used += size;
   memset(block, 0, size);
   return block;
 }
 
-/** Gives back the end of the last block that was allocated */
+/** Reclaims unused tail bytes of the most recently allocated block. */
 static void lipi_arena_trim(lipi_arena *arena, const void *block, size_t size, size_t used) {
   if (block == NULL) return;
-  size = (size + LIPI_ALIGN - 1) / LIPI_ALIGN * LIPI_ALIGN;
-  used = (used + LIPI_ALIGN - 1) / LIPI_ALIGN * LIPI_ALIGN;
+  size = LIPI_ALIGN_UP(size);
+  used = LIPI_ALIGN_UP(used);
   lipi_arena_chunk *chunk = arena->last;
-  const char *end = (const char *)chunk + LIPI_CHUNK_START + chunk->used;
-  if ((const char *)block + size == end) chunk->used -= size - used;
+  if ((const char *)block + size == (const char *)chunk + LIPI_CHUNK_HDR + chunk->used) {
+    chunk->used -= size - used;
+  }
 }
 
 #define LIPI_ARENA_ARRAY(arena, type, count) \
   ((type *)lipi_arena_alloc(arena, ((count) > 0 ? (count) : 1) * sizeof(type)))
 
 static void lipi_arena_free(lipi_arena *arena) {
-  lipi_arena_chunk *chunk = arena->last;
-  while (chunk != NULL) {
-    lipi_arena_chunk *before = chunk->before;
+  for (lipi_arena_chunk *chunk = arena->last; chunk != NULL;) {
+    lipi_arena_chunk *prev = chunk->prev;
     LIPI_FREE(chunk);
-    chunk = before;
+    chunk = prev;
   }
   arena->last = NULL;
 }
 
-/** Makes room for `needed` items in a growing array (`NULL` at first), false if there is no memory */
-static bool lipi_grow(void **items, size_t *capacity, size_t needed, size_t item_size) {
-  if (needed <= *capacity) return true;
-  size_t size = *capacity + *capacity / 2;
-  if (size < needed) size = needed;
-  if (size < 16) size = 16;
-  if (size > SIZE_MAX / 2 / item_size) return false;
-  void *grown = LIPI_REALLOC(*items, size * item_size);
-  if (grown == NULL) return false;
-  *items = grown;
-  *capacity = size;
-  return true;
+/** Reallocates `ptr` to hold at least `needed` elements (`needed > *cap`); returns NULL on OOM. */
+static void *lipi_grow(void *ptr, size_t *cap, size_t needed, size_t elem_size) {
+  size_t n = *cap + *cap / 2;
+  if (n < needed) n = needed;
+  if (n < 16) n = 16;
+  if (n > SIZE_MAX / 2 / elem_size) return NULL;
+  void *grown = LIPI_REALLOC(ptr, n * elem_size);
+  if (grown != NULL) *cap = n;
+  return grown;
 }
 
 #endif

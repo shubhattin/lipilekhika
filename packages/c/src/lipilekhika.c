@@ -1,9 +1,9 @@
 /*
- * The whole library: this is the only file to compile (with `include/` in the include path). The
- * parts it includes have only `static` functions, so nothing but the API is visible outside.
+ * Single translation unit for the Lipi Lekhika C library (compile with `-Iinclude`).
+ * All included internal headers define `static` symbols, so only the public API is exported.
  */
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE) && !defined(__APPLE__)
-#define _POSIX_C_SOURCE 199309L /* clock_gettime, with -std=c11 */
+#define _POSIX_C_SOURCE 200809L /* clock_gettime under -std=c11 */
 #endif
 
 #include "lipilekhika.h"
@@ -34,7 +34,7 @@ const char *lipi_status_message(lipi_status status) {
 
 /* ---- Scripts ---- */
 
-static bool lipi_is_same_name(const char *a, const char *b) {
+static bool lipi_ascii_ieq(const char *a, const char *b) {
   for (;; a++, b++) {
     char x = *a >= 'A' && *a <= 'Z' ? (char)(*a + 32) : *a;
     char y = *b >= 'A' && *b <= 'Z' ? (char)(*b + 32) : *b;
@@ -48,24 +48,23 @@ static bool lipi_is_same_name(const char *a, const char *b) {
 lipi_script lipi_script_from_name(const char *name) {
   if (name == NULL) return LIPI_SCRIPT_NONE;
   for (size_t i = 0; i < LIPI_NAME_COUNT; i++)
-    if (lipi_is_same_name(LIPI_NAMES[i].name, name)) return LIPI_NAMES[i].script;
+    if (lipi_ascii_ieq(LIPI_NAMES[i].name, name)) return LIPI_NAMES[i].script;
   return LIPI_SCRIPT_NONE;
 }
 
 const char *lipi_script_name(lipi_script script) {
-  size_t index = lipi_script_index(script);
-  return index < LIPI_SCRIPTS ? LIPI_NAMES[index].name : NULL;
+  size_t idx = lipi_script_index(script);
+  return idx < LIPI_SCRIPTS ? LIPI_NAMES[idx].name : NULL;
 }
 
-/** The first field of the data of a script (see `lipi_read_script`), `0` if it is not one */
 static char lipi_script_flags(lipi_script script) {
-  size_t index = lipi_script_index(script);
-  return index < LIPI_SCRIPTS ? LIPI_DATA[LIPI_FIRST_SCRIPT + index].data[0] : '0';
+  size_t idx = lipi_script_index(script);
+  return idx < LIPI_SCRIPTS ? LIPI_DATA[LIPI_FIRST_SCRIPT + idx].data[0] : '0';
 }
 
 bool lipi_script_deletes_schwa(lipi_script script) {
-  char flags = lipi_script_flags(script);
-  return flags == '2' || flags == '4';
+  char f = lipi_script_flags(script);
+  return f == '2' || f == '4';
 }
 
 bool lipi_script_is_brahmic(lipi_script script) { return lipi_script_flags(script) != '0'; }
@@ -75,11 +74,10 @@ const lipi_name *lipi_names(size_t *count) {
   return LIPI_NAMES;
 }
 
-/** The data of a script by its id */
 static lipi_status lipi_find_script(lipi_script script, const lipi_script_data **data) {
-  size_t index = lipi_script_index(script);
-  if (index == LIPI_SCRIPTS) return LIPI_ERR_INVALID_SCRIPT;
-  *data = lipi_get_script_data(index);
+  size_t idx = lipi_script_index(script);
+  if (idx == LIPI_SCRIPTS) return LIPI_ERR_INVALID_SCRIPT;
+  *data = lipi_get_script_data(idx);
   return *data != NULL ? LIPI_OK : LIPI_ERR_NO_MEMORY;
 }
 
@@ -113,10 +111,14 @@ void lipi_buffer16_free(lipi_buffer16 *buffer) {
   memset(buffer, 0, sizeof(*buffer));
 }
 
-/** The text as it is, with a terminator */
 static lipi_status lipi_copy_units(const void *text, size_t len, size_t unit, void **data,
                                    size_t *out_len, size_t *capacity) {
-  if (len == SIZE_MAX || !lipi_grow(data, capacity, len + 1, unit)) return LIPI_ERR_NO_MEMORY;
+  if (len == SIZE_MAX) return LIPI_ERR_NO_MEMORY;
+  if (len + 1 > *capacity) {
+    void *grown = lipi_grow(*data, capacity, len + 1, unit);
+    if (grown == NULL) return LIPI_ERR_NO_MEMORY;
+    *data = grown;
+  }
   if (len > 0) memcpy(*data, text, len * unit);
   memset((char *)*data + len * unit, 0, unit);
   *out_len = len;
@@ -140,13 +142,13 @@ lipi_status lipi_transliterate(const char *text, size_t len, lipi_script from, l
     out->data = (char *)data;
     return status;
   }
-  lipi_config_u8 config;
-  if (!config_init_u8(&config, from_data, to_data, false) ||
-      (options != 0 && !config_options_u8(&config, options))) {
+  lipi_config_u8 cfg;
+  if (!config_init_u8(&cfg, from_data, to_data, false) ||
+      (options != 0 && !config_options_u8(&cfg, options))) {
     return LIPI_ERR_NO_MEMORY;
   }
   uint8_t *data = (uint8_t *)out->data;
-  status = transliterate_u8(&config, (const uint8_t *)text, len, &data, &out->len, &out->capacity);
+  status = transliterate_u8(&cfg, (const uint8_t *)text, len, &data, &out->len, &out->capacity);
   out->data = (char *)data;
   return status;
 }
@@ -170,12 +172,12 @@ lipi_status lipi_transliterate_utf16(const uint16_t *text, size_t len, lipi_scri
     out->data = (uint16_t *)data;
     return status;
   }
-  lipi_config_u16 config;
-  if (!config_init_u16(&config, from_data, to_data, false) ||
-      (options != 0 && !config_options_u16(&config, options))) {
+  lipi_config_u16 cfg;
+  if (!config_init_u16(&cfg, from_data, to_data, false) ||
+      (options != 0 && !config_options_u16(&cfg, options))) {
     return LIPI_ERR_NO_MEMORY;
   }
-  return transliterate_u16(&config, text, len, &out->data, &out->len, &out->capacity);
+  return transliterate_u16(&cfg, text, len, &out->data, &out->len, &out->capacity);
 }
 
 uint32_t lipi_option_from_key(const char *key) {
@@ -192,26 +194,22 @@ const char *lipi_option_key(uint32_t option) {
 
 uint32_t lipi_options_for(lipi_script from, lipi_script to) {
   const lipi_script_data *from_data, *to_data;
-  /* (the text is returned as it is, no option has an effect) */
   if (from == to || lipi_find_script(from, &from_data) != LIPI_OK ||
       lipi_find_script(to, &to_data) != LIPI_OK) {
     return 0;
   }
   const lipi_options *options = lipi_get_options();
-  uint32_t found = 0;
+  uint32_t mask = 0;
   for (size_t i = 0; options != NULL && i < LIPI_OPTIONS; i++)
-    if (lipi_option_is_for(&options->items[i], from_data, to_data)) found |= 1u << i;
-  return found;
+    if (lipi_option_is_for(&options->items[i], from_data, to_data)) mask |= 1u << i;
+  return mask;
 }
 
 /* ---- Typing ---- */
 
 lipi_typing_options lipi_typing_default_options(void) {
-  lipi_typing_options options;
-  options.auto_clear_ms = 4500;
-  options.use_native_numerals = true;
-  options.include_inherent_vowel = false;
-  return options;
+  lipi_typing_options opts = {4500, true, false};
+  return opts;
 }
 
 lipi_status lipi_typing_new(lipi_script script, const lipi_typing_options *options,
@@ -221,68 +219,63 @@ lipi_status lipi_typing_new(lipi_script script, const lipi_typing_options *optio
   lipi_status status = lipi_find_script(script, &to);
   if (status == LIPI_OK) status = lipi_find_script(LIPI_SCRIPT_NORMAL, &from);
   if (status != LIPI_OK) return status;
-  lipi_typing *made = (lipi_typing *)LIPI_MALLOC(sizeof(lipi_typing));
-  if (made == NULL) return LIPI_ERR_NO_MEMORY;
-  memset(made, 0, sizeof(*made));
-  if (!config_init_u8(&made->config, from, to, true)) {
-    LIPI_FREE(made);
+  lipi_typing *t = (lipi_typing *)lipi_zalloc(sizeof(*t));
+  if (t == NULL) return LIPI_ERR_NO_MEMORY;
+  if (!config_init_u8(&t->config, from, to, true)) {
+    LIPI_FREE(t);
     return LIPI_ERR_NO_MEMORY;
   }
   lipi_typing_options used = options != NULL ? *options : lipi_typing_default_options();
-  made->auto_clear_ms = used.auto_clear_ms;
-  made->config.use_native_numerals = used.use_native_numerals;
-  made->config.include_inherent_vowel = used.include_inherent_vowel;
-  lipi_typing_reset(made);
-  *typing = made;
+  t->auto_clear_ms = used.auto_clear_ms;
+  t->config.use_native_numerals = used.use_native_numerals;
+  t->config.include_inherent_vowel = used.include_inherent_vowel;
+  lipi_typing_reset(t);
+  *typing = t;
   return LIPI_OK;
 }
 
-void lipi_typing_free(lipi_typing *typing) {
-  if (typing == NULL) return;
-  LIPI_FREE(typing->input.data);
-  LIPI_FREE(typing->output.data);
-  LIPI_FREE(typing->last_output.data);
-  LIPI_FREE(typing);
+void lipi_typing_free(lipi_typing *t) {
+  if (t == NULL) return;
+  lipi_buffer_free(&t->input);
+  lipi_buffer_free(&t->output);
+  lipi_buffer_free(&t->last_output);
+  LIPI_FREE(t);
 }
 
-void lipi_typing_clear(lipi_typing *typing) { lipi_typing_reset(typing); }
+void lipi_typing_clear(lipi_typing *t) { lipi_typing_reset(t); }
 
-lipi_status lipi_typing_key(lipi_typing *typing, uint32_t key, lipi_typing_diff *diff) {
+lipi_status lipi_typing_key(lipi_typing *t, uint32_t key, lipi_typing_diff *diff) {
   memset(diff, 0, sizeof(*diff));
   diff->add_text = "";
-  lipi_status status = lipi_type_key(typing, key, diff);
+  lipi_status status = lipi_type_key(t, key, diff);
   if (status != LIPI_OK) {
-    lipi_typing_reset(typing);
+    lipi_typing_reset(t);
     memset(diff, 0, sizeof(*diff));
     diff->add_text = "";
   }
   return status;
 }
 
-void lipi_typing_set_native_numerals(lipi_typing *typing, bool use_native_numerals) {
-  if (typing->config.use_native_numerals == use_native_numerals) return;
-  typing->config.use_native_numerals = use_native_numerals;
-  /* (what is written so far was for the other option) */
-  lipi_checkpoints_init(&typing->checkpoints);
+void lipi_typing_set_native_numerals(lipi_typing *t, bool use_native_numerals) {
+  if (t->config.use_native_numerals == use_native_numerals) return;
+  t->config.use_native_numerals = use_native_numerals;
+  lipi_checkpoints_init(&t->checkpoints);
 }
 
-void lipi_typing_set_inherent_vowel(lipi_typing *typing, bool include_inherent_vowel) {
-  if (typing->config.include_inherent_vowel == include_inherent_vowel) return;
-  typing->config.include_inherent_vowel = include_inherent_vowel;
-  lipi_checkpoints_init(&typing->checkpoints);
+void lipi_typing_set_inherent_vowel(lipi_typing *t, bool include_inherent_vowel) {
+  if (t->config.include_inherent_vowel == include_inherent_vowel) return;
+  t->config.include_inherent_vowel = include_inherent_vowel;
+  lipi_checkpoints_init(&t->checkpoints);
 }
 
-lipi_typing_options lipi_typing_get_options(const lipi_typing *typing) {
-  lipi_typing_options options;
-  options.auto_clear_ms = typing->auto_clear_ms;
-  options.use_native_numerals = typing->config.use_native_numerals;
-  options.include_inherent_vowel = typing->config.include_inherent_vowel;
-  return options;
+lipi_typing_options lipi_typing_get_options(const lipi_typing *t) {
+  lipi_typing_options opts = {t->auto_clear_ms, t->config.use_native_numerals,
+                              t->config.include_inherent_vowel};
+  return opts;
 }
 
-/* ---- The characters of a script ---- */
+/* ---- Script character lists ---- */
 
-/** The list owns an arena with everything in it, the arena is in its own memory */
 static lipi_status lipi_finish_chars(lipi_arena *arena, lipi_chars *chars) {
   if (arena->failed) {
     lipi_arena_free(arena);
@@ -294,9 +287,7 @@ static lipi_status lipi_finish_chars(lipi_arena *arena, lipi_chars *chars) {
 }
 
 void lipi_chars_free(lipi_chars *chars) {
-  lipi_arena arena;
-  arena.last = (lipi_arena_chunk *)chars->memory;
-  arena.failed = false;
+  lipi_arena arena = {(lipi_arena_chunk *)chars->memory, false};
   lipi_arena_free(&arena);
   memset(chars, 0, sizeof(*chars));
 }
@@ -318,9 +309,9 @@ lipi_status lipi_script_typing_chars(lipi_script script, lipi_chars *chars) {
   lipi_status status = lipi_find_script(script, &data);
   if (status == LIPI_OK) status = lipi_find_script(LIPI_SCRIPT_NORMAL, &normal);
   if (status != LIPI_OK) return status;
-  const lipi_typing_map *typing_map = lipi_get_typing_map(data);
-  if (typing_map == NULL) return LIPI_ERR_NO_MEMORY;
-  lipi_collect_typing_chars(data, normal, typing_map, &arena, chars);
+  const lipi_typing_map *tmap = lipi_get_typing_map(data);
+  if (tmap == NULL) return LIPI_ERR_NO_MEMORY;
+  lipi_collect_typing_chars(data, normal, tmap, &arena, chars);
   return lipi_finish_chars(&arena, chars);
 }
 

@@ -1,4 +1,4 @@
-// The tests of the C++ API, and of the library used from several threads at once.
+// C++17 wrapper and multi-threaded lazy-init tests.
 #include <atomic>
 #include <thread>
 #include <utility>
@@ -18,55 +18,54 @@ static void test_cpp_transliterate() {
   CHECK(lipi::transliterate("\u0905\u0928\u094D\u0924\u0903", LIPI_SCRIPT_DEVANAGARI,
                             LIPI_SCRIPT_IAST) == "anta\u1E25",
         "to IAST");
-  CHECK(lipi::transliterate("", LIPI_SCRIPT_NORMAL, LIPI_SCRIPT_TAMIL).empty(), "an empty text");
+  CHECK(lipi::transliterate("", LIPI_SCRIPT_NORMAL, LIPI_SCRIPT_TAMIL).empty(), "empty");
   CHECK(
       lipi::transliterate(std::string("k\0a", 3), LIPI_SCRIPT_NORMAL, LIPI_SCRIPT_NORMAL).size() ==
           3,
-      "a NUL in the text");
+      "embedded NUL");
   CHECK(lipi::script_from_name("hindi") == LIPI_SCRIPT_DEVANAGARI && !lipi::script_from_name("no"),
-        "names");
+        "script_from_name");
   CHECK(
       lipi::script_name(LIPI_SCRIPT_TAMIL) == "Tamil" && lipi::script_name(LIPI_SCRIPT_NONE) == "",
-      "names");
+      "script_name");
 }
 
 static void test_cpp_errors() {
-  lipi_status status = LIPI_OK;
+  lipi_status st = LIPI_OK;
   try {
     lipi::transliterate("\xFF", LIPI_SCRIPT_NORMAL, LIPI_SCRIPT_TAMIL);
-  } catch (const lipi::Error &error) {
-    status = error.status();
+  } catch (const lipi::Error &err) {
+    st = err.status();
   }
-  CHECK(status == LIPI_ERR_INVALID_UTF8, "bad UTF-8");
-  status = LIPI_OK;
+  CHECK(st == LIPI_ERR_INVALID_UTF8, "bad UTF-8");
+  st = LIPI_OK;
   try {
-    lipi::TypingContext context(LIPI_SCRIPT_NONE);
-  } catch (const lipi::Error &error) {
-    status = error.status();
+    lipi::TypingContext ctx(LIPI_SCRIPT_NONE);
+  } catch (const lipi::Error &err) {
+    st = err.status();
   }
-  CHECK(status == LIPI_ERR_INVALID_SCRIPT, "bad script");
+  CHECK(st == LIPI_ERR_INVALID_SCRIPT, "bad script");
 }
 
 static void test_cpp_typing() {
-  lipi::TypingContext context(LIPI_SCRIPT_DEVANAGARI);
-  CHECK(context.take_key(U'k').add_text == "\u0915\u094D", "k");
-  lipi::TypingContext moved = std::move(context);
+  lipi::TypingContext ctx(LIPI_SCRIPT_DEVANAGARI);
+  CHECK(ctx.take_key(U'k').add_text == "\u0915\u094D", "k");
+  lipi::TypingContext moved = std::move(ctx);
   lipi::TypingDiff diff = moved.take_key(U'i');
   CHECK(diff.delete_count == 1 && diff.add_text == "\u093F", "ki");
   moved.clear();
   moved.set_inherent_vowel(true);
   CHECK(moved.options().include_inherent_vowel && moved.take_key(U'k').add_text == "\u0915",
-        "the inherent vowel");
+        "inherent vowel");
   bool has_m = false;
   for (const lipi::Char &item : lipi::typing_chars(LIPI_SCRIPT_DEVANAGARI))
     for (const std::string &key : item.keys) has_m |= key == "m" && item.text == "\u092E";
   CHECK(has_m, "m -> \u092E");
   CHECK(lipi::script_chars(LIPI_SCRIPT_DEVANAGARI).size() ==
             lipi::script_chars(LIPI_SCRIPT_IAST).size(),
-        "the characters of two scripts");
+        "aligned script_chars");
 }
 
-/// The first use of every script, by several threads at once (for the thread sanitizer)
 static void test_cpp_threads() {
   for (int round = 0; round < 10; round++) {
     lipi_cleanup();
@@ -87,7 +86,7 @@ static void test_cpp_threads() {
       });
     }
     for (std::thread &thread : threads) thread.join();
-    CHECK(wrong == 0, "%d wrong texts", wrong.load());
+    CHECK(wrong == 0, "%d mismatched", wrong.load());
   }
 }
 

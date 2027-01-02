@@ -1,5 +1,4 @@
-/* The cases of `test_data/`, for the tests and the benchmarks: reads the files that
- * `scripts/gen_test_cases.ts` writes. */
+/* Shared TSV fixture loader and typing harness for tests and benchmarks. */
 #ifndef LIPI_TEST_CASES_H
 #define LIPI_TEST_CASES_H
 
@@ -26,17 +25,17 @@ typedef struct typing_case {
   const char *text, *output;
 } typing_case;
 
-/** (the texts of the cases are in use until the end) */
+/* Kept alive for process lifetime so case pointers remain valid without LeakSanitizer noise. */
 static char *kept_files[32];
 static size_t kept_count;
 
-/** The lines of a file, split at tabs into `fields` texts each */
-static char **read_fields(const char *folder, const char *name, size_t fields, size_t *lines) {
+static inline char **read_fields(const char *folder, const char *name, size_t fields,
+                                 size_t *lines) {
   char path[1024];
   snprintf(path, sizeof(path), "%s/%s", folder, name);
   FILE *file = fopen(path, "rb");
   if (file == NULL) {
-    fprintf(stderr, "can not read %s (bun scripts/gen_test_cases.ts writes it)\n", path);
+    fprintf(stderr, "cannot read %s (run `bun scripts/gen_test_cases.ts`)\n", path);
     exit(2);
   }
   fseek(file, 0, SEEK_END);
@@ -47,6 +46,7 @@ static char **read_fields(const char *folder, const char *name, size_t fields, s
   text[size] = '\0';
   fclose(file);
   if (kept_count < 32) kept_files[kept_count++] = text;
+
   *lines = 0;
   for (size_t i = 0; i < size; i++) *lines += text[i] == '\n';
   char **all = (char **)calloc(*lines * fields, sizeof(char *));
@@ -69,7 +69,7 @@ static char **read_fields(const char *folder, const char *name, size_t fields, s
   return all;
 }
 
-static lipi_script script_of(const char *name) {
+static inline lipi_script script_of(const char *name) {
   lipi_script script = lipi_script_from_name(name);
   if (script == LIPI_SCRIPT_NONE) {
     fprintf(stderr, "unknown script %s\n", name);
@@ -78,7 +78,7 @@ static lipi_script script_of(const char *name) {
   return script;
 }
 
-static trans_case *read_trans_cases(const char *folder, size_t *count) {
+static inline trans_case *read_trans_cases(const char *folder, size_t *count) {
   char **fields = read_fields(folder, "transliteration.tsv", 7, count);
   trans_case *cases = (trans_case *)calloc(*count, sizeof(trans_case));
   for (size_t i = 0; cases != NULL && i < *count; i++) {
@@ -87,12 +87,12 @@ static trans_case *read_trans_cases(const char *folder, size_t *count) {
     cases[i].from = script_of(f[1]);
     cases[i].to = script_of(f[2]);
     for (char *key = strtok(f[3], ","); key != NULL; key = strtok(NULL, ",")) {
-      uint32_t option = lipi_option_from_key(key);
-      if (option == 0) {
+      uint32_t opt = lipi_option_from_key(key);
+      if (opt == 0) {
         fprintf(stderr, "unknown option %s\n", key);
         exit(2);
       }
-      cases[i].options |= option;
+      cases[i].options |= opt;
     }
     cases[i].is_reversible = f[4][0] == '1';
     cases[i].input = f[5];
@@ -103,7 +103,7 @@ static trans_case *read_trans_cases(const char *folder, size_t *count) {
   return cases;
 }
 
-static typing_case *read_typing_cases(const char *folder, size_t *count) {
+static inline typing_case *read_typing_cases(const char *folder, size_t *count) {
   char **fields = read_fields(folder, "typing.tsv", 7, count);
   typing_case *cases = (typing_case *)calloc(*count, sizeof(typing_case));
   for (size_t i = 0; cases != NULL && i < *count; i++) {
@@ -122,8 +122,7 @@ static typing_case *read_typing_cases(const char *folder, size_t *count) {
   return cases;
 }
 
-/** The code point of valid UTF-8 at `*text`, which is moved after it. `0` at the end. */
-static uint32_t next_char(const char **text) {
+static inline uint32_t next_char(const char **text) {
   const unsigned char *s = (const unsigned char *)*text;
   if (s[0] < 0x80) {
     *text += s[0] != 0;
@@ -136,13 +135,25 @@ static uint32_t next_char(const char **text) {
   return c;
 }
 
-/** The text of an app that is typed into */
+static inline size_t utf8_to_utf16(const char *src, uint16_t *dst) {
+  size_t len = 0;
+  for (const char *p = src; *p != '\0';) {
+    uint32_t c = next_char(&p);
+    if (c >= 0x10000) {
+      dst[len++] = (uint16_t)(0xD7C0 + (c >> 10));
+      c = 0xDC00 | (c & 0x3FF);
+    }
+    dst[len++] = (uint16_t)c;
+  }
+  return len;
+}
+
 typedef struct typed_text {
   char *data;
   size_t len, capacity;
 } typed_text;
 
-static void apply_diff(typed_text *text, const lipi_typing_diff *diff) {
+static inline void apply_diff(typed_text *text, const lipi_typing_diff *diff) {
   for (size_t i = 0; i < diff->delete_count; i++) {
     while (text->len > 0 && ((unsigned char)text->data[--text->len] & 0xC0) == 0x80) {
     }
@@ -157,9 +168,8 @@ static void apply_diff(typed_text *text, const lipi_typing_diff *diff) {
   text->data[text->len] = '\0';
 }
 
-/** Types all of `keys` into an empty text */
-static void type_all(typed_text *text, const char *keys, lipi_script script,
-                     const lipi_typing_options *options) {
+static inline void type_all(typed_text *text, const char *keys, lipi_script script,
+                            const lipi_typing_options *options) {
   lipi_typing *typing;
   text->len = 0;
   if (lipi_typing_new(script, options, &typing) != LIPI_OK) exit(2);
