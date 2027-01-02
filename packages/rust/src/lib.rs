@@ -4,7 +4,7 @@
 //! and others) using embedded script data. Exposes transliteration, per-script
 //! typing emulation, and custom transliteration options.
 //!
-//! np_std compatible.
+//! `no_std` compatible.
 
 #![no_std]
 

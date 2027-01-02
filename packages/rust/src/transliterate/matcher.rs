@@ -11,7 +11,6 @@ use super::helpers::{
     OM_KRAMA_INDEX, is_in_word, is_latin_combining_mark, is_om_only_at_word_start, is_vedic_svara,
 };
 use crate::script_data::{ListKind, Map};
-use alloc::string::String;
 
 /// Decomposed (NFD) text: a letter is its base + combining marks (ī is i + U+0304), and the base
 /// can continue the letter before it (a + i is ai, k + h is kh). When the match `text` cannot take
@@ -21,9 +20,13 @@ use alloc::string::String;
 /// Returns the index in the map of the match without its last letter
 fn split_before_mark(map: &Map, text: &str, mark: char) -> Option<usize> {
     let mut chars = text.chars();
-    let letter = String::from_iter([chars.next_back()?, mark]);
+    let last = chars.next_back()?;
     let head = map.index_of(chars.as_str())?;
-    (map.entries[head].is_fully_read() && map.index_of(&letter).is_some()).then_some(head)
+    let last_takes_mark = map
+        .index_of(last.encode_utf8(&mut [0; 4]))
+        .and_then(|i| map.entries[i].next(mark))
+        .is_some();
+    (map.entries[head].is_fully_read() && last_takes_mark).then_some(head)
 }
 
 /// ॐ inside a word (after a letter) is read as the letters of its text, the longest part of it
@@ -52,16 +55,17 @@ impl<E: Encoding, const TYPING: bool> Run<'_, E, TYPING> {
     /// halant, a digit or a sign) it is the consonant + halant (ஸாத்ம்ய -> सात्म्य, not सात्ंय).
     fn sign_has_base(&self, start: usize) -> bool {
         let from = self.config.from;
-        let mut before = self
-            .chars_before(start)
-            .skip_while(|&c| is_vedic_svara(Some(c)));
+        let mut before = self.chars_before(start).skip_while(|&c| is_vedic_svara(c));
         let Some(prev) = before.next() else {
             return false;
         };
         let mut krama = from.krama_of_char(prev);
         if krama == -1
             && let Some(first) = before.next()
-            && let Some(parts) = from.map.index_of(&String::from_iter([first, prev]))
+            && let Some(parts) = from
+                .map
+                .index_of(first.encode_utf8(&mut [0; 4]))
+                .and_then(|i| from.map.entries[i].next(prev))
         {
             // a vowel sign or vowel written as its parts (ௌ as ெ + ௗ): the text of the last two
             krama = from.map.entries[parts].krama.last().map_or(-1, |&k| k);
@@ -101,9 +105,11 @@ impl<E: Encoding, const TYPING: bool> Run<'_, E, TYPING> {
     fn shorten_match(&mut self, index: usize, start: usize) -> Option<usize> {
         let (map, from, to) = (self.config.map, self.config.from, self.config.to);
         let entry = &map.entries[index];
-        let is_om = entry.has_krama && matches!(entry.krama, [OM_KRAMA_INDEX]);
-        let has_single_krama = entry.has_krama && matches!(entry.krama, &[krama] if krama > 0);
-        if !has_single_krama
+        let krama = match entry.krama {
+            &[k] if entry.has_krama => k,
+            _ => -1,
+        };
+        if krama <= 0
             && self.config.mode == Mode::OtherToBrahmic
             && self.prev.ends_with_vyanjana()
             && let Some(vowel) = self.retract_to_vowel(entry.text)
@@ -116,9 +122,12 @@ impl<E: Encoding, const TYPING: bool> Run<'_, E, TYPING> {
         {
             return Some(head);
         }
-        if is_om
+        if krama == OM_KRAMA_INDEX
             && is_om_only_at_word_start(from, to)
-            && (self.chars_before(start).next()).map_or(self.starts_in_word, is_in_word)
+            && self
+                .chars_before(start)
+                .next()
+                .map_or(self.starts_in_word, is_in_word)
         {
             // (the next key can change where it is split, see `type_text`)
             self.is_om_split_at_end = next.is_none();
@@ -174,17 +183,15 @@ impl<E: Encoding, const TYPING: bool> Run<'_, E, TYPING> {
     /// custom script character.
     pub(super) fn is_only_read_in_longer_text(&self, c: char) -> bool {
         let from = self.config.from;
-        let mut index = from.map.index_of(c.encode_utf8(&mut [0; 4]));
         if from.krama_of_char(c) != -1 {
             return false;
         }
+        let mut index = from.map.index_of(c.encode_utf8(&mut [0; 4]));
         let mut pos = self.pos;
-        let mut is_first = true;
-        while let Some(entry) = index.map(|index| &from.map.entries[index]) {
+        while let Some(entry) = index.map(|i| &from.map.entries[i]) {
             if entry.has_krama && entry.has_output() {
-                return !is_first;
+                return pos != self.pos;
             }
-            is_first = false;
             let next = E::char_at(self.text, pos);
             index = next.and_then(|c| entry.next(c));
             pos += next.map_or(0, E::char_len);

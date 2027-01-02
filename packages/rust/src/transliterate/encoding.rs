@@ -56,7 +56,7 @@ pub(crate) trait Encoding: Copy + 'static {
             }
             len = len.saturating_add(1);
         }
-        let ends_with_superscript = is_superscript(text.chars().next_back());
+        let ends_with_superscript = text.chars().next_back().is_some_and(is_superscript);
         let is_usual = usize::from(len) <= TEXT_UNITS && !ends_with_superscript;
         Krama {
             units,

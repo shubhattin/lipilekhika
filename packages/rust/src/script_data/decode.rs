@@ -32,18 +32,16 @@ fn line(index: usize) -> &'static str {
     lines.get(index).copied().unwrap_or_default()
 }
 
-/// The items of a list, none for an empty text
 fn items(text: &'static str, separator: char) -> impl Iterator<Item = &'static str> {
     text.split(separator).filter(move |_| !text.is_empty())
 }
 
-/// The fields of a record (at most 5), a missing one is empty
 fn fields(text: &'static str, separator: char) -> [&'static str; 5] {
     let mut fields = text.split(separator);
     [(); 5].map(|_| fields.next().unwrap_or_default())
 }
 
-/// The list of one krama, empty if there is none (`-1`)
+/// Single-element slice `&[krama]`, or `&[]` if out of range (`-1`, `SKIP_CHAR_TAG`, `EMPTY`)
 pub fn one_krama(krama: i16) -> &'static [i16] {
     static ONE_KRAMA: [i16; 0x80] = {
         let mut kramas = [0; 0x80];
@@ -54,11 +52,11 @@ pub fn one_krama(krama: i16) -> &'static [i16] {
         }
         kramas
     };
-    let i = krama as usize;
-    ONE_KRAMA.get(i..).map_or(&[], |rest| &rest[..1])
+    ONE_KRAMA
+        .get(krama as usize)
+        .map_or(&[], core::slice::from_ref)
 }
 
-/// A list of kramas
 fn kramas(text: &'static str) -> &'static [i16] {
     let mut kramas = items(text, '/').map(|k| k.parse().unwrap_or(-1));
     match (kramas.next(), kramas.next()) {
@@ -83,13 +81,18 @@ fn kind_of(text: &str) -> ListKind {
 
 /// The kind of a text which is read as `kramas`
 fn kind_of_kramas(kramas: &[i16]) -> ListKind {
-    let read = kramas.iter().filter(|&&krama| krama != -1);
-    let mut kinds = read.map(|&krama| ListKind::of_krama(krama));
+    let mut kinds = kramas
+        .iter()
+        .copied()
+        .filter(|&k| k != -1)
+        .map(ListKind::of_krama);
     let has = |kind| kinds.clone().any(|k| k == kind);
-    match () {
-        _ if has(ListKind::Matra) && has(ListKind::Vyanjana) => ListKind::Anya,
-        _ if has(ListKind::None) => kinds.next_back().unwrap_or_default(),
-        _ => kinds.next().unwrap_or_default(),
+    if has(ListKind::Matra) && has(ListKind::Vyanjana) {
+        ListKind::Anya
+    } else if has(ListKind::None) {
+        kinds.next_back().unwrap_or_default()
+    } else {
+        kinds.next().unwrap_or_default()
     }
 }
 
@@ -138,19 +141,13 @@ fn decode(text: &'static str, block: u32) -> &'static str {
     decoded.leak()
 }
 
-/// The entries of a map in the order of their texts
 type Entries = Vec<Entry>;
 
-/// Adds an entry, it takes the place of one with the same text
 fn insert(entries: &mut Entries, entry: Entry) {
     match entries.binary_search_by(|e| e.text.cmp(entry.text)) {
         Ok(i) => entries[i] = entry,
         Err(i) => entries.insert(i, entry),
     }
-}
-
-fn has(entries: &Entries, text: &str) -> bool {
-    entries.binary_search_by(|e| e.text.cmp(text)).is_ok()
 }
 
 /// Adds `text:krama/krama:kind:custom,...`, the parts after the text may be missing or empty
@@ -169,30 +166,16 @@ fn read_entries(entries: &mut Entries, text: &'static str, block: u32) {
     }
 }
 
-/// The kramas of a script by their texts
-struct KramaIndex<'a>(Vec<(&'a str, i16)>);
-
-impl<'a> KramaIndex<'a> {
-    /// (first index wins)
-    fn of(krama_texts: &[&'a str]) -> KramaIndex<'a> {
-        let mut index: Vec<(&str, i16)> = Vec::with_capacity(krama_texts.len());
-        for (i, &text) in krama_texts.iter().enumerate() {
-            if let Err(at) = index.binary_search_by(|(t, _)| (*t).cmp(text)) {
-                index.insert(at, (text, i as i16));
-            }
-        }
-        KramaIndex(index)
-    }
-
-    fn get(&self, text: &str) -> Option<i16> {
-        let at = self.0.binary_search_by(|(t, _)| (*t).cmp(text)).ok()?;
-        Some(self.0[at].1)
-    }
+/// First krama index matching `text` (first index wins, `KRAMAS = 117` entries)
+fn krama_of(krama_texts: &[&str], text: &str) -> Option<i16> {
+    krama_texts
+        .iter()
+        .position(|&t| t == text)
+        .map(|i| i as i16)
 }
 
 /// - `krama_texts`: of the script the texts are in (`Normal` for the keys of a typing map)
 fn build_map(mut entries: Entries, krama_texts: &[&'static str], block: u32) -> Map {
-    let krama_index = KramaIndex::of(krama_texts);
     let mut chars = CharIndexTable::new(block);
     // blank spaces and punctuation
     for c in " \n\r\t,!@?%".chars() {
@@ -210,7 +193,7 @@ fn build_map(mut entries: Entries, krama_texts: &[&'static str], block: u32) -> 
             continue;
         };
         if !entries[i].has_krama {
-            entries[i].krama = krama_index.get(text).map_or(&[], one_krama);
+            entries[i].krama = krama_of(krama_texts, text).map_or(&[], one_krama);
         }
         if entries[i].kind == ListKind::None {
             entries[i].kind = kind_of_kramas(entries[i].krama);
@@ -237,10 +220,8 @@ fn build_map(mut entries: Entries, krama_texts: &[&'static str], block: u32) -> 
     Map { entries, chars }
 }
 
-/// The block of the characters of a script without one of its own: Latin Extended Additional, of
-/// the romanizations (ṛ ṭ ḍ ṇ ṣ ...)
+/// Fallback block for scripts without their own: Latin Extended Additional (ṛ ṭ ḍ ṇ ṣ ...)
 const DEFAULT_BLOCK: u32 = 0x1e00;
-/// The vocalic r and l
 const KRAMA_VOCALIC: core::ops::RangeInclusive<usize> = 37..=44;
 
 /// `flags block typing_map kramas entries` (flags: `0` not a brahmic script, `1`, `2` with the
@@ -259,7 +240,6 @@ fn read_script(index: usize) -> ScriptData {
     };
     let halant = brahmic_text(KRAMA_HALANT);
 
-    let krama_index = KramaIndex::of(&krama_texts);
     let mut entries = Entries::new();
     read_entries(&mut entries, map, block);
     // To keep `script_data.txt` small (~15 KB), the generator omits two kinds of entries that can
@@ -269,23 +249,29 @@ fn read_script(index: usize) -> ScriptData {
     //    Tamil, where ரு is two separate letters ர + ு, not vocalic ऋ).
     // 2. Intermediate ancestor prefixes of longer entries (e.g. `a` before `ai`, or `kS` before
     //    `kSh`), needed so the character-by-character trie walk can reach the longer entry.
-    let add = |entries: &mut Entries, text: &'static str| {
-        let krama = krama_index.get(text);
-        let entry = Entry {
-            text,
-            krama: krama.map_or(&[], one_krama),
-            has_krama: krama.is_some(),
-            kind: ListKind::None,
-            next: Vec::new(),
-            custom: None,
+    let add_if_missing = |entries: &mut Entries, text: &'static str| -> bool {
+        let Err(at) = entries.binary_search_by(|e| e.text.cmp(text)) else {
+            return false;
         };
-        insert(entries, entry);
+        let krama = krama_of(&krama_texts, text);
+        entries.insert(
+            at,
+            Entry {
+                text,
+                krama: krama.map_or(&[], one_krama),
+                has_krama: krama.is_some(),
+                kind: ListKind::None,
+                next: Vec::new(),
+                custom: None,
+            },
+        );
+        true
     };
     for (i, &text) in krama_texts.iter().enumerate() {
         // (Tamil ரு is ர + ு, not the vocalic r)
         let is_read = matches!(flags, "0" | "1" | "2") || !KRAMA_VOCALIC.contains(&i);
-        if is_read && text.chars().nth(1).is_some() && !has(&entries, text) {
-            add(&mut entries, text);
+        if is_read && text.chars().nth(1).is_some() {
+            add_if_missing(&mut entries, text);
         }
     }
     // ...and the starts of longer texts
@@ -293,21 +279,19 @@ fn read_script(index: usize) -> ScriptData {
     for mut text in texts {
         while let Some((head, _)) = split_last_char(text)
             && !head.is_empty()
-            && !has(&entries, head)
+            && add_if_missing(&mut entries, head)
         {
-            add(&mut entries, head);
             text = head;
         }
     }
 
     let block = if block == 0 { DEFAULT_BLOCK } else { block };
     let map = build_map(entries, &krama_texts, block);
-    // (`read_usual` does not check the krama indexes)
+    // (`read_usual` relies on all krama indexes fitting in `0..KRAMAS` without per-step bounds checks)
     let is_krama = |&krama: &i16| krama == -1 || (0..KRAMAS as i16).contains(&krama);
     assert!(
         krama_texts.len() == KRAMAS && map.entries.iter().all(|e| e.krama.iter().all(is_krama)),
-        "{}: a krama index is out of range",
-        SCRIPTS[index].0
+        "a krama index is out of range"
     );
     let mut krama_chars = CharIndexTable::new(block);
     for (i, text) in krama_texts.iter().enumerate() {

@@ -20,12 +20,12 @@ import {
   cp_at,
   cp_width,
   ends_with_vyanjana,
-  find_krama,
   is_latin_combining_mark,
   is_om_only_at_word_start,
   is_vedic_svara,
   is_word_cp,
   krama_kind,
+  krama_of_cp,
   next_text,
   OM_KRAMA_INDEX
 } from './helpers';
@@ -57,7 +57,7 @@ function sign_has_base(script_data: ScriptData, text: string, index: number): bo
     prev = prev_index(text, end);
   }
   if (prev < 0) return false;
-  let krama_index = find_krama(script_data, String.fromCodePoint(cp_at(text, prev)));
+  let krama_index = krama_of_cp(script_data, cp_at(text, prev));
   if (krama_index === -1 && prev > 0) {
     // a vowel sign or vowel written as its parts (ௌ as ெ + ௗ): the text of the last two
     const { by_text, kramas } = script_data.map;

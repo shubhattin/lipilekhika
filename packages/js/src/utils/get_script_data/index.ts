@@ -234,9 +234,8 @@ const decode_script_data = (script_name: script_list_type): ScriptData => {
   krama_texts.forEach((text, i) => {
     if (!is_brahmic) return;
     krama_kinds[i] = brahmic_krama_kind(i);
-    // In the canonical layout (`1..=44`), every svara sits at an odd index `i` with its mAtrA at
-    // `i + 1`. When a script writes a short and long vowel identically (`text === krama_texts[i - 2]`,
-    // e.g. Devanagari short `e`/`o` reusing `E`/`O`), point to the earlier mAtrA at `i - 1`.
+    // Canonical layout (`1..=44`): svara at odd `i`, its mAtrA at `i + 1` (or `i - 1` when
+    // short/long vowels share text, e.g. Devanagari e/o).
     if (krama_kinds[i] === LIST_KIND_SVARA)
       krama_matra_idx[i] = i >= 3 && text === krama_texts[i - 2] ? i - 1 : i + 1;
   });

@@ -8,7 +8,7 @@ import {
   getScriptData,
   typing_map_of
 } from './utils/get_script_data';
-import { single_code_point } from './utils/get_script_data/char_table';
+import { prev_index, single_code_point } from './utils/get_script_data/char_table';
 import { create_ctx } from './transliteration/context';
 import {
   checkpoint_for,
@@ -63,7 +63,6 @@ export type TypingContextOptions = {
 };
 
 const isHighSurrogate = (code: number) => code >= 0xd800 && code <= 0xdbff;
-const isLowSurrogate = (code: number) => code >= 0xdc00 && code <= 0xdfff;
 
 /**
  * Typing keeps the input of the current context: a key transliterates it from the last token on
@@ -76,12 +75,6 @@ const CONTEXT_TRIM_LENGTH = 64;
 const CONTEXT_KEEP_LENGTH = 32;
 /** Number of split points tried for one commit */
 const CONTEXT_TRIM_TRIES = 4;
-
-/** UTF-16 index of the code point before index `i` of `text` */
-const prevCodePointIndex = (text: string, i: number) =>
-  i > 1 && isLowSurrogate(text.charCodeAt(i - 1)) && isHighSurrogate(text.charCodeAt(i - 2))
-    ? i - 2
-    : i - 1;
 
 /** A monotonic clock in milliseconds; the wall clock where there is no `performance` global */
 const clock: { now(): number } = globalThis.performance ?? Date;
@@ -149,7 +142,7 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
 
   /** Whether what is typed after the first `end` units of `input` goes on in a word */
   const endsInWord = (input: string, end: number) =>
-    reads_om_at_word_start && is_word_cp(input.codePointAt(prevCodePointIndex(input, end))!);
+    reads_om_at_word_start && is_word_cp(input.codePointAt(prev_index(input, end))!);
 
   function clearContext() {
     last_time_ms = null;
@@ -198,11 +191,11 @@ export function createTypingContext(typing_lang: ScriptLangType, options?: Typin
     restartContext();
     // start of the last `CONTEXT_KEEP_LENGTH` code points, each try moves one code point back
     let split = curr_input.length;
-    for (let i = 0; i < CONTEXT_KEEP_LENGTH; i++) split = prevCodePointIndex(curr_input, split);
+    for (let i = 0; i < CONTEXT_KEEP_LENGTH; i++) split = prev_index(curr_input, split);
     for (
       let tries = 0;
       tries < CONTEXT_TRIM_TRIES && split > 0;
-      tries++, split = prevCodePointIndex(curr_input, split)
+      tries++, split = prev_index(curr_input, split)
     ) {
       const tail_input = curr_input.substring(split);
       const tail_starts_in_word = endsInWord(curr_input, split);

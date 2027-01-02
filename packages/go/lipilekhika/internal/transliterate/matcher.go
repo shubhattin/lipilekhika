@@ -28,9 +28,10 @@ func entryOf(m *scriptdata.Map, text string) *scriptdata.Entry {
 //
 // It returns the entry of the match without its last letter, nil if it is not so.
 func splitBeforeMark(m *scriptdata.Map, text string, mark rune) *scriptdata.Entry {
-	last, size := utf8.DecodeLastRuneInString(text)
+	_, size := utf8.DecodeLastRuneInString(text)
 	head := entryOf(m, text[:len(text)-size])
-	if head == nil || !head.IsFullyRead() || entryOf(m, string([]rune{last, mark})) == nil {
+	last := entryOf(m, text[len(text)-size:])
+	if head == nil || !head.IsFullyRead() || last == nil || last.Next(mark) < 0 {
 		return nil
 	}
 	return head

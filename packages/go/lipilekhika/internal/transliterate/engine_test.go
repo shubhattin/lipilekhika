@@ -60,6 +60,16 @@ func checkUsualLoop(t *testing.T, text string, from, to *scriptdata.ScriptData) 
 	}
 }
 
+func TestJoinWithZWJDisablesUsualLoop(t *testing.T) {
+	var r Run
+	r.Config.Init(scriptOf(t, "Normal"), scriptOf(t, "Sinhala"), false)
+	r.Config.joinWithZWJ()
+	// Even without custom rules, readUsual must not use the default halant table.
+	if got, want := r.transliterate("kt"), "ක්\u200Dත්\u200D"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
 // Random texts of the characters, the map keys and the signs of the source script, for every script pair
 func TestUsualLoopGivesWhatStepGivesForRandomTexts(t *testing.T) {
 	rng := rand.New(rand.NewSource(1))

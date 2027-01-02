@@ -11,6 +11,10 @@ import type { script_list_type } from '../utils/lang_list';
 export const find_krama = (script_data: ScriptData, text: string): number =>
   script_data.krama_by_text.get(text) ?? -1;
 
+/** The index of the krama with the single code point `cp`, `-1` if none */
+export const krama_of_cp = (script_data: ScriptData, cp: number): number =>
+  cp < 0 ? -1 : find_krama(script_data, String.fromCodePoint(cp));
+
 /** The text of a krama, `''` if there is none (`-1`) */
 export const krama_text = (script_data: ScriptData, krama_index: number): string =>
   script_data.krama_texts[krama_index] ?? '';
@@ -18,10 +22,6 @@ export const krama_text = (script_data: ScriptData, krama_index: number): string
 /** The `LIST_KIND_*` of a krama, `LIST_KIND_NONE` (0) if there is none (`-1`) */
 export const krama_kind = (script_data: ScriptData, krama_index: number): number =>
   script_data.krama_kinds[krama_index] ?? LIST_KIND_NONE;
-
-/** The krama of the mAtrA of a svara, `-1` if none */
-export const krama_matra = (script_data: ScriptData, krama_index: number): number =>
-  script_data.krama_matra_idx[krama_index] ?? -1;
 
 /** The text that `cp` continues the text `index` of the map to, `-1` if none */
 export function next_text(map: TextMap, index: number, cp: number): number {
@@ -31,8 +31,7 @@ export function next_text(map: TextMap, index: number, cp: number): number {
 
 /** Whether the character is a mAtrA (vowel sign) of the script */
 export const is_matra_cp = (script_data: ScriptData, cp: number): boolean =>
-  cp !== -1 &&
-  krama_kind(script_data, find_krama(script_data, String.fromCodePoint(cp))) === LIST_KIND_MATRA;
+  krama_kind(script_data, krama_of_cp(script_data, cp)) === LIST_KIND_MATRA;
 
 /** The code point at the UTF-16 `index`, `-1` if out of range */
 export const cp_at = (text: string, index: number): number => text.codePointAt(index) ?? -1;
@@ -40,18 +39,28 @@ export const cp_at = (text: string, index: number): number => text.codePointAt(i
 /** UTF-16 code units taken by the code point */
 export const cp_width = (cp: number): number => (cp > 0xffff ? 2 : 1);
 
-// Packed 24-bit history of the last (at most 3) items read, one byte per item (newest in bits 0..7):
+// Packed 32-bit history of the last (at most 3) items read, matching Rust and Go:
+//   byte 3 (bits 24..31): count (0..=3) — typing clears external context when this is 0
 //   byte 2 (bits 16..23): 3rd-most-recent item
 //   byte 1 (bits  8..15): 2nd-most-recent item
 //   byte 0 (bits  0.. 7): most-recent item
 // Each item byte encodes `LIST_KIND_*` in bits 0..3 (`KIND_MASK`) and `NUQTA_BIT` in bit 4.
-// (Count is stored separately in `ctx.prev_count`, unlike Rust where it sits in byte 3 of a u32.)
 export const KIND_MASK = 0x0f;
 const NUQTA_BIT = 0x10;
-export const MAX_PREV_ITEMS = 3;
+const COUNT_SHIFT = 24;
+const MAX_PREV_ITEMS = 3;
 
-export const push_item = (items: number, kind: number, is_nuqta: boolean): number =>
-  ((items << 8) & 0x00ffffff) | kind | (is_nuqta ? NUQTA_BIT : 0);
+export const prev_count = (items: number): number => items >>> COUNT_SHIFT;
+
+export const push_item = (items: number, kind: number, is_nuqta: boolean): number => {
+  const count = items >>> COUNT_SHIFT;
+  return (
+    ((count < MAX_PREV_ITEMS ? count + 1 : MAX_PREV_ITEMS) << COUNT_SHIFT) |
+    ((items << 8) & 0x00ffffff) |
+    kind |
+    (is_nuqta ? NUQTA_BIT : 0)
+  );
+};
 
 /**
  * The last item is a vyanjana, or a vyanjana followed by a nuqta (e.g. क़ = क + ़).
@@ -87,9 +96,9 @@ export const TYPING_ALIASES: { [script in script_list_type]?: Record<string, str
 };
 
 /** ZERO WIDTH JOINER: asks for a conjunct / half form, eg. क्‍ष (shown as the half क्) */
-export const ZWJ = '‍';
+export const ZWJ = '\u200d';
 /** ZERO WIDTH NON-JOINER: asks for no conjunct, eg. क्‌ष (shown with the visible halant) */
-export const ZWNJ = '‌';
+export const ZWNJ = '\u200c';
 
 /** A Combining Diacritical Mark (U+0300 - U+036F), the marks of decomposed Latin letters (ā as
  * a + U+0304, ḥ as h + U+0323) */

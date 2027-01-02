@@ -7,7 +7,6 @@ use super::encoding::Encoding;
 use super::engine::Run;
 use super::helpers::{is_superscript, is_vedic_svara};
 use crate::script_data::ListKind;
-use alloc::string::String;
 
 impl<E: Encoding, const TYPING: bool> Run<'_, E, TYPING> {
     /// The character at `pos` if it is one that `is` tells, `pos` is then moved after it
@@ -19,8 +18,8 @@ impl<E: Encoding, const TYPING: bool> Run<'_, E, TYPING> {
 
     /// The superscript at `pos` or after the Vedic svaras there. `pos` is moved to it.
     fn superscript_after_svaras(&self, pos: &mut usize) -> Option<char> {
-        while self.take_char(pos, |c| is_vedic_svara(Some(c))).is_some() {}
-        E::char_at(self.text, *pos).filter(|&c| is_superscript(Some(c)))
+        while self.take_char(pos, is_vedic_svara).is_some() {}
+        E::char_at(self.text, *pos).filter(|&c| is_superscript(c))
     }
 
     /// Peeks ahead past an intervening halant/mAtrA and Vedic svaras to find a trailing superscript
@@ -77,24 +76,23 @@ impl<E: Encoding, const TYPING: bool> Run<'_, E, TYPING> {
         let mut last_two = text.char_indices().rev().take(2);
         let (tail_start, _) = last_two.find(|&(_, c)| from.is_halant(c))?;
         let (head, tail) = text.split_at(tail_start);
+        // Ensure `tail` sits verbatim right before `self.pos` (no skipped superscript in between)
         let before = self.chars_before(self.pos).take(tail.chars().count());
         if head.is_empty() || !before.eq(tail.chars().rev()) {
             return None;
         }
-        // the longest text from the halant up to the superscript (after Vedic svaras)
-        let mut tail_text = String::from(tail);
+        // Walk from the halant through the trie to the superscript (past any Vedic svaras)
+        let mut matra = from.map.index_of(tail)?;
         let mut pos = self.pos;
-        while let Some(c) = E::char_at(self.text, pos).filter(|&c| !is_superscript(Some(c))) {
-            tail_text.push(c);
-            if from.map.index_of(&tail_text).is_none() {
-                tail_text.pop();
-                break;
-            }
+        while let Some(c) = E::char_at(self.text, pos).filter(|&c| !is_superscript(c))
+            && let Some(next) = from.map.entries[matra].next(c)
+        {
+            matra = next;
             pos += E::char_len(c);
         }
-        tail_text.push(self.superscript_after_svaras(&mut pos)?);
-        let matra = &from.map.entries[from.map.index_of(&tail_text)?];
-        let is_matra = matches!(matra.krama, &[k] if from.krama_kind(k) == ListKind::Matra);
+        let matra = from.map.entries[matra].next(self.superscript_after_svaras(&mut pos)?)?;
+        let is_matra =
+            matches!(from.map.entries[matra].krama, &[k] if from.krama_kind(k) == ListKind::Matra);
         let head = from.map.index_of(head).filter(|_| is_matra)?;
         self.pos -= tail.chars().map(E::char_len).sum::<usize>();
         Some(head)
@@ -110,7 +108,7 @@ impl<E: Encoding, const TYPING: bool> Run<'_, E, TYPING> {
         loop {
             let mut next = E::char_at(self.text, self.pos);
             if self.skipped_superscript.is_some()
-                && let Some(superscript) = next.filter(|&c| is_superscript(Some(c)))
+                && let Some(superscript) = next.filter(|&c| is_superscript(c))
             {
                 // If this is the exact superscript already consumed earlier, ignore it; if it is a
                 // different superscript (e.g. the ending `²` of `்ரு²`), advance the trie with it.

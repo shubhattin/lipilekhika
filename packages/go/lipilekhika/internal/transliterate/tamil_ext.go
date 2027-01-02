@@ -82,29 +82,34 @@ func (r *Run) splitBeforeHalantMatra(entry *scriptdata.Entry) *scriptdata.Entry 
 		return nil
 	}
 	head, tail := entry.Text[:at], entry.Text[at:]
+	// Ensure `tail` sits verbatim right before `r.pos` (no skipped superscript in between)
 	if !strings.HasSuffix(r.text[:r.pos], tail) {
 		return nil
 	}
-	// the longest text from the halant up to the superscript (after Vedic svaras)
+	// Walk from the halant through the trie to the superscript (past any Vedic svaras)
+	matra := entryOf(&from.Map, tail)
 	pos := r.pos
-	for {
+	for matra != nil {
 		ch, size := decodeRune(r.text, pos)
-		if size == 0 || scriptdata.IsSuperscript(ch) || from.Map.IndexOf(tail+string(ch)) < 0 {
+		next := -1
+		if size > 0 && !scriptdata.IsSuperscript(ch) {
+			next = matra.Next(ch)
+		}
+		if next < 0 {
 			break
 		}
-		tail += string(ch)
+		matra = &from.Map.Entries[next]
 		pos += size
 	}
-	superscript := r.superscriptAfterSvaras(&pos)
-	if superscript < 0 {
+	if matra == nil {
 		return nil
 	}
-	matra := entryOf(&from.Map, tail+string(superscript))
+	next := matra.Next(r.superscriptAfterSvaras(&pos))
 	headEntry := entryOf(&from.Map, head)
-	if matra == nil || headEntry == nil || scriptdata.KindOfKrama(matra.SingleKrama()) != kindMatra {
+	if next < 0 || headEntry == nil || scriptdata.KindOfKrama(from.Map.Entries[next].SingleKrama()) != kindMatra {
 		return nil
 	}
-	r.pos -= len(entry.Text) - at
+	r.pos -= len(tail)
 	return headEntry
 }
 

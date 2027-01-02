@@ -430,14 +430,8 @@ pub struct ScriptTypingDataMap {
     pub script_specific_krama_map: Vec<TypingDataMapItem>,
 }
 
-/// Returns the typing data map for a script.
-///
-/// - `script` - The script/language name to get the typing data map for.
-///
-/// Returns the typing data map for the script, containing mappings for
-/// both common characters and script-specific characters.
-///
-/// Returns an error if the script name is invalid or is 'Normal' (English).
+/// Returns the typing data map for `typing_script`, containing mappings for both common
+/// characters and script-specific characters.
 pub fn get_script_typing_data_map(typing_script: Script) -> ScriptTypingDataMap {
     let script_data = get_script_data(typing_script.into());
     let typing_map = get_typing_map(script_data);
@@ -524,15 +518,10 @@ fn merge_items(items: Vec<TypingDataMapItem>) -> Vec<TypingDataMapItem> {
 /// Each item is (character_text, list_type).
 pub type KramaDataItem = (String, ListType);
 
-/// Returns the krama data for a script (character + type pairs).
+/// Returns the krama data for `script` (character + type pairs).
 ///
-/// Used for comparing character sets between scripts. Each script's krama array
-/// has a 1:1 correspondence at the same indices, making it useful for side-by-side
-/// comparison of characters across Brahmic scripts.
-///
-/// - `script` - The script/language name to get krama data for.
-///
-/// Returns an error if the script name is invalid or is 'Normal' (English).
+/// Each script's krama array has a 1:1 correspondence at the same indices, making it useful for
+/// side-by-side comparison of characters across Brahmic scripts.
 pub fn get_script_krama_data(script: Script) -> Vec<KramaDataItem> {
     let script_data = get_script_data(script.into());
     let kramas = script_data.krama_texts.iter().zip(0..);
